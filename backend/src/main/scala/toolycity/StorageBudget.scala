@@ -13,6 +13,11 @@ final case class StorageAllocation(
 enum StorageStatus:
   case Unknown, Invalid, Normal, Warning, Elevated, Critical, Emergency, Ceiling
 
+enum StorageAssessment:
+  case Complete(status: StorageStatus, observedBytes: Long)
+  case LowerBound(status: Option[StorageStatus], observedBytes: Long)
+  case Unavailable, Invalid
+
 final class StorageBudget private (val allocation: StorageAllocation):
   def status(totalBytes: Option[Long]): StorageStatus = totalBytes match
     case None                                          => StorageStatus.Unknown
@@ -24,6 +29,27 @@ final class StorageBudget private (val allocation: StorageAllocation):
     case Some(bytes) if bytes > StorageBudget.normalTarget =>
       StorageStatus.Warning
     case Some(_) => StorageStatus.Normal
+
+  def assess(measurement: StorageMeasurement): StorageAssessment =
+    measurement.completeness match
+      case MeasurementCompleteness.Complete =>
+        measurement.observedAllocatedBytes match
+          case Some(bytes) =>
+            StorageAssessment.Complete(status(Some(bytes)), bytes)
+          case None => StorageAssessment.Invalid
+      case MeasurementCompleteness.Partial =>
+        measurement.observedAllocatedBytes match
+          case Some(bytes) =>
+            StorageAssessment.LowerBound(
+              Option.when(bytes > StorageBudget.normalTarget)(
+                status(Some(bytes))
+              ),
+              bytes
+            )
+          case None => StorageAssessment.Invalid
+      case MeasurementCompleteness.Unavailable =>
+        StorageAssessment.Unavailable
+      case MeasurementCompleteness.Invalid => StorageAssessment.Invalid
 
 object StorageBudget:
   val ceiling = 50_000_000_000L
