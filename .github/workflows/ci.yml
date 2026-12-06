@@ -1,0 +1,55 @@
+name: Backend CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: ${{ matrix.job.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - id: unit
+            name: Backend format, compile, and unit tests
+          - id: integration
+            name: Docker integration tests
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version-file: backend/.java-version
+          cache: sbt
+          cache-dependency-path: |
+            backend/.java-version
+            backend/.scalafmt.conf
+            backend/build.sbt
+            backend/project/build.properties
+            backend/project/plugins.sbt
+      - id: sbt-version
+        name: Read the pinned sbt version
+        run: echo "version=$(sed -n 's/^sbt\.version=//p' project/build.properties)" >> "$GITHUB_OUTPUT"
+      - uses: sbt/setup-sbt@c7d2d6258b4bd0d3ec5129e6b3453199d3c79729 # v1.5.8
+        with:
+          sbt-runner-version: ${{ steps.sbt-version.outputs.version }}
+          disk-cache: 'false'
+      - name: Check formatting, compile, and run unit tests
+        if: matrix.job.id == 'unit'
+        run: sbt -batch scalafmtCheckAll scalafmtSbtCheck integration/scalafmtCheckAll compile testFull
+      - name: Run Docker integration tests
+        if: matrix.job.id == 'integration'
+        run: |
+          docker version
+          sbt -batch integration/testFull

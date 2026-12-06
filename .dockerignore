@@ -1,0 +1,10 @@
+.git
+.idea
+.tools
+**/.bsp
+**/.metals
+**/target
+.env
+.env.*
+!.env.example
+/docs

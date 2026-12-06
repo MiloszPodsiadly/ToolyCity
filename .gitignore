@@ -1,0 +1,9 @@
+/.idea/
+/.tools/
+/docs/
+.bsp/
+.metals/
+target/
+.env
+.env.*
+!.env.example
