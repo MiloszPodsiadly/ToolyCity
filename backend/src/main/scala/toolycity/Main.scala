@@ -5,6 +5,7 @@ import cats.syntax.all.*
 import org.http4s.ember.server.EmberServerBuilder
 import org.http4s.server.Server
 import org.typelevel.log4cats.slf4j.Slf4jLogger
+import scala.concurrent.duration.*
 
 object Main extends IOApp:
   def server(
@@ -18,8 +19,14 @@ object Main extends IOApp:
         logger.info("ToolyCity stopped")
       )
       checks <- dependencies
-      metrics <- Resource.eval(RuntimeMetrics.create(logger))
-      ready <- Health.monitor(config.health, checks, metrics.probes)
+      probes <- Resource.eval(ProbeSnapshot.create(config.health.maxSampleAge))
+      metrics <- Resource.eval(RuntimeMetrics.create(logger, probes))
+      ready <- Health.monitorUsingSnapshot(
+        config.health,
+        checks,
+        probes,
+        metrics.probes
+      )
       server <- EmberServerBuilder
         .default[IO]
         .withLogger(logger)
@@ -38,6 +45,7 @@ object Main extends IOApp:
         config <- AppConfig.load
         database <- DatabaseConfig.load
         messaging <- MessagingConfig.load
+        _ <- validateRuntimeDeadlines(config, database)
         code <- server(config, dependencies(database, messaging)).useForever
       yield code
     case "migrate" :: Nil =>
@@ -51,17 +59,39 @@ object Main extends IOApp:
           }
           .as(ExitCode.Success)
       }
-    case "storage-status" :: rest if rest.length <= 1 =>
-      val total = rest.headOption.flatMap(_.toLongOption)
-      val status =
-        if rest.nonEmpty && total.isEmpty then StorageStatus.Invalid
-        else StorageBudget.initial.status(total)
-      IO.println(status.toString)
-        .as(if status == StorageStatus.Invalid then ExitCode.Error
-        else ExitCode.Success)
+    case "storage-status" :: Nil =>
+      IO.blocking(scala.io.Source.stdin.mkString).flatMap { input =>
+        StorageMeasurement.parse(input) match
+          case Left(error) =>
+            IO.println(s"invalid: $error").as(ExitCode.Error)
+          case Right(measurement) =>
+            val assessment = StorageBudget.initial.assess(measurement)
+            IO.println(describeStorageAssessment(assessment))
+              .as(ExitCode.Success)
+      }
     case _ =>
-      IO.println("Usage: run | run migrate | run storage-status [totalBytes]")
-        .as(ExitCode.Error)
+      IO.println(
+        "Usage: run | run migrate | run storage-status (JSON on stdin)"
+      ).as(ExitCode.Error)
+
+  private def describeStorageAssessment(
+      assessment: StorageAssessment
+  ): String =
+    assessment match
+      case StorageAssessment.Complete(status, bytes) =>
+        s"complete: ${statusName(status)} ($bytes bytes)"
+      case StorageAssessment.LowerBound(None, bytes) =>
+        s"partial: at least $bytes bytes observed; the total is unavailable"
+      case StorageAssessment.LowerBound(Some(StorageStatus.Ceiling), bytes) =>
+        s"partial: 50 GB ceiling reached at minimum ($bytes bytes observed)"
+      case StorageAssessment.LowerBound(Some(status), bytes) =>
+        s"partial: at least ${statusName(status)} severity at $bytes bytes; the total is unavailable"
+      case StorageAssessment.Unavailable =>
+        "unavailable: no physical sources were measured"
+      case StorageAssessment.Invalid => "invalid: measurement data is invalid"
+
+  private def statusName(status: StorageStatus): String =
+    status.toString.toLowerCase(java.util.Locale.ROOT)
 
   private[toolycity] def dependencies(
       database: DatabaseConfig,
@@ -75,4 +105,18 @@ object Main extends IOApp:
       Dependency.Postgres -> pool.ready,
       Dependency.Kafka -> kafka.describeCluster.nodes.map(_.nonEmpty),
       Dependency.Redis -> redis.ping.map(_ == "PONG")
+    )
+
+  private def validateRuntimeDeadlines(
+      config: AppConfig,
+      database: DatabaseConfig
+  ): IO[Unit] =
+    val minimum = RuntimeDeadlines.minimumHealthTimeout(
+      database.target.timeoutSeconds
+    )
+    IO.raiseUnless(config.health.timeout >= minimum)(
+      new IllegalArgumentException(
+        s"TOOLYCITY_HEALTH_TIMEOUT_MS must be at least ${minimum.toMillis} " +
+          "to cover the configured database and messaging client deadlines"
+      )
     )

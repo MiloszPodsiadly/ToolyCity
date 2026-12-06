@@ -1,6 +1,6 @@
 package toolycity
 
-import cats.effect.{IO, Ref, Resource}
+import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.{Encoder, Json}
@@ -48,27 +48,39 @@ object Health:
       checks: Map[Dependency, IO[Boolean]],
       observe: List[ProbeSample] => IO[Unit] = _ => IO.unit
   ): Resource[IO, IO[Boolean]] =
-    val maxAge = config.interval + config.timeout * 2
+    Resource
+      .eval(ProbeSnapshot.create(config.maxSampleAge))
+      .flatMap(snapshot =>
+        monitorUsingSnapshot(config, checks, snapshot, observe)
+      )
+
+  private[toolycity] def monitorUsingSnapshot(
+      config: HealthConfig,
+      checks: Map[Dependency, IO[Boolean]],
+      snapshot: ProbeSnapshot,
+      observe: List[ProbeSample] => IO[Unit]
+  ): Resource[IO, IO[Boolean]] =
     val refresh = Dependency.values.toList
       .parTraverse { dependency =>
-        checks
+        val check = checks
           .get(dependency)
           .fold(IO.pure(false)) { check =>
             check
               .timeoutTo(config.timeout, IO.pure(false))
               .handleError(_ => false)
           }
-          .timed
-          .map((elapsed, up) => ProbeSample(dependency, up, elapsed))
-      }
-
-    for
-      lastSuccess <- Resource.eval(Ref.of[IO, Option[FiniteDuration]](None))
-      sample = refresh.flatMap { samples =>
-        observe(samples) *> IO.monotonic.flatMap { now =>
-          lastSuccess.set(Option.when(samples.forall(_.up))(now))
+        check.timed.flatMap { (elapsed, up) =>
+          snapshot.timestamp.map(now =>
+            ProbeSample(dependency, up, elapsed, now)
+          )
         }
       }
+
+    val sample = refresh.flatMap { samples =>
+      snapshot.record(samples) *> observe(samples)
+    }
+
+    for
       _ <- Resource.eval(sample)
       _ <- Stream
         .fixedDelay[IO](config.interval)
@@ -76,6 +88,4 @@ object Health:
         .compile
         .drain
         .background
-    yield (IO.monotonic, lastSuccess.get).mapN { (now, latest) =>
-      latest.exists(timestamp => now - timestamp <= maxAge)
-    }
+    yield snapshot.ready

@@ -13,7 +13,7 @@ object Cache:
   def resource(
       config: CacheConfig
   ): Resource[IO, RedisCommands[IO, String, String]] =
-    val timeout = Duration.ofSeconds(2)
+    val timeout = Duration.ofNanos(RuntimeDeadlines.redis.toNanos)
     val options = ClientOptions
       .builder()
       .requestQueueSize(32)

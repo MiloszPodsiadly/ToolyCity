@@ -1,12 +1,15 @@
 package toolycity
 
 import cats.effect.{Deferred, IO, Ref, Resource}
+import cats.effect.std.Queue
 import com.comcast.ip4s.*
 import io.circe.Json
 import munit.CatsEffectSuite
 import org.http4s.{Request, Status}
 import org.http4s.circe.CirceEntityDecoder.*
+import org.http4s.dsl.io.*
 import org.http4s.implicits.*
+import org.typelevel.log4cats.slf4j.Slf4jLogger
 import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.time.{Duration as JavaDuration}
@@ -71,6 +74,83 @@ class HealthSuite extends CatsEffectSuite:
           }
         }
     }
+  }
+
+  test("readiness and metrics share probe status and expire stale success") {
+    for
+      clock <- Ref.of[IO, FiniteDuration](Duration.Zero)
+      postgresUp <- Ref.of[IO, Boolean](true)
+      samples <- Queue.unbounded[IO, List[ProbeSample]]
+      logger <- IO.pure(
+        Slf4jLogger.getLoggerFromName[IO]("toolycity-health-test")
+      )
+      snapshot <- ProbeSnapshot.create(health.maxSampleAge, clock.get)
+      metrics <- RuntimeMetrics.create(logger, snapshot)
+      checks = allUp.updated(Dependency.Postgres, postgresUp.get)
+      ready <- Health
+        .monitorUsingSnapshot(
+          health,
+          checks,
+          snapshot,
+          observed => metrics.probes(observed) *> samples.offer(observed)
+        )
+        .use { isReady =>
+          def awaitPostgresStatus(up: Boolean): IO[Unit] =
+            samples.take.flatMap { observed =>
+              if observed.exists(sample =>
+                  sample.dependency == Dependency.Postgres && sample.up == up
+                )
+              then IO.unit
+              else awaitPostgresStatus(up)
+            }
+
+          def readyStatus: IO[Status] =
+            Health
+              .routes(isReady)
+              .orNotFound
+              .run(Request[IO](uri = uri"/health/ready"))
+              .map(_.status)
+
+          for
+            _ <- samples.take
+            initiallyReady <- isReady
+            _ = assert(initiallyReady)
+            _ <- postgresUp.set(false)
+            _ <- awaitPostgresStatus(false)
+            unavailable <- readyStatus
+            _ = assertEquals(unavailable, Status.ServiceUnavailable)
+            failedMetrics <- metrics.routes.orNotFound
+              .run(Request[IO](uri = uri"/metrics"))
+              .flatMap(_.bodyText.compile.string)
+            _ = assert(
+              failedMetrics.contains(
+                "toolycity_dependency_up{dependency=\"postgres\"} 0"
+              )
+            )
+            _ <- postgresUp.set(true)
+            _ <- awaitPostgresStatus(true)
+            recovered <- readyStatus
+            _ = assertEquals(recovered, Status.Ok)
+            result = isReady
+          yield result
+        }
+      _ <- clock.set(health.maxSampleAge + 1.nanosecond)
+      stale <- ready
+      _ = assert(!stale)
+      staleMetrics <- metrics.routes.orNotFound
+        .run(Request[IO](uri = uri"/metrics"))
+        .flatMap(_.bodyText.compile.string)
+      _ = assert(
+        staleMetrics.contains(
+          "toolycity_dependency_up{dependency=\"postgres\"} 0"
+        )
+      )
+      _ = assert(
+        staleMetrics.contains(
+          "toolycity_dependency_probe_fresh{dependency=\"postgres\"} 0"
+        )
+      )
+    yield ()
   }
 
   test("closing the monitor cancels an active periodic probe") {

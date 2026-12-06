@@ -11,7 +11,11 @@ final case class HttpConfig(
     port: Port,
     shutdownTimeout: FiniteDuration
 )
-final case class HealthConfig(interval: FiniteDuration, timeout: FiniteDuration)
+final case class HealthConfig(
+    interval: FiniteDuration,
+    timeout: FiniteDuration
+):
+  def maxSampleAge: FiniteDuration = interval + timeout
 final case class AppConfig(http: HttpConfig, health: HealthConfig)
 
 object AppConfig:
@@ -48,7 +52,7 @@ object AppConfig:
 
     val health = (
       setting("HEALTH_INTERVAL_MS", "2000")(using durationMillis),
-      setting("HEALTH_TIMEOUT_MS", "1000")(using durationMillis)
+      setting("HEALTH_TIMEOUT_MS", "2500")(using durationMillis)
     ).parMapN(HealthConfig.apply)
 
     (http, health).parMapN(AppConfig.apply).load[IO]

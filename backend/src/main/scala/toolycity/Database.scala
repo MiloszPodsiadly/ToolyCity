@@ -29,19 +29,25 @@ final class Database private (pool: HikariDataSource, timeoutSeconds: Int):
 
   def ready: IO[Boolean] = transaction { connection =>
     Using.Manager { use =>
-      val statement = use(connection.createStatement())
-      statement.setQueryTimeout(timeoutSeconds)
-      val result = use(
-        statement.executeQuery(
-          """SELECT current_setting('server_version_num')::integer / 10000 = 19
-          |  AND EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'postgis')
-          |  AND EXISTS (
-          |    SELECT 1 FROM toolycity.flyway_schema_history
-          |    WHERE version = '1' AND success
-          |  )""".stripMargin
+      val statement = use(
+        connection.prepareStatement(
+          s"""SELECT current_setting('server_version_num')::integer,
+             |  (SELECT extversion FROM pg_extension WHERE extname = 'postgis'),
+             |  EXISTS (
+             |    SELECT 1 FROM ${DatabaseContract.schemaName}.flyway_schema_history
+             |    WHERE version = ? AND success
+             |  )""".stripMargin
         )
       )
-      result.next() && result.getBoolean(1)
+      statement.setString(1, DatabaseContract.requiredSchemaVersion)
+      statement.setQueryTimeout(timeoutSeconds)
+      val result = use(statement.executeQuery())
+      result.next() &&
+      DatabaseContract.supportsPostgresVersionNum(result.getInt(1)) &&
+      Option(result.getString(2)).exists(
+        DatabaseContract.supportsPostgisVersion
+      ) &&
+      result.getBoolean(3)
     }.get
   }.handleError(_ => false)
 
@@ -65,18 +71,65 @@ object Database:
       target: DatabaseTarget,
       credentials: DatabaseCredentials
   ): IO[Int] =
-    IO.blocking {
+    (preflight(target, credentials) *> IO.blocking {
       Flyway
         .configure()
         .dataSource(target.dataSource(credentials))
-        .defaultSchema("toolycity")
+        .defaultSchema(DatabaseContract.schemaName)
         .createSchemas(false)
         .cleanDisabled(true)
+        .validateOnMigrate(true)
         .load()
         .migrate()
         .migrationsExecuted
-    }.adaptError { case NonFatal(error) =>
-      new IllegalStateException(
-        s"Database migration failed (${error.getClass.getSimpleName})"
-      )
+    }).adaptError {
+      case rejected: MigrationPreflightRejected =>
+        new IllegalStateException(
+          s"Database migration rejected: ${rejected.getMessage}"
+        )
+      case NonFatal(error) =>
+        new IllegalStateException(
+          s"Database migration failed (${error.getClass.getSimpleName})"
+        )
     }
+
+  private def preflight(
+      target: DatabaseTarget,
+      credentials: DatabaseCredentials
+  ): IO[Unit] =
+    IO.blocking {
+      val dataSource = target.dataSource(credentials)
+      Using.Manager { use =>
+        val connection = use(dataSource.getConnection())
+        val statement = use(
+          connection.prepareStatement(
+            s"""SELECT current_database(), current_user,
+               |  current_setting('server_version_num')::integer,
+               |  (SELECT extversion FROM pg_extension WHERE extname = 'postgis'),
+               |  (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = '${DatabaseContract.schemaName}'),
+               |  (SELECT rolsuper OR rolcreatedb OR rolcreaterole
+               |   FROM pg_roles WHERE rolname = current_user)""".stripMargin
+          )
+        )
+        statement.setQueryTimeout(target.timeoutSeconds)
+        val result = use(statement.executeQuery())
+        if !result.next() then
+          throw new MigrationPreflightRejected("target could not be inspected")
+
+        val rejection = DatabaseContract.targetRejection(
+          expectedDatabase = target.name,
+          actualDatabase = result.getString(1),
+          currentUser = result.getString(2),
+          serverVersionNum = result.getInt(3),
+          postgisVersion = Option(result.getString(4)),
+          schemaOwner = Option(result.getString(5)),
+          migrationRoleIsElevated = result.getBoolean(6)
+        )
+        rejection.foreach(reason =>
+          throw new MigrationPreflightRejected(reason)
+        )
+      }.get
+    }
+
+private final class MigrationPreflightRejected(reason: String)
+    extends IllegalStateException(reason)

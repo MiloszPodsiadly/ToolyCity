@@ -12,7 +12,7 @@ import scala.concurrent.duration.*
 object RuntimeChecks:
   private val config = AppConfig(
     HttpConfig(host"127.0.0.1", port"0", 1.second),
-    HealthConfig(200.millis, 800.millis)
+    HealthConfig(200.millis, 4.seconds)
   )
 
   def server(

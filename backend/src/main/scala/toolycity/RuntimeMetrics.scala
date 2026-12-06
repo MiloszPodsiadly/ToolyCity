@@ -7,15 +7,10 @@ import org.http4s.dsl.io.*
 import org.typelevel.log4cats.Logger
 import scala.concurrent.duration.FiniteDuration
 
-final case class ProbeSample(
-    dependency: Dependency,
-    up: Boolean,
-    duration: FiniteDuration
-)
-
 final class RuntimeMetrics private (
     state: Ref[IO, RuntimeMetrics.State],
-    logger: Logger[IO]
+    logger: Logger[IO],
+    snapshot: ProbeSnapshot
 ):
   import RuntimeMetrics.*
 
@@ -52,7 +47,11 @@ final class RuntimeMetrics private (
 
   val routes: HttpRoutes[IO] = HttpRoutes.of[IO] {
     case GET -> Root / "metrics" =>
-      state.get.flatMap(snapshot => Ok(snapshot.render))
+      for
+        (now, latest) <- snapshot.current
+        metrics <- state.get
+        response <- Ok(metrics.render(latest, now, snapshot.maxAge))
+      yield response
   }
 
 object RuntimeMetrics:
@@ -68,14 +67,26 @@ object RuntimeMetrics:
       probes: Map[Dependency, ProbeStatus],
       requests: Map[String, Timing]
   ):
-    def render: String =
+    def render(
+        latest: Map[Dependency, ProbeSample],
+        now: FiniteDuration,
+        maxAge: FiniteDuration
+    ): String =
       val dependencies = Dependency.values.toList.flatMap { dependency =>
         val status =
           probes.getOrElse(dependency, ProbeStatus(false, Timing.zero))
+        val sample = latest.get(dependency)
+        val fresh = sample.exists(ProbeFreshness.isFresh(_, now, maxAge))
+        val up = sample.exists(_.up) && fresh
+        val age = sample
+          .map(ProbeFreshness.ageSeconds(_, now))
+          .getOrElse(Double.NaN)
         val name = dependency.toString.toLowerCase(java.util.Locale.ROOT)
         val label = s"dependency=\"$name\""
         List(
-          s"toolycity_dependency_up{$label} ${if status.up then 1 else 0}",
+          s"toolycity_dependency_up{$label} ${if up then 1 else 0}",
+          s"toolycity_dependency_probe_fresh{$label} ${if fresh then 1 else 0}",
+          s"toolycity_dependency_probe_age_seconds{$label} $age",
           s"toolycity_dependency_probe_duration_seconds_count{$label} ${status.latency.count}",
           s"toolycity_dependency_probe_duration_seconds_sum{$label} ${status.latency.seconds}"
         )
@@ -89,7 +100,10 @@ object RuntimeMetrics:
       }
       (dependencies ++ http).mkString("", "\n", "\n")
 
-  def create(logger: Logger[IO]): IO[RuntimeMetrics] =
+  def create(
+      logger: Logger[IO],
+      snapshot: ProbeSnapshot
+  ): IO[RuntimeMetrics] =
     Ref
       .of[IO, State](State(Map.empty, Map.empty))
-      .map(new RuntimeMetrics(_, logger))
+      .map(new RuntimeMetrics(_, logger, snapshot))

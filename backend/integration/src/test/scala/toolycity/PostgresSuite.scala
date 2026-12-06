@@ -28,8 +28,19 @@ class PostgresSuite extends CatsEffectSuite:
               .attempt
             _ = assert(
               deniedMigration.left.toOption
-                .exists(_.getMessage.startsWith("Database migration failed"))
+                .exists(_.getMessage.startsWith("Database migration rejected"))
             )
+            _ <- assertNoMigrationArtifacts(admin)
+            _ <- executeAsAdmin(admin, "DROP EXTENSION postgis CASCADE")
+            missingPostgis <- Database.migrate(target, fixture.migrator).attempt
+            _ = assertEquals(
+              missingPostgis.left.toOption.map(_.getMessage),
+              Some(
+                "Database migration rejected: PostGIS version 3.7.x is required"
+              )
+            )
+            _ <- assertNoMigrationArtifacts(admin)
+            _ <- executeAsAdmin(admin, "CREATE EXTENSION postgis")
             first <- Database.migrate(target, fixture.migrator)
             second <- Database.migrate(target, fixture.migrator)
             _ = assertEquals((first, second), (1, 0))
@@ -44,6 +55,9 @@ class PostgresSuite extends CatsEffectSuite:
             _ = assertSqlState(deniedDdl, "42501")
             _ <- database.transaction(checkApplicationRole)
             _ <- transactionFixture(admin).use(_ => checkTransactions(database))
+            _ <- removeRequiredMigration(admin)
+            missingRequiredVersion <- database.ready
+            _ = assertEquals(missingRequiredVersion, false)
             _ <- IO.blocking(fixture.container.stop())
             disconnected <- database.ready
             _ = assertEquals(disconnected, false)
@@ -73,6 +87,41 @@ class PostgresSuite extends CatsEffectSuite:
           |GRANT SELECT, INSERT ON tc001_transaction_test.fixture TO toolycity_app""".stripMargin
         )
       }
+
+  private def executeAsAdmin(admin: DataSource, sql: String): IO[Unit] =
+    IO.blocking(Using.resource(admin.getConnection())(execute(_, sql)))
+
+  private def assertNoMigrationArtifacts(admin: DataSource): IO[Unit] =
+    IO.blocking {
+      Using.resource(admin.getConnection()) { connection =>
+        Using.Manager { use =>
+          val statement = use(connection.createStatement())
+          val result = use(
+            statement.executeQuery(
+              """SELECT to_regclass('toolycity.flyway_schema_history') IS NULL,
+                |  (SELECT count(*)::int FROM pg_tables WHERE schemaname = 'toolycity')""".stripMargin
+            )
+          )
+          assert(result.next())
+          assert(result.getBoolean(1))
+          assertEquals(result.getInt(2), 0)
+        }.get
+      }
+    }
+
+  private def removeRequiredMigration(admin: DataSource): IO[Unit] =
+    IO.blocking {
+      Using.resource(admin.getConnection()) { connection =>
+        Using.resource(
+          connection.prepareStatement(
+            s"DELETE FROM ${DatabaseContract.schemaName}.flyway_schema_history WHERE version = ?"
+          )
+        ) { statement =>
+          statement.setString(1, DatabaseContract.requiredSchemaVersion)
+          assertEquals(statement.executeUpdate(), 1)
+        }
+      }
+    }
 
   private def checkTransactions(database: Database): IO[Unit] =
     for

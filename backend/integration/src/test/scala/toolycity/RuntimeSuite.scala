@@ -13,7 +13,7 @@ class RuntimeSuite extends CatsEffectSuite:
   override val munitTimeout = 3.minutes
 
   test(
-    "real readiness follows initialization, Redis outage, recovery and backend restart"
+    "real readiness follows initialization, dependency outages, recovery and backend restart"
   ) {
     val infrastructure = (
       IntegrationServices.postgres,
@@ -47,6 +47,21 @@ class RuntimeSuite extends CatsEffectSuite:
             .exec()
         }.void
       )
+      val postgresUnavailable = Resource.make(IO.blocking {
+        DockerClientFactory
+          .instance()
+          .client()
+          .pauseContainerCmd(postgres.container.getContainerId)
+          .exec()
+      })(_ =>
+        IO.blocking {
+          DockerClientFactory
+            .instance()
+            .client()
+            .unpauseContainerCmd(postgres.container.getContainerId)
+            .exec()
+        }.void
+      )
 
       for
         _ <- app.use(server =>
@@ -64,6 +79,25 @@ class RuntimeSuite extends CatsEffectSuite:
                 server
               )
             )
+            _ <- RuntimeChecks.awaitReady(http, server, 200)
+            _ <- postgresUnavailable.use { _ =>
+              for
+                _ <- RuntimeChecks.awaitReady(http, server, 503) *>
+                  RuntimeChecks.live(http, server)
+                unavailableMetrics <- RuntimeChecks.get(
+                  http,
+                  server,
+                  "/metrics"
+                )
+                _ = assert(
+                  unavailableMetrics
+                    .body()
+                    .contains(
+                      "toolycity_dependency_up{dependency=\"postgres\"} 0"
+                    )
+                )
+              yield ()
+            }
             _ <- RuntimeChecks.awaitReady(http, server, 200)
             metrics <- RuntimeChecks.get(http, server, "/metrics")
             _ = assertEquals(metrics.statusCode(), 200)
