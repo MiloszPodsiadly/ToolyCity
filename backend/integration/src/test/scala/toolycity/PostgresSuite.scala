@@ -1,0 +1,155 @@
+package toolycity
+
+import cats.effect.{IO, Resource}
+import java.sql.{Connection, SQLException}
+import javax.sql.DataSource
+import munit.CatsEffectSuite
+import scala.concurrent.duration.*
+import scala.util.Using
+
+class PostgresSuite extends CatsEffectSuite:
+  override val munitIOTimeout = 90.seconds
+  override val munitTimeout = 2.minutes
+
+  test(
+    "PostgreSQL 19 runs PostGIS and Flyway with distinct roles and real transactions"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val target = fixture.database.target
+      val admin = target.dataSource(fixture.admin)
+      Database
+        .resource(fixture.database)
+        .use { database =>
+          for
+            before <- database.ready
+            _ = assertEquals(before, false)
+            deniedMigration <- Database
+              .migrate(target, fixture.database.credentials)
+              .attempt
+            _ = assert(
+              deniedMigration.left.toOption
+                .exists(_.getMessage.startsWith("Database migration failed"))
+            )
+            first <- Database.migrate(target, fixture.migrator)
+            second <- Database.migrate(target, fixture.migrator)
+            _ = assertEquals((first, second), (1, 0))
+            after <- database.ready
+            _ = assertEquals(after, true)
+            _ <- database.transaction(checkPostgis)
+            deniedDdl <- database
+              .transaction(
+                execute(_, "CREATE TABLE toolycity.forbidden (id integer)")
+              )
+              .attempt
+            _ = assertSqlState(deniedDdl, "42501")
+            _ <- database.transaction(checkApplicationRole)
+            _ <- transactionFixture(admin).use(_ => checkTransactions(database))
+            _ <- IO.blocking(fixture.container.stop())
+            disconnected <- database.ready
+            _ = assertEquals(disconnected, false)
+          yield database
+        }
+        .flatMap { closed =>
+          closed
+            .transaction(_ => ())
+            .attempt
+            .map(result => assert(result.isLeft))
+        }
+    }
+  }
+
+  private def transactionFixture(admin: DataSource): Resource[IO, Unit] =
+    def sql(command: String): IO[Unit] =
+      IO.blocking(Using.resource(admin.getConnection())(execute(_, command)))
+
+    Resource
+      .make(sql("CREATE SCHEMA tc001_transaction_test")) { _ =>
+        sql("DROP SCHEMA tc001_transaction_test CASCADE")
+      }
+      .evalTap { _ =>
+        sql(
+          """CREATE TABLE tc001_transaction_test.fixture (id integer PRIMARY KEY);
+          |GRANT USAGE ON SCHEMA tc001_transaction_test TO toolycity_app;
+          |GRANT SELECT, INSERT ON tc001_transaction_test.fixture TO toolycity_app""".stripMargin
+        )
+      }
+
+  private def checkTransactions(database: Database): IO[Unit] =
+    for
+      _ <- database.transaction(
+        execute(_, "INSERT INTO tc001_transaction_test.fixture VALUES (1)")
+      )
+      forcedRollback <- database.transaction { connection =>
+        execute(
+          connection,
+          "INSERT INTO tc001_transaction_test.fixture VALUES (2)"
+        )
+        throw new IllegalStateException("trigger rollback")
+      }.attempt
+      _ = assert(forcedRollback.isLeft)
+      ids <- database.transaction { connection =>
+        Using.Manager { use =>
+          val statement = use(connection.createStatement())
+          val rows = use(
+            statement.executeQuery(
+              "SELECT id FROM tc001_transaction_test.fixture ORDER BY id"
+            )
+          )
+          Iterator
+            .continually(rows.next())
+            .takeWhile(identity)
+            .map(_ => rows.getInt(1))
+            .toList
+        }.get
+      }
+      _ = assertEquals(ids, List(1))
+    yield ()
+
+  private def checkPostgis(connection: Connection): Unit =
+    Using.Manager { use =>
+      val statement = use(connection.createStatement())
+      val row = use(
+        statement.executeQuery(
+          """SELECT 1, current_setting('server_version'), current_setting('server_version_num')::int,
+          |  extversion,
+          |  ST_DWithin(ST_SetSRID(ST_Point(21.00, 52.22), 4326)::geography,
+          |             ST_SetSRID(ST_Point(21.01, 52.22), 4326)::geography, 1000),
+          |  ST_DWithin(ST_SetSRID(ST_Point(21.00, 52.22), 4326)::geography,
+          |             ST_SetSRID(ST_Point(21.01, 52.22), 4326)::geography, 100)
+          |FROM pg_extension WHERE extname = 'postgis'""".stripMargin
+        )
+      )
+      assert(row.next())
+      assertEquals(row.getInt(1), 1)
+      println(s"PostgreSQL ${row.getString(2)}, PostGIS ${row.getString(4)}")
+      assertEquals(row.getInt(3) / 10000, 19)
+      assertEquals(row.getString(4), "3.7.0")
+      assert(row.getBoolean(5))
+      assert(!row.getBoolean(6))
+    }.get
+
+  private def checkApplicationRole(connection: Connection): Unit =
+    Using.Manager { use =>
+      val statement = use(connection.createStatement())
+      val row = use(
+        statement.executeQuery(
+          """SELECT current_user, rolsuper, rolcreatedb, rolcreaterole
+          |FROM pg_roles WHERE rolname = current_user""".stripMargin
+        )
+      )
+      assert(row.next())
+      assertEquals(row.getString(1), "toolycity_app")
+      assert(!row.getBoolean(2) && !row.getBoolean(3) && !row.getBoolean(4))
+    }.get
+
+  private def execute(connection: Connection, sql: String): Unit =
+    Using.resource(connection.createStatement())(_.execute(sql))
+    ()
+
+  private def assertSqlState(
+      result: Either[Throwable, Unit],
+      expected: String
+  ): Unit =
+    result match
+      case Left(sql: SQLException) => assertEquals(sql.getSQLState, expected)
+      case _ => fail("Expected PostgreSQL permission error")
