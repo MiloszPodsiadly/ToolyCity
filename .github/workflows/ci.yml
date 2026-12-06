@@ -2,7 +2,11 @@ name: Backend CI
 
 on:
   push:
+    branches:
+      - master
   pull_request:
+    branches:
+      - master
 
 permissions:
   contents: read
@@ -118,16 +122,44 @@ jobs:
             exit 1
           fi
 
+          backend_startup_failure() {
+            printf 'Compose backend startup failed: %s\n' "$1" >&2
+            "${compose[@]}" ps --all backend >&2
+            exit 1
+          }
+
           ready=false
+          backend_state=unknown
+          last_http_status=000
+          last_health_status=missing
           for attempt in $(seq 1 90); do
+            if ! container_status="$(docker inspect --format '{{.State.Status}}|{{.State.ExitCode}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}' "$backend_id")"; then
+              backend_startup_failure "could not inspect the backend container"
+            fi
+            IFS='|' read -r backend_state backend_exit_code backend_restart_count last_health_status <<< "$container_status"
+            if [[ "$backend_state" == "exited" || "$backend_state" == "dead" || "$backend_state" == "restarting" ]]; then
+              backend_startup_failure "container state=$backend_state exit=$backend_exit_code health=$last_health_status"
+            fi
+            if [[ "$backend_restart_count" =~ ^[0-9]+$ ]] && (( backend_restart_count > 0 )); then
+              backend_startup_failure "container restarted during startup (count=$backend_restart_count, health=$last_health_status)"
+            fi
+            if [[ "$last_health_status" == "unhealthy" ]]; then
+              backend_startup_failure "Docker healthcheck reported unhealthy"
+            fi
             if status="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 3 http://127.0.0.1:8080/health/ready 2>/dev/null)"; then
-              if [[ "$status" == "200" ]]; then
-                ready=true
-                break
-              fi
+              last_http_status="$status"
+            fi
+            if [[ "$backend_state" == "running" && "$last_health_status" == "healthy" && "$last_http_status" == "200" ]]; then
+              ready=true
+              break
             fi
             sleep 2
           done
+          if [[ "$ready" != "true" ]]; then
+            printf 'Backend did not become ready before the deadline (state=%s, http=%s, health=%s).\n' "$backend_state" "$last_http_status" "$last_health_status" >&2
+            "${compose[@]}" ps --all backend >&2
+            exit 1
+          fi
           test "$ready" = "true"
           test "$(docker inspect --format '{{.State.Health.Status}}' "$backend_id")" = "healthy"
           curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/health/live > /dev/null

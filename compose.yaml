@@ -89,8 +89,18 @@ services:
       - /bin/sh
       - -ec
       - |
+        set -u
+        export LC_ALL=C
         umask 077
-        printf 'requirepass %s\n' "$$(cat /run/secrets/redis_password)" > /data/redis.conf
+        redis_password="$$(cat /run/secrets/redis_password)"
+        case "$$redis_password" in
+          ''|*[!A-Za-z0-9._-]*)
+            echo 'Redis password must contain only ASCII letters, digits, dot, underscore, or hyphen' >&2
+            exit 1
+            ;;
+        esac
+        printf 'requirepass %s\n' "$$redis_password" > /data/redis.conf
+        unset redis_password
         exec docker-entrypoint.sh redis-server /data/redis.conf --save "" --appendonly no --maxmemory 128mb --maxmemory-policy allkeys-lru --maxclients 64
     secrets:
       - redis_password
