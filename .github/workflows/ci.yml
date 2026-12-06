@@ -1,0 +1,195 @@
+name: Backend CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: ${{ matrix.job.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.job.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - id: unit
+            name: Backend format, compile, and unit tests
+            timeout: 20
+          - id: integration
+            name: Docker and Compose integration tests
+            timeout: 45
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version-file: backend/.java-version
+          cache: sbt
+          cache-dependency-path: |
+            backend/.java-version
+            backend/.scalafmt.conf
+            backend/build.sbt
+            backend/project/build.properties
+            backend/project/plugins.sbt
+      - id: sbt-version
+        name: Read the pinned sbt version
+        run: echo "version=$(sed -n 's/^sbt\.version=//p' project/build.properties)" >> "$GITHUB_OUTPUT"
+      - uses: sbt/setup-sbt@c7d2d6258b4bd0d3ec5129e6b3453199d3c79729 # v1.5.8
+        with:
+          sbt-runner-version: ${{ steps.sbt-version.outputs.version }}
+          disk-cache: 'false'
+      - name: Check formatting, compile, and run unit tests
+        if: matrix.job.id == 'unit'
+        run: sbt "scalafmtCheckAll ; scalafmtSbtCheck ; integration/scalafmtCheckAll ; compile ; testFull"
+      - name: Run storage script unit tests
+        if: matrix.job.id == 'unit'
+        working-directory: .
+        shell: bash
+        run: python3 -m unittest scripts.test_storage_usage
+      - name: Run Docker integration tests
+        if: matrix.job.id == 'integration'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker version
+          test "$(uname -m)" = "x86_64"
+          test "$(docker info --format '{{.OSType}}/{{.Architecture}}')" = "linux/x86_64"
+          sbt integration/testFull
+      - name: Create isolated Compose credentials
+        if: matrix.job.id == 'integration'
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          project="toolycity-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          env_file="$RUNNER_TEMP/${project}.env"
+          printf 'TOOLYCITY_CI_PROJECT=%s\n' "$project" >> "$GITHUB_ENV"
+          printf 'TOOLYCITY_CI_ENV_FILE=%s\n' "$env_file" >> "$GITHUB_ENV"
+          printf 'TOOLYCITY_DB_NAME=toolycity\nTOOLYCITY_HTTP_PORT=8080\n' > "$env_file"
+          for name in TOOLYCITY_POSTGRES_ADMIN_PASSWORD TOOLYCITY_MIGRATION_PASSWORD TOOLYCITY_DB_PASSWORD TOOLYCITY_REDIS_PASSWORD; do
+            value="$(openssl rand -hex 32)"
+            printf '::add-mask::%s\n' "$value"
+            printf '%s=%s\n' "$name" "$value" >> "$env_file"
+          done
+      - name: Build and verify isolated Compose runtime
+        if: matrix.job.id == 'integration'
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          compose=(docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file infrastructure/docker/images.env --env-file "$TOOLYCITY_CI_ENV_FILE")
+          "${compose[@]}" config --quiet
+          "${compose[@]}" pull postgres kafka redis
+          source infrastructure/docker/images.env
+          docker pull "$JAVA_BUILDER_IMAGE"
+          docker pull "$JAVA_RUNTIME_IMAGE"
+          for image in "$POSTGIS_IMAGE" "$KAFKA_IMAGE" "$REDIS_IMAGE" "$JAVA_BUILDER_IMAGE" "$JAVA_RUNTIME_IMAGE"; do
+            platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")"
+            test "$platform" = "linux/amd64"
+          done
+          "${compose[@]}" build backend migrate
+          app_image="${TOOLYCITY_CI_PROJECT}-app:local"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$app_image")" = "linux/amd64"
+          "${compose[@]}" up --detach --no-build
+
+          migration_id="$("${compose[@]}" ps --all --quiet migrate)"
+          test -n "$migration_id"
+          test "$(docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$migration_id")" = "exited:0"
+          backend_id="$("${compose[@]}" ps --quiet backend)"
+          test -n "$backend_id"
+          test "$(docker inspect --format '{{.State.Status}}' "$backend_id")" = "running"
+          test "$(docker inspect --format '{{.Config.Image}}' "$migration_id")" = "$(docker inspect --format '{{.Config.Image}}' "$backend_id")"
+          test "$(docker inspect --format '{{.Image}}' "$migration_id")" = "$(docker inspect --format '{{.Image}}' "$backend_id")"
+          test "$(docker inspect --format '{{.Config.User}}' "$backend_id")" = "10001:10001"
+          test "$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$backend_id")" = "true"
+          test "$(docker port "$backend_id" 8080/tcp)" = "127.0.0.1:8080"
+          backend_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$backend_id")"
+          if grep -q '^TOOLYCITY_MIGRATION_PASSWORD=' <<< "$backend_env"; then
+            echo "Migration credentials are present in the backend environment" >&2
+            exit 1
+          fi
+
+          backend_startup_failure() {
+            printf 'Compose backend startup failed: %s\n' "$1" >&2
+            "${compose[@]}" ps --all backend >&2
+            exit 1
+          }
+
+          ready=false
+          backend_state=unknown
+          last_http_status=000
+          last_health_status=missing
+          for attempt in $(seq 1 90); do
+            if ! container_status="$(docker inspect --format '{{.State.Status}}|{{.State.ExitCode}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}' "$backend_id")"; then
+              backend_startup_failure "could not inspect the backend container"
+            fi
+            IFS='|' read -r backend_state backend_exit_code backend_restart_count last_health_status <<< "$container_status"
+            if [[ "$backend_state" == "exited" || "$backend_state" == "dead" || "$backend_state" == "restarting" ]]; then
+              backend_startup_failure "container state=$backend_state exit=$backend_exit_code health=$last_health_status"
+            fi
+            if [[ "$backend_restart_count" =~ ^[0-9]+$ ]] && (( backend_restart_count > 0 )); then
+              backend_startup_failure "container restarted during startup (count=$backend_restart_count, health=$last_health_status)"
+            fi
+            if [[ "$last_health_status" == "unhealthy" ]]; then
+              backend_startup_failure "Docker healthcheck reported unhealthy"
+            fi
+            if status="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 3 http://127.0.0.1:8080/health/ready 2>/dev/null)"; then
+              last_http_status="$status"
+            fi
+            if [[ "$backend_state" == "running" && "$last_health_status" == "healthy" && "$last_http_status" == "200" ]]; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$ready" != "true" ]]; then
+            printf 'Backend did not become ready before the deadline (state=%s, http=%s, health=%s).\n' "$backend_state" "$last_http_status" "$last_health_status" >&2
+            "${compose[@]}" ps --all backend >&2
+            exit 1
+          fi
+          test "$ready" = "true"
+          test "$(docker inspect --format '{{.State.Health.Status}}' "$backend_id")" = "healthy"
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/health/live > /dev/null
+          metrics="$(curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/metrics)"
+          for dependency in postgres kafka redis; do
+            grep -Fxq "toolycity_dependency_up{dependency=\"$dependency\"} 1" <<< "$metrics"
+          done
+      - name: Show Compose service status after failure
+        if: failure() && matrix.job.id == 'integration'
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${TOOLYCITY_CI_ENV_FILE:-}" && -n "${TOOLYCITY_CI_PROJECT:-}" && -f "$TOOLYCITY_CI_ENV_FILE" ]]; then
+            docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file infrastructure/docker/images.env --env-file "$TOOLYCITY_CI_ENV_FILE" ps --all
+          fi
+      - name: Clean up isolated Compose project
+        if: always() && matrix.job.id == 'integration'
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${TOOLYCITY_CI_ENV_FILE:-}" && -n "${TOOLYCITY_CI_PROJECT:-}" && -f "$TOOLYCITY_CI_ENV_FILE" ]]; then
+            set +e
+            docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file infrastructure/docker/images.env --env-file "$TOOLYCITY_CI_ENV_FILE" down --volumes --remove-orphans
+            down_status=$?
+            rm -f -- "$TOOLYCITY_CI_ENV_FILE"
+            remove_status=$?
+            if [[ "$down_status" -ne 0 ]]; then
+              exit "$down_status"
+            fi
+            exit "$remove_status"
+          fi

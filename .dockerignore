@@ -1,0 +1,11 @@
+.git
+.idea
+.tools
+**/.bsp
+**/.metals
+**/target
+.env
+.env.*
+!.env.example
+/infrastructure/docker/images.env
+/docs
