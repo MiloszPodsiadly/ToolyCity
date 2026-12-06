@@ -4,6 +4,16 @@ x-logs: &logs
     max-size: "10m"
     max-file: "3"
 
+x-application: &application
+  image: ${COMPOSE_PROJECT_NAME:-toolycity}-app:local
+  pull_policy: build
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+    args:
+      JAVA_BUILDER_IMAGE: ${JAVA_BUILDER_IMAGE:?Load infrastructure/docker/images.env}
+      JAVA_RUNTIME_IMAGE: ${JAVA_RUNTIME_IMAGE:?Load infrastructure/docker/images.env}
+
 services:
   postgres:
     image: ${POSTGIS_IMAGE:?Load infrastructure/docker/images.env}
@@ -14,8 +24,6 @@ services:
       POSTGRES_PASSWORD: ${TOOLYCITY_POSTGRES_ADMIN_PASSWORD:?Set a local PostgreSQL admin password}
       TOOLYCITY_DB_PASSWORD: ${TOOLYCITY_DB_PASSWORD:?Set a local PostgreSQL application password}
       TOOLYCITY_MIGRATION_PASSWORD: ${TOOLYCITY_MIGRATION_PASSWORD:?Set a local PostgreSQL migration password}
-    ports:
-      - "127.0.0.1:${TOOLYCITY_DB_PORT:?Set the local PostgreSQL port}:5432"
     volumes:
       - postgres:/var/lib/postgresql
       - ./infrastructure/docker/postgres/20-toolycity-roles.sh:/docker-entrypoint-initdb.d/20-toolycity-roles.sh:ro
@@ -24,6 +32,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+      start_period: 10s
     logging: *logs
     networks: [local]
 
@@ -33,9 +42,9 @@ services:
       CLUSTER_ID: M_JAgtQrSJ2QHYff_XJxAA
       KAFKA_NODE_ID: "1"
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: HOST:PLAINTEXT,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
-      KAFKA_LISTENERS: HOST://:9092,INTERNAL://:29092,CONTROLLER://:29093
-      KAFKA_ADVERTISED_LISTENERS: HOST://127.0.0.1:${TOOLYCITY_KAFKA_PORT:?Set the local Kafka port},INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_LISTENERS: INTERNAL://:29092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
@@ -59,13 +68,10 @@ services:
       KAFKA_LOG_SEGMENT_DELETE_DELAY_MS: "30000"
       KAFKA_LOG_INDEX_SIZE_MAX_BYTES: "1048576"
       KAFKA_METADATA_LOG_SEGMENT_BYTES: "8388608"
-      KAFKA_METADATA_MAX_RETENTION_BYTES: "67108864"
       KAFKA_METADATA_MAX_RETENTION_MS: "86400000"
       KAFKA_MESSAGE_MAX_BYTES: "1048576"
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
       KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
-    ports:
-      - "127.0.0.1:${TOOLYCITY_KAFKA_PORT:?Set the local Kafka port}:9092"
     volumes:
       - kafka:/var/lib/kafka/data
     healthcheck:
@@ -73,42 +79,105 @@ services:
       interval: 10s
       timeout: 8s
       retries: 12
+      start_period: 20s
     logging: *logs
     networks: [local]
 
   redis:
     image: ${REDIS_IMAGE:?Load infrastructure/docker/images.env}
-    environment:
-      TOOLYCITY_REDIS_PASSWORD: ${TOOLYCITY_REDIS_PASSWORD:?Set a local Redis password}
     command:
-      - redis-server
-      - --save
-      - ""
-      - --appendonly
-      - "no"
-      - --maxmemory
-      - 128mb
-      - --maxmemory-policy
-      - allkeys-lru
-      - --maxclients
-      - "64"
-      - --requirepass
-      - ${TOOLYCITY_REDIS_PASSWORD}
-    ports:
-      - "127.0.0.1:${TOOLYCITY_REDIS_PORT:?Set the local Redis port}:6379"
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        printf 'requirepass %s\n' "$$(cat /run/secrets/redis_password)" > /data/redis.conf
+        exec docker-entrypoint.sh redis-server /data/redis.conf --save "" --appendonly no --maxmemory 128mb --maxmemory-policy allkeys-lru --maxclients 64
+    secrets:
+      - redis_password
     tmpfs:
       - /data:size=16m,mode=1777
     healthcheck:
-      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$TOOLYCITY_REDIS_PASSWORD\" redis-cli ping | grep -qx PONG"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_password)\" redis-cli ping | grep -qx PONG"]
       interval: 5s
       timeout: 3s
       retries: 12
+      start_period: 5s
+    logging: *logs
+    networks: [local]
+
+  migrate:
+    <<: *application
+    command: ["migrate"]
+    restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    environment:
+      TOOLYCITY_DB_HOST: postgres
+      TOOLYCITY_DB_PORT: "5432"
+      TOOLYCITY_DB_NAME: ${TOOLYCITY_DB_NAME:-toolycity}
+      TOOLYCITY_DB_TIMEOUT_SECONDS: "2"
+      TOOLYCITY_MIGRATION_PASSWORD: ${TOOLYCITY_MIGRATION_PASSWORD:?Set a local PostgreSQL migration password}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    stop_grace_period: 15s
+    logging: *logs
+    networks: [local]
+
+  backend:
+    <<: *application
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    environment:
+      TOOLYCITY_HTTP_HOST: 0.0.0.0
+      TOOLYCITY_HTTP_PORT: "8080"
+      TOOLYCITY_HTTP_SHUTDOWN_MS: "5000"
+      TOOLYCITY_HEALTH_INTERVAL_MS: "2000"
+      TOOLYCITY_HEALTH_TIMEOUT_MS: "2500"
+      TOOLYCITY_DB_HOST: postgres
+      TOOLYCITY_DB_PORT: "5432"
+      TOOLYCITY_DB_NAME: ${TOOLYCITY_DB_NAME:-toolycity}
+      TOOLYCITY_DB_TIMEOUT_SECONDS: "2"
+      TOOLYCITY_DB_POOL_SIZE: "4"
+      TOOLYCITY_DB_PASSWORD: ${TOOLYCITY_DB_PASSWORD:?Set a local PostgreSQL application password}
+      TOOLYCITY_KAFKA_HOST: kafka
+      TOOLYCITY_KAFKA_PORT: "29092"
+      TOOLYCITY_REDIS_HOST: redis
+      TOOLYCITY_REDIS_PORT: "6379"
+      TOOLYCITY_REDIS_PASSWORD: ${TOOLYCITY_REDIS_PASSWORD:?Set a local Redis password}
+    ports:
+      - "127.0.0.1:${TOOLYCITY_HTTP_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "java", "-cp", "/opt/toolycity/lib/*", "toolycity.HealthProbe", "/health/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 45s
+    stop_grace_period: 15s
     logging: *logs
     networks: [local]
 
 volumes:
   postgres:
   kafka:
+
+secrets:
+  redis_password:
+    environment: TOOLYCITY_REDIS_PASSWORD
 
 networks:
   local:
