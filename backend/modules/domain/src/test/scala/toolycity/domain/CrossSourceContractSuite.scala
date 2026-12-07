@@ -46,7 +46,9 @@ final class CrossSourceContractSuite extends FunSuite:
     "Warsaw style vehicle data preserves display references and unresolved time"
   ) {
     val feedId = right(FeedId.from(providerId, "json-gps"))
-    val source = right(RealtimeSourceContext.from(realtimeNamespace, feedId))
+    val source = right(
+      RealtimeSourceContext.from(datasetA, realtimeNamespace, feedId)
+    )
     val localTime = right(
       UnresolvedLocalTimestamp.from(
         LocalDateTime.parse("2026-10-25T02:30:00"),
@@ -126,7 +128,8 @@ final class CrossSourceContractSuite extends FunSuite:
     val scheduleNamespace = SourceNamespace.forDataset(datasetA)
     val stopId = right(StopId.from(scheduleNamespace, "stop-1"))
     val feedId = right(FeedId.from(providerId, "estimated-departures"))
-    val source = right(RealtimeSourceContext.from(scheduleNamespace, feedId))
+    val source =
+      right(RealtimeSourceContext.from(datasetA, scheduleNamespace, feedId))
     val metadata = right(
       ObservationMetadata.from(
         source,

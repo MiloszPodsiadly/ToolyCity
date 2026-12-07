@@ -135,11 +135,14 @@ object ServiceExceptionDate:
     else Right(new ServiceExceptionDate(date, exception))
 
 final class ServiceCalendar private (
+    val scheduleVersionId: ScheduleVersionId,
     val serviceId: ServiceId,
     val weekly: Option[WeeklyService],
     val exceptions: Vector[ServiceExceptionDate],
     private val exceptionsByDate: Map[ServiceDate, ServiceException]
 ):
+  def datasetId: DatasetId = scheduleVersionId.datasetId
+
   def runsOn(date: ServiceDate): Boolean =
     exceptionsByDate.get(date) match
       case Some(ServiceException.Added)   => true
@@ -148,13 +151,13 @@ final class ServiceCalendar private (
 
 object ServiceCalendar:
   def from(
+      scheduleVersionId: ScheduleVersionId,
       serviceId: ServiceId,
       weekly: Option[WeeklyService],
       exceptions: Vector[ServiceExceptionDate]
   ): Either[DomainError, ServiceCalendar] =
-    if IdentifierValidation.isNull(
-        serviceId
-      ) || weekly == null || exceptions == null
+    if scheduleVersionId == null || IdentifierValidation.isNull(serviceId) ||
+      weekly == null || exceptions == null
     then Left(InvalidSchedule("service calendar fields must be present"))
     else if weekly.exists(IdentifierValidation.isNull) || exceptions.exists(
         IdentifierValidation.isNull
@@ -166,9 +169,14 @@ object ServiceCalendar:
           "service calendar must not contain duplicate exception dates"
         )
       )
+    else if serviceId.namespace != SourceNamespace.forDataset(
+        scheduleVersionId.datasetId
+      )
+    then Left(InconsistentReference("service calendar schedule version"))
     else
       Right(
         new ServiceCalendar(
+          scheduleVersionId,
           serviceId,
           weekly,
           exceptions,

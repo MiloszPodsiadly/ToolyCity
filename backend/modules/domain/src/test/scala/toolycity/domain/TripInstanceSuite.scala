@@ -126,7 +126,14 @@ final class TripInstanceSuite extends ScalaCheckSuite:
     val weekly = right(
       WeeklyService.from(start, end, DayOfWeek.values().toSet)
     )
-    right(ServiceCalendar.from(trip.serviceId, Some(weekly), Vector.empty))
+    right(
+      ServiceCalendar.from(
+        trip.scheduleVersionId,
+        trip.serviceId,
+        Some(weekly),
+        Vector.empty
+      )
+    )
 
   private def resolve(
       source: SourceTripReference,
@@ -298,13 +305,19 @@ final class TripInstanceSuite extends ScalaCheckSuite:
     )
     val missingService = right(
       ServiceCalendar.from(
+        trip.scheduleVersionId,
         right(ServiceId.from(namespace, "different-service")),
         None,
         Vector.empty
       )
     )
     val inactiveService = right(
-      ServiceCalendar.from(trip.serviceId, None, Vector.empty)
+      ServiceCalendar.from(
+        trip.scheduleVersionId,
+        trip.serviceId,
+        None,
+        Vector.empty
+      )
     )
     val outsidePeriod = right(
       ScheduleVersion.from(
@@ -344,6 +357,135 @@ final class TripInstanceSuite extends ScalaCheckSuite:
       TripReferenceStatus.Unresolved(
         TripResolutionReason.MissingScheduleEvidence
       )
+    )
+  }
+
+  test("service calendars are bound to their source schedule version") {
+    val versionOneTrip = makeTrip(versionName = "schedule-v1")
+    val versionTwoTrip = makeTrip(versionName = "schedule-v2")
+    val monday = serviceDate
+    val tuesday = right(ServiceDate.from(LocalDate.parse("2026-12-08")))
+    val calendarRangeStart =
+      right(ServiceDate.from(LocalDate.parse("2026-12-01")))
+    val calendarRangeEnd =
+      right(ServiceDate.from(LocalDate.parse("2026-12-31")))
+    val mondayService = right(
+      WeeklyService.from(
+        calendarRangeStart,
+        calendarRangeEnd,
+        Set(DayOfWeek.MONDAY)
+      )
+    )
+    val tuesdayService = right(
+      WeeklyService.from(
+        calendarRangeStart,
+        calendarRangeEnd,
+        Set(DayOfWeek.TUESDAY)
+      )
+    )
+    val mondayAddition = right(
+      ServiceExceptionDate.from(monday, ServiceException.Added)
+    )
+    val versionOneCalendar = right(
+      ServiceCalendar.from(
+        versionOneTrip.scheduleVersionId,
+        versionOneTrip.serviceId,
+        Some(mondayService),
+        Vector.empty
+      )
+    )
+    val versionTwoCalendar = right(
+      ServiceCalendar.from(
+        versionTwoTrip.scheduleVersionId,
+        versionTwoTrip.serviceId,
+        Some(tuesdayService),
+        Vector(mondayAddition)
+      )
+    )
+    val versionTwo = scheduleVersionFor(versionTwoTrip)
+    val versionOne = scheduleVersionFor(versionOneTrip)
+    val versionTwoSource = sourceReference(versionTwoTrip, date = Some(monday))
+    val versionOneSource = sourceReference(versionOneTrip, date = Some(monday))
+    val wrongDataset = right(DatasetId.from(providerId, "other-dataset"))
+    val wrongDatasetService = right(
+      ServiceId.from(SourceNamespace.forDataset(wrongDataset), "service-01")
+    )
+
+    assert(
+      versionOneCalendar.runsOn(monday) &&
+        !versionOneCalendar.runsOn(tuesday) &&
+        versionTwoCalendar.runsOn(monday) &&
+        versionTwoCalendar.runsOn(tuesday)
+    )
+    assert(
+      resolve(
+        versionTwoSource,
+        versionTwoTrip,
+        versionTwo,
+        versionTwoCalendar
+      ).status.isInstanceOf[TripReferenceStatus.Resolved]
+    )
+    assert(
+      resolve(
+        versionTwoSource,
+        versionTwoTrip,
+        versionTwo,
+        versionOneCalendar
+      ).status
+        .isInstanceOf[TripReferenceStatus.Unresolved]
+    )
+    assert(
+      resolve(
+        versionOneSource,
+        versionOneTrip,
+        versionOne,
+        versionTwoCalendar
+      ).status.isInstanceOf[TripReferenceStatus.Unresolved]
+    )
+    assert(
+      ServiceCalendar
+        .from(
+          versionTwoTrip.scheduleVersionId,
+          wrongDatasetService,
+          None,
+          Vector.empty
+        )
+        .isLeft
+    )
+    val removedMonday = right(
+      ServiceExceptionDate.from(monday, ServiceException.Removed)
+    )
+    val removedCalendar = right(
+      ServiceCalendar.from(
+        versionTwoTrip.scheduleVersionId,
+        versionTwoTrip.serviceId,
+        Some(tuesdayService),
+        Vector(removedMonday)
+      )
+    )
+    assert(
+      resolve(
+        versionTwoSource,
+        versionTwoTrip,
+        versionTwo,
+        removedCalendar
+      ).status.isInstanceOf[TripReferenceStatus.Unresolved]
+    )
+    val exceptionOnlyCalendar = right(
+      ServiceCalendar.from(
+        versionTwoTrip.scheduleVersionId,
+        versionTwoTrip.serviceId,
+        None,
+        Vector(mondayAddition)
+      )
+    )
+    assert(
+      resolve(
+        versionTwoSource,
+        versionTwoTrip,
+        versionTwo,
+        exceptionOnlyCalendar
+      ).status.isInstanceOf[TripReferenceStatus.Resolved]
     )
   }
 

@@ -115,7 +115,7 @@ final class ServiceAlert private (
     val cause: Option[AlertCause],
     val effect: Option[AlertEffect],
     val selectors: Option[Vector[AlertSelector]]
-):
+) extends RealtimeCandidate:
   def source: RealtimeSourceContext = metadata.source
 
 object ServiceAlert:

@@ -13,7 +13,9 @@ final class AlertSuite extends FunSuite:
   )
   private val namespace = SourceNamespace.forDataset(datasetId)
   private val feedId = right(FeedId.from(providerId, "alerts-feed"))
-  private val source = right(RealtimeSourceContext.from(namespace, feedId))
+  private val source = right(
+    RealtimeSourceContext.from(datasetId, namespace, feedId)
+  )
   private val metadata = right(
     ObservationMetadata.from(
       source,

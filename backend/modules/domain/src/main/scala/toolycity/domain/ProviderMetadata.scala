@@ -253,6 +253,13 @@ enum FeedUpdateSemantics:
       case FullAndDelta(value)                => value
       case FullOnly | Unknown | NotApplicable => DeltaRemovalSupport.Unsupported
 
+object FeedUpdateSemantics:
+  private[domain] def containsNullValue(value: FeedUpdateSemantics): Boolean =
+    value match
+      case DeltaOnly(removals)    => removals == null
+      case FullAndDelta(removals) => removals == null
+      case _                      => false
+
 final class FeedDescriptor private (
     val id: FeedId,
     val kind: FeedKind,
@@ -339,16 +346,19 @@ object FeedDescriptor:
       Left(
         InvalidProviderMetadata("feed capability declarations must be unique")
       )
+    else if FeedUpdateSemantics.containsNullValue(updateSemantics) then
+      Left(
+        InvalidProviderMetadata("feed update semantics values must not be null")
+      )
     else if capabilities.exists(declaration =>
-        declaration.support == CapabilitySupport.Supported &&
-          FeedDescriptor
-            .compatibility(
-              kind,
-              format,
-              declaration.capability,
-              updateSemantics
-            )
-            .contains(false)
+        FeedDescriptor
+          .compatibility(
+            kind,
+            format,
+            declaration.capability,
+            updateSemantics
+          )
+          .contains(false)
       )
     then
       Left(
@@ -376,7 +386,9 @@ object FeedDescriptor:
   ): Option[Boolean] =
     if kind.isInstanceOf[FeedKind.Other] ||
       format.isInstanceOf[SourceFormat.Other] ||
-      format == SourceFormat.Unknown
+      format == SourceFormat.Unknown ||
+      (kind != FeedKind.StaticSchedule &&
+        updateSemantics == FeedUpdateSemantics.Unknown)
     then None
     else
       val kindMatches = capability match
@@ -399,7 +411,7 @@ object FeedDescriptor:
       val formatMatches = capability match
         case TransitCapability.StaticSchedule |
             TransitCapability.RouteGeometry =>
-          format == SourceFormat.GtfsSchedule
+          format == SourceFormat.GtfsSchedule || format == SourceFormat.Json
         case _ =>
           format == SourceFormat.GtfsRealtime || format == SourceFormat.Json
       val updateSemanticsMatch = kind match
@@ -420,6 +432,10 @@ enum ProviderOperationalState:
   case Degraded
   case Unavailable
   case Disabled
+
+enum AdmissionPurpose:
+  case Production
+  case ControlledValidation
 
 final class ProviderMetadata private (
     val providerId: ProviderId,
@@ -476,11 +492,12 @@ final class ProviderMetadata private (
       capability: TransitCapability,
       region: Option[RegionId] = None,
       network: Option[NetworkId] = None,
-      mode: Option[TransportMode] = None
+      mode: Option[TransportMode] = None,
+      purpose: AdmissionPurpose = AdmissionPurpose.Production
   ): Either[RequestNotAdmitted, AuthorizedSourceScope] =
     val selectors = Vector(region, network, mode)
     if feedId == null || datasetId == null || identityNamespace == null ||
-      capability == null || selectors.exists(_ == null) ||
+      capability == null || purpose == null || selectors.exists(_ == null) ||
       selectors.exists(_.exists(IdentifierValidation.isNull)) ||
       mode.exists(TransportMode.containsNullValue)
     then Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
@@ -494,6 +511,11 @@ final class ProviderMetadata private (
         case None =>
           Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
         case Some(feed) if !feed.hasScope(identityNamespace, datasetId) =>
+          Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+        case Some(_)
+            if (capability == TransitCapability.StaticSchedule ||
+              capability == TransitCapability.RouteGeometry) &&
+              identityNamespace != SourceNamespace.forDataset(datasetId) =>
           Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
         case Some(feed) if feed.declaration(capability).isEmpty =>
           Left(RequestNotAdmitted(RequestAdmissionProblem.UnknownCapability))
@@ -535,6 +557,16 @@ final class ProviderMetadata private (
             Left(
               RequestNotAdmitted(RequestAdmissionProblem.CapabilityUnverified)
             )
+          else if certification == ProviderCertification.Rejected then
+            Left(
+              RequestNotAdmitted(RequestAdmissionProblem.CertificationRejected)
+            )
+          else if certification == ProviderCertification.Proposed &&
+            purpose == AdmissionPurpose.Production
+          then
+            Left(
+              RequestNotAdmitted(RequestAdmissionProblem.CertificationRequired)
+            )
           else if operationalState == ProviderOperationalState.Unavailable ||
             operationalState == ProviderOperationalState.Disabled
           then
@@ -551,7 +583,8 @@ final class ProviderMetadata private (
                 capability,
                 region,
                 network,
-                mode
+                mode,
+                purpose
               )
             )
 
@@ -654,7 +687,8 @@ final class AuthorizedSourceScope private[domain] (
     val capability: TransitCapability,
     val region: Option[RegionId],
     val network: Option[NetworkId],
-    val mode: Option[TransportMode]
+    val mode: Option[TransportMode],
+    val purpose: AdmissionPurpose
 ):
   def providerId: ProviderId = metadata.providerId
   def feedId: FeedId = feed.id

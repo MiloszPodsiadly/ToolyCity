@@ -19,6 +19,9 @@ final class ServiceCalendarSuite extends ScalaCheckSuite:
   private def serviceDate(value: String): ServiceDate =
     right(ServiceDate.from(LocalDate.parse(value)))
 
+  private def scheduleVersionId(datasetId: DatasetId): ScheduleVersionId =
+    right(ScheduleVersionId.from(datasetId, "calendar-test-v1"))
+
   private def instantFor(date: String, time: String): Instant =
     right(
       ServiceDay
@@ -153,7 +156,12 @@ final class ServiceCalendarSuite extends ScalaCheckSuite:
       )
     )
     val calendar = right(
-      ServiceCalendar.from(serviceId, Some(weekly), Vector(additions, removal))
+      ServiceCalendar.from(
+        scheduleVersionId(dataset),
+        serviceId,
+        Some(weekly),
+        Vector(additions, removal)
+      )
     )
 
     assert(calendar.runsOn(serviceDate("2026-12-07")))
@@ -183,7 +191,14 @@ final class ServiceCalendarSuite extends ScalaCheckSuite:
         ServiceException.Added
       )
     )
-    val calendar = right(ServiceCalendar.from(serviceId, None, Vector(added)))
+    val calendar = right(
+      ServiceCalendar.from(
+        scheduleVersionId(dataset),
+        serviceId,
+        None,
+        Vector(added)
+      )
+    )
 
     assert(calendar.runsOn(serviceDate("2030-01-01")))
     assert(!calendar.runsOn(serviceDate("2030-01-02")))
@@ -204,8 +219,21 @@ final class ServiceCalendarSuite extends ScalaCheckSuite:
     val removed =
       right(ServiceExceptionDate.from(date, ServiceException.Removed))
 
-    assert(ServiceCalendar.from(serviceId, None, Vector(added, removed)).isLeft)
-    assert(ServiceCalendar.from(serviceId, None, Vector(added, added)).isLeft)
+    assert(
+      ServiceCalendar
+        .from(
+          scheduleVersionId(dataset),
+          serviceId,
+          None,
+          Vector(added, removed)
+        )
+        .isLeft
+    )
+    assert(
+      ServiceCalendar
+        .from(scheduleVersionId(dataset), serviceId, None, Vector(added, added))
+        .isLeft
+    )
   }
 
   property(

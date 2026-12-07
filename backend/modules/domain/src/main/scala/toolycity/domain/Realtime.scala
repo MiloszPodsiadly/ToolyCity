@@ -1,6 +1,10 @@
 package toolycity.domain
 
-import java.time.Instant
+import java.time.{Instant, ZoneId}
+
+/** Structural realtime data; a capability-specific FeedSnapshot admits it. */
+trait RealtimeCandidate:
+  def metadata: ObservationMetadata
 
 enum Evidence[+A]:
   case Observed(value: A)
@@ -9,7 +13,161 @@ enum Evidence[+A]:
   case Unavailable
   case Unknown
 
+enum ScheduledEventKind:
+  case Arrival
+  case Departure
+
+final class ScheduledStopOccurrence private (
+    val tripInstance: TripInstanceKey,
+    val stopSequence: StopSequence,
+    val stopId: StopId,
+    val eventKind: ScheduledEventKind,
+    val scheduleTimezone: ZoneId,
+    val scheduledAt: Instant,
+    private val stopIdIsUnique: Boolean
+):
+  private[domain] def matchesSourceStop(stop: SourceStopReference): Boolean =
+    stop.sequence match
+      case Some(sequence) =>
+        sequence == stopSequence && stop.stopId.forall(_ == stopId)
+      case None => stop.stopId.contains(stopId) && stopIdIsUnique
+
+  private[domain] def matchesDeparture(
+      sourceStopId: StopId,
+      sourceSequence: Option[StopSequence]
+  ): Boolean =
+    sourceSequence match
+      case Some(sequence) =>
+        sequence == stopSequence && sourceStopId == stopId
+      case None => sourceStopId == stopId && stopIdIsUnique
+
+object ScheduledStopOccurrence:
+  def from(
+      tripReference: TripReference,
+      trip: Trip,
+      sourceStop: SourceStopReference,
+      eventKind: ScheduledEventKind,
+      scheduleTimezone: ZoneId
+  ): Either[DomainError, ScheduledStopOccurrence] =
+    if tripReference == null || trip == null || sourceStop == null ||
+      eventKind == null || scheduleTimezone == null
+    then
+      Left(
+        InvalidObservation("scheduled stop occurrence fields must be present")
+      )
+    else
+      tripReference.status match
+        case TripReferenceStatus.Resolved(key) =>
+          val activeRelationship = tripReference.source.relationship match
+            case SourceTripRelationship.Scheduled |
+                SourceTripRelationship.Unscheduled =>
+              true
+            case _ => false
+          if !activeRelationship ||
+            key.trip.tripId != trip.id ||
+            key.trip.scheduleVersionId != trip.scheduleVersionId ||
+            tripReference.source.tripId != Some(trip.id) ||
+            tripReference.source.serviceDate != Some(key.serviceDate)
+          then Left(InconsistentReference("scheduled stop trip occurrence"))
+          else
+            val candidates = sourceStop.sequence match
+              case Some(sequence) =>
+                trip.stopTimes.filter(_.sequence == sequence)
+              case None =>
+                sourceStop.stopId.toVector.flatMap(stopId =>
+                  trip.stopTimes.filter(_.stopId == stopId)
+                )
+            if candidates.size != 1 then
+              Left(InvalidObservation("stop reference is missing or ambiguous"))
+            else
+              val stopTime = candidates.head
+              if sourceStop.stopId.exists(_ != stopTime.stopId) then
+                Left(
+                  InvalidObservation(
+                    "stop ID does not match the scheduled sequence"
+                  )
+                )
+              else
+                val eventTime = eventKind match
+                  case ScheduledEventKind.Arrival   => stopTime.arrival
+                  case ScheduledEventKind.Departure => stopTime.departure
+                eventTime match
+                  case None =>
+                    Left(
+                      InvalidObservation(
+                        "scheduled stop event has no applicable baseline time"
+                      )
+                    )
+                  case Some(templateTime) =>
+                    scheduledServiceTime(trip, key, templateTime).flatMap {
+                      scheduledTime =>
+                        ServiceDay
+                          .from(key.serviceDate, scheduleTimezone)
+                          .flatMap(_.instantFor(scheduledTime))
+                          .map { instant =>
+                            new ScheduledStopOccurrence(
+                              key,
+                              stopTime.sequence,
+                              stopTime.stopId,
+                              eventKind,
+                              scheduleTimezone,
+                              instant,
+                              trip.stopTimes
+                                .count(_.stopId == stopTime.stopId) == 1
+                            )
+                          }
+                    }
+        case _ =>
+          Left(
+            InvalidObservation(
+              "scheduled stop occurrence requires a resolved trip reference"
+            )
+          )
+
+  private def scheduledServiceTime(
+      trip: Trip,
+      key: TripInstanceKey,
+      templateTime: ServiceTime
+  ): Either[DomainError, ServiceTime] =
+    key.occurrence match
+      case TripOccurrence.Scheduled if trip.frequencyWindows.isEmpty =>
+        Right(templateTime)
+      case TripOccurrence.Frequency(start) =>
+        val matchingWindow = trip.frequencyWindows.find(
+          _.containsOccurrence(start)
+        )
+        val firstDeparture = trip.stopTimes.headOption.flatMap(_.departure)
+        if !matchingWindow.exists(
+            _.semantics == FrequencySemantics.ExactHeadwaySchedule
+          ) || firstDeparture.isEmpty
+        then
+          Left(
+            InvalidObservation(
+              "frequency stop time requires an exact schedule and first departure anchor"
+            )
+          )
+        else
+          try
+            val offset = Math.subtractExact(
+              templateTime.seconds,
+              firstDeparture.get.seconds
+            )
+            val occurrenceTime = Math.addExact(start.seconds, offset)
+            ServiceTime.fromSeconds(occurrenceTime)
+          catch
+            case _: ArithmeticException =>
+              Left(
+                InvalidServiceDay(ServiceDayProblem.OutOfRange)
+              )
+      case _ =>
+        Left(
+          InvalidObservation(
+            "trip occurrence does not match its schedule frequency"
+          )
+        )
+
 final class RealtimeSourceContext private (
+    val datasetId: DatasetId,
     val namespace: SourceNamespace,
     val feedId: FeedId
 ):
@@ -17,14 +175,18 @@ final class RealtimeSourceContext private (
 
 object RealtimeSourceContext:
   def from(
+      datasetId: DatasetId,
       namespace: SourceNamespace,
       feedId: FeedId
   ): Either[DomainError, RealtimeSourceContext] =
-    if IdentifierValidation.isNull(namespace) || feedId == null then
+    if datasetId == null || IdentifierValidation.isNull(namespace) ||
+      feedId == null
+    then
       Left(InvalidObservation("realtime source context fields must be present"))
-    else if feedId.providerId != namespace.providerId then
-      Left(InconsistentReference("realtime feed provider"))
-    else Right(new RealtimeSourceContext(namespace, feedId))
+    else if datasetId.providerId != namespace.providerId ||
+      feedId.providerId != namespace.providerId
+    then Left(InconsistentReference("realtime feed provider"))
+    else Right(new RealtimeSourceContext(datasetId, namespace, feedId))
 
 final class FeedEntityId private (val feedId: FeedId, val value: String):
   override def equals(other: Any): Boolean =
@@ -83,6 +245,7 @@ final class ObservationMetadata private (
     val observedAt: Option[Instant],
     val unresolvedObservedAt: Option[UnresolvedLocalTimestamp],
     val publishedAt: Option[Instant],
+    /** Receipt time for this record within its source acquisition. */
     val receivedAt: Instant
 )
 
@@ -206,8 +369,7 @@ object VehicleStopStatus:
       case Unknown(sourceCode) => sourceCode == null
       case _                   => false
 
-sealed trait VehicleObservation:
-  def metadata: ObservationMetadata
+sealed trait VehicleObservation extends RealtimeCandidate:
   def vehicleId: Option[VehicleId]
   def tripReference: Option[TripReference]
   def stopId: Option[StopId]
@@ -379,7 +541,10 @@ object PredictionUncertainty:
 enum TimePrediction:
   case Actual(value: Instant)
   case Estimated(value: Instant)
-  case DelayFromSchedule(value: SignedDelay, schedule: VersionedTripReference)
+  case DelayFromSchedule(
+      value: SignedDelay,
+      occurrence: ScheduledStopOccurrence
+  )
   case UnresolvedDelay(value: SignedDelay)
 
 object TimePrediction:
@@ -387,10 +552,9 @@ object TimePrediction:
     value match
       case Actual(instant)    => IdentifierValidation.isNull(instant)
       case Estimated(instant) => IdentifierValidation.isNull(instant)
-      case DelayFromSchedule(delay, schedule) =>
-        IdentifierValidation.isNull(delay) || IdentifierValidation.isNull(
-          schedule
-        )
+      case DelayFromSchedule(delay, occurrence) =>
+        IdentifierValidation.isNull(delay) ||
+        IdentifierValidation.isNull(occurrence)
       case UnresolvedDelay(delay) => IdentifierValidation.isNull(delay)
 
 final class StopTimeEvent private (
@@ -421,7 +585,25 @@ object StopTimeEvent:
           "stop time event requires a scheduled or predicted time"
         )
       )
-    else Right(new StopTimeEvent(scheduledTime, prediction, uncertainty))
+    else
+      prediction match
+        case Some(TimePrediction.DelayFromSchedule(_, occurrence)) =>
+          if scheduledTime.exists(_ != occurrence.scheduledAt) then
+            Left(
+              InvalidObservation(
+                "scheduled stop time conflicts with its validated occurrence"
+              )
+            )
+          else
+            Right(
+              new StopTimeEvent(
+                Some(occurrence.scheduledAt),
+                prediction,
+                uncertainty
+              )
+            )
+        case _ =>
+          Right(new StopTimeEvent(scheduledTime, prediction, uncertainty))
 
 final class SourceStopReference private (
     val stopId: Option[StopId],
@@ -498,7 +680,7 @@ final class TripUpdate private (
     val stopUpdates: Vector[StopTimeUpdate],
     val relationship: SourceTripRelationship,
     val calculatedAt: Option[Instant]
-):
+) extends RealtimeCandidate:
   def source: RealtimeSourceContext = metadata.source
 
 object TripUpdate:
@@ -577,13 +759,19 @@ object TripUpdate:
       tripReference: Option[TripReference]
   ): Boolean =
     stopUpdates.forall { update =>
-      Vector(update.arrival, update.departure).flatten.forall { event =>
+      Vector(
+        update.arrival.map(_ -> ScheduledEventKind.Arrival),
+        update.departure.map(_ -> ScheduledEventKind.Departure)
+      ).flatten.forall { case (event, eventKind) =>
         event.prediction.forall {
-          case TimePrediction.DelayFromSchedule(_, schedule) =>
-            event.scheduledTime.nonEmpty && update.stop.sequence.nonEmpty &&
+          case TimePrediction.DelayFromSchedule(_, occurrence) =>
+            event.scheduledTime.contains(occurrence.scheduledAt) &&
+            occurrence.eventKind == eventKind &&
+            occurrence.matchesSourceStop(update.stop) &&
             tripReference.exists(_.status match
-              case TripReferenceStatus.Resolved(key) => key.trip == schedule
-              case _                                 => false)
+              case TripReferenceStatus.Resolved(key) =>
+                key == occurrence.tripInstance
+              case _ => false)
           case _ => true
         }
       }
@@ -595,39 +783,29 @@ final class ArrivalObservation private (
     val vehicleId: Option[VehicleId],
     val tripReference: Option[TripReference],
     val arrivedAt: Instant
-)
+) extends RealtimeCandidate
 
 object ArrivalObservation:
-  def from(
-      scope: AuthorizedSourceScope,
+  def candidate(
       metadata: ObservationMetadata,
       stopId: StopId,
       vehicleId: Option[VehicleId],
       tripReference: Option[TripReference],
       arrivedAt: Instant
   ): Either[DomainError, ArrivalObservation] =
-    if scope == null || metadata == null || IdentifierValidation.isNull(
+    if metadata == null || IdentifierValidation.isNull(
         stopId
       ) || vehicleId == null || tripReference == null || arrivedAt == null
     then Left(InvalidObservation("arrival observation fields must be present"))
     else if vehicleId.exists(IdentifierValidation.isNull) || tripReference
         .exists(IdentifierValidation.isNull)
     then Left(InvalidObservation("arrival observation values must not be null"))
-    else if metadata.source.feedId != scope.feedId ||
-      metadata.source.namespace != scope.identityNamespace
-    then Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
     else if stopId.namespace.providerId != metadata.source.providerId ||
       vehicleId.exists(_.namespace.providerId != metadata.source.providerId) ||
       tripReference.exists(
         _.source.namespace.providerId != metadata.source.providerId
       )
     then Left(InconsistentReference("arrival observation source identity"))
-    else if !scope.authorizesStop(stopId) ||
-      vehicleId.exists(id => !scope.authorizesVehicle(id)) ||
-      tripReference.exists(reference =>
-        !scope.authorizesTripReference(reference)
-      )
-    then Left(InconsistentReference("arrival observation reference scope"))
     else
       Right(
         new ArrivalObservation(
@@ -641,17 +819,19 @@ object ArrivalObservation:
 
 enum DepartureEstimate:
   case Absolute(value: Instant)
-  case DelayFromSchedule(value: SignedDelay, schedule: VersionedTripReference)
+  case DelayFromSchedule(
+      value: SignedDelay,
+      occurrence: ScheduledStopOccurrence
+  )
   case UnresolvedDelay(value: SignedDelay)
 
 object DepartureEstimate:
   private[domain] def containsNullValue(value: DepartureEstimate): Boolean =
     value match
       case Absolute(instant) => IdentifierValidation.isNull(instant)
-      case DelayFromSchedule(delay, schedule) =>
-        IdentifierValidation.isNull(delay) || IdentifierValidation.isNull(
-          schedule
-        )
+      case DelayFromSchedule(delay, occurrence) =>
+        IdentifierValidation.isNull(delay) ||
+        IdentifierValidation.isNull(occurrence)
       case UnresolvedDelay(delay) => IdentifierValidation.isNull(delay)
 
 final class DeparturePrediction private (
@@ -661,7 +841,7 @@ final class DeparturePrediction private (
     val vehicleId: Option[VehicleId],
     val tripReference: Option[TripReference],
     val stopSequence: Option[StopSequence]
-)
+) extends RealtimeCandidate
 
 object DeparturePrediction:
   def from(
@@ -687,10 +867,13 @@ object DeparturePrediction:
       )
     then Left(InconsistentReference("departure prediction source identity"))
     else if estimate match
-        case DepartureEstimate.DelayFromSchedule(_, schedule) =>
-          stopSequence.isEmpty || !tripReference.exists(_.status match
-            case TripReferenceStatus.Resolved(key) => key.trip == schedule
-            case _                                 => false)
+        case DepartureEstimate.DelayFromSchedule(_, occurrence) =>
+          occurrence.eventKind != ScheduledEventKind.Departure ||
+          !occurrence.matchesDeparture(stopId, stopSequence) ||
+          !tripReference.exists(_.status match
+            case TripReferenceStatus.Resolved(key) =>
+              key == occurrence.tripInstance
+            case _ => false)
         case _ => false
     then
       Left(

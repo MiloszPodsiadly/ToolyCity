@@ -93,13 +93,14 @@ object FeedEntityKey:
         )
       )
 
-final class FeedRecord[A] private (
+/** A candidate feed entity before a FeedSnapshot admission check. */
+final class FeedRecord[+A <: RealtimeCandidate] private (
     val entityKey: Option[FeedEntityKey],
     val value: A
 )
 
 object FeedRecord:
-  def from[A](
+  def from[A <: RealtimeCandidate](
       entityKey: Option[FeedEntityKey],
       value: A
   ): Either[DomainError, FeedRecord[A]] =
@@ -109,10 +110,49 @@ object FeedRecord:
       Left(InvalidFeedSnapshot("feed record key must not be null"))
     else Right(new FeedRecord(entityKey, value))
 
-sealed trait FeedSnapshotResult[+A]
+/** A record that has passed admission and remains bound to its feed scope. */
+final class AdmittedFeedRecord[+A <: RealtimeCandidate] private[domain] (
+    val scope: FeedSnapshotScope,
+    val entityKey: Option[FeedEntityKey],
+    val value: A
+)
+
+sealed trait AdmittedFeedSnapshotResult[+A <: RealtimeCandidate]
+
+object AdmittedFeedSnapshotResult:
+  final class Records[+A <: RealtimeCandidate] private[domain] (
+      val scope: FeedSnapshotScope,
+      val mode: SnapshotUpdateMode,
+      val completeness: SnapshotCompleteness,
+      val upserts: Vector[AdmittedFeedRecord[A]],
+      val removals: Vector[FeedEntityKey],
+      val diagnostics: Option[SnapshotDiagnostics]
+  ) extends AdmittedFeedSnapshotResult[A]
+
+  case object Unchanged extends AdmittedFeedSnapshotResult[Nothing]
+
+  private[domain] def from[A <: RealtimeCandidate](
+      scope: FeedSnapshotScope,
+      candidates: FeedSnapshotResult[A]
+  ): AdmittedFeedSnapshotResult[A] =
+    candidates match
+      case records: FeedSnapshotResult.Records[A] =>
+        new Records(
+          scope,
+          records.mode,
+          records.completeness,
+          records.upserts.map(record =>
+            new AdmittedFeedRecord(scope, record.entityKey, record.value)
+          ),
+          records.removals,
+          records.diagnostics
+        )
+      case FeedSnapshotResult.Unchanged => Unchanged
+
+sealed trait FeedSnapshotResult[+A <: RealtimeCandidate]
 
 object FeedSnapshotResult:
-  final class Records[A] private[FeedSnapshotResult] (
+  final class Records[+A <: RealtimeCandidate] private[FeedSnapshotResult] (
       val mode: SnapshotUpdateMode,
       val completeness: SnapshotCompleteness,
       val upserts: Vector[FeedRecord[A]],
@@ -122,7 +162,7 @@ object FeedSnapshotResult:
 
   case object Unchanged extends FeedSnapshotResult[Nothing]
 
-  def records[A](
+  def records[A <: RealtimeCandidate](
       mode: SnapshotUpdateMode,
       completeness: SnapshotCompleteness,
       upserts: Vector[FeedRecord[A]],
@@ -172,6 +212,37 @@ final class FeedSnapshotScope private (
   def identityNamespace: SourceNamespace = authorized.identityNamespace
   def capability: TransitCapability = authorized.capability
 
+  /** None means unfiltered by region, subject to declared coverage. */
+  def region: Option[RegionId] = authorized.region
+
+  /** None means unfiltered by network, subject to declared coverage. */
+  def network: Option[NetworkId] = authorized.network
+
+  /** None means unfiltered by mode, subject to declared coverage. */
+  def mode: Option[TransportMode] = authorized.mode
+  def purpose: AdmissionPurpose = authorized.purpose
+
+  override def equals(other: Any): Boolean =
+    other match
+      case that: FeedSnapshotScope =>
+        feedId == that.feedId && datasetId == that.datasetId &&
+        identityNamespace == that.identityNamespace &&
+        capability == that.capability && region == that.region &&
+        network == that.network && mode == that.mode && purpose == that.purpose
+      case _ => false
+
+  override def hashCode(): Int =
+    (
+      feedId,
+      datasetId,
+      identityNamespace,
+      capability,
+      region,
+      network,
+      mode,
+      purpose
+    ).hashCode()
+
   private[domain] def authorizes(
       namespace: SourceNamespace,
       role: SourceReferenceRole
@@ -191,10 +262,11 @@ object FeedSnapshotScope:
       Left(InvalidFeedSnapshot("snapshot scope must be admitted"))
     else Right(new FeedSnapshotScope(authorized))
 
-final class FeedSnapshot[A] private (
+final class FeedSnapshot[A <: RealtimeCandidate] private (
     val scope: FeedSnapshotScope,
-    val result: FeedSnapshotResult[A],
+    val result: AdmittedFeedSnapshotResult[A],
     val publishedAt: Option[Instant],
+    /** Completion/receipt time for this finite feed acquisition. */
     val receivedAt: Instant,
     val sourceScheduleVersionHint: Option[SourceReferenceValue]
 )
@@ -289,7 +361,7 @@ object FeedSnapshot:
       case _ => false
     }
 
-  private def create[A](
+  private def create[A <: RealtimeCandidate](
       scope: FeedSnapshotScope,
       expectedCapability: TransitCapability,
       result: FeedSnapshotResult[A],
@@ -334,6 +406,15 @@ object FeedSnapshot:
             Left(
               InconsistentReference("snapshot and record publication time")
             )
+          else if records.upserts.exists(record =>
+              record.value.metadata.receivedAt.isAfter(receivedAt)
+            )
+          then
+            Left(
+              InvalidFeedSnapshot(
+                "record receipt time is later than snapshot completion"
+              )
+            )
           else if !scope.authorizedUpdateSemantics.supports(records.mode) then
             Left(
               InvalidFeedSnapshot(
@@ -356,7 +437,7 @@ object FeedSnapshot:
             Right(
               new FeedSnapshot(
                 scope,
-                result,
+                AdmittedFeedSnapshotResult.from(scope, result),
                 publishedAt,
                 receivedAt,
                 sourceScheduleVersionHint
@@ -369,13 +450,23 @@ object FeedSnapshot:
                 "unchanged results cannot refresh publication or schedule version metadata"
               )
             )
-          else Right(new FeedSnapshot(scope, result, None, receivedAt, None))
+          else
+            Right(
+              new FeedSnapshot(
+                scope,
+                AdmittedFeedSnapshotResult.Unchanged,
+                None,
+                receivedAt,
+                None
+              )
+            )
 
   private def matchesSource(
       source: RealtimeSourceContext,
       scope: FeedSnapshotScope
   ): Boolean =
-    source.feedId == scope.feedId && source.namespace == scope.identityNamespace
+    source.datasetId == scope.datasetId && source.feedId == scope.feedId &&
+      source.namespace == scope.identityNamespace
 
   private def matchesEntityScope(
       key: FeedEntityKey,
@@ -437,10 +528,12 @@ object FeedSnapshot:
       update.stopUpdates.forall(stop =>
         Vector(stop.arrival, stop.departure).flatten.forall(event =>
           event.prediction.forall {
-            case TimePrediction.DelayFromSchedule(_, schedule) =>
+            case TimePrediction.DelayFromSchedule(_, occurrence) =>
               authorized(
                 scope,
-                SourceNamespace.forDataset(schedule.datasetId),
+                SourceNamespace.forDataset(
+                  occurrence.tripInstance.trip.datasetId
+                ),
                 SourceReferenceRole.Trip
               )
             case _ => true
@@ -477,10 +570,12 @@ object FeedSnapshot:
         scope
       ) &&
       (prediction.estimate match
-        case DepartureEstimate.DelayFromSchedule(_, schedule) =>
+        case DepartureEstimate.DelayFromSchedule(_, occurrence) =>
           authorized(
             scope,
-            SourceNamespace.forDataset(schedule.datasetId),
+            SourceNamespace.forDataset(
+              occurrence.tripInstance.trip.datasetId
+            ),
             SourceReferenceRole.Trip
           )
         case _ => true)

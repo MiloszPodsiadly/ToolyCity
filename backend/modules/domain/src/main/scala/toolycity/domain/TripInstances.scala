@@ -318,6 +318,7 @@ object TripReference:
             (scheduleVersion, serviceCalendar) match
               case (Some(version), Some(calendar)) =>
                 if version.id != trip.scheduleVersionId ||
+                  calendar.scheduleVersionId != version.id ||
                   calendar.serviceId != trip.serviceId
                 then unresolved(TripResolutionReason.ConflictingHints)
                 else if version.effectivePeriod.exists(period =>

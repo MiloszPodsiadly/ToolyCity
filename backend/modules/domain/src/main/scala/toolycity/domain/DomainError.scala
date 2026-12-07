@@ -131,6 +131,8 @@ enum RequestAdmissionProblem:
   case UnsupportedCapability
   case CapabilityUnverified
   case OutOfDeclaredCoverage
+  case CertificationRequired
+  case CertificationRejected
   case ProviderUnavailable
 
 final case class RequestNotAdmitted(problem: RequestAdmissionProblem)
@@ -147,6 +149,10 @@ final case class RequestNotAdmitted(problem: RequestAdmissionProblem)
         "feed capability has not been verified"
       case RequestAdmissionProblem.OutOfDeclaredCoverage =>
         "feed request is outside declared coverage"
+      case RequestAdmissionProblem.CertificationRequired =>
+        "provider certification is required for production admission"
+      case RequestAdmissionProblem.CertificationRejected =>
+        "provider certification has been rejected"
       case RequestAdmissionProblem.ProviderUnavailable =>
         "provider is currently unavailable"
 
