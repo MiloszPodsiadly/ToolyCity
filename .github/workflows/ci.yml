@@ -53,7 +53,7 @@ jobs:
           disk-cache: 'false'
       - name: Check formatting, compile, and run unit tests
         if: matrix.job.id == 'unit'
-        run: sbt "set root / scalafmtCheckAll / aggregate := false ; set root / Test / testFull / aggregate := false ; scalafmtSbtCheck ; root/scalafmtCheckAll ; domain/scalafmtCheckAll ; providerSpi/scalafmtCheckAll ; domain/compile ; domain/testFull ; providerSpi/compile ; providerSpi/testFull ; root/compile ; root/testFull"
+        run: sbt "set root / scalafmtCheckAll / aggregate := false ; set root / Test / testFull / aggregate := false ; scalafmtSbtCheck ; root/scalafmtCheckAll ; domain/scalafmtCheckAll ; providerSpi/scalafmtCheckAll ; integration/scalafmtCheckAll ; domain/compile ; domain/testFull ; providerSpi/compile ; providerSpi/testFull ; root/compile ; root/testFull"
       - name: Run storage script unit tests
         if: matrix.job.id == 'unit'
         working-directory: .

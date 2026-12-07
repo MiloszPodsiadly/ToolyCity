@@ -54,63 +54,22 @@ lazy val root = (project in file("."))
       val _ = (Compile / compile).value
       val output = baseDirectory.value / "target" / "runtime"
       val converter = fileConverter.value
-      val _ = (Compile / packageBin).value
-      val _ = (domain / Compile / packageBin).value
-      val _ = (providerSpi / Compile / packageBin).value
-      val applicationArtifactName =
-        (Compile / artifactName).value(
-          sbt.librarymanagement.ScalaVersion(
-            (Compile / scalaVersion).value,
-            (Compile / scalaBinaryVersion).value
-          ),
-          sbt.librarymanagement
-            .ModuleID(
-              (Compile / organization).value,
-              (Compile / moduleName).value,
-              (Compile / version).value
-            )
-            .withCrossVersion((Compile / crossVersion).value),
-          (Compile / artifact).value
-        )
-      val domainArtifactName =
-        (domain / Compile / artifactName).value(
-          sbt.librarymanagement.ScalaVersion(
-            (domain / Compile / scalaVersion).value,
-            (domain / Compile / scalaBinaryVersion).value
-          ),
-          sbt.librarymanagement
-            .ModuleID(
-              (domain / Compile / organization).value,
-              (domain / Compile / moduleName).value,
-              (domain / Compile / version).value
-            )
-            .withCrossVersion((domain / Compile / crossVersion).value),
-          (domain / Compile / artifact).value
-        )
-      val providerSpiArtifactName =
-        (providerSpi / Compile / artifactName).value(
-          sbt.librarymanagement.ScalaVersion(
-            (providerSpi / Compile / scalaVersion).value,
-            (providerSpi / Compile / scalaBinaryVersion).value
-          ),
-          sbt.librarymanagement
-            .ModuleID(
-              (providerSpi / Compile / organization).value,
-              (providerSpi / Compile / moduleName).value,
-              (providerSpi / Compile / version).value
-            )
-            .withCrossVersion((providerSpi / Compile / crossVersion).value),
-          (providerSpi / Compile / artifact).value
-        )
-      val applicationJar = (Compile / target).value / applicationArtifactName
-      val domainJar = (domain / Compile / target).value / domainArtifactName
+      val applicationJar = converter.toPath((Compile / packageBin).value).toFile
+      val domainJar =
+        converter.toPath((domain / Compile / packageBin).value).toFile
       val providerSpiJar =
-        (providerSpi / Compile / target).value / providerSpiArtifactName
+        converter.toPath((providerSpi / Compile / packageBin).value).toFile
       val projectJars = Vector(
-        applicationJar -> applicationArtifactName,
-        domainJar -> domainArtifactName,
-        providerSpiJar -> providerSpiArtifactName
-      )
+        applicationJar,
+        domainJar,
+        providerSpiJar
+      ).map { jar =>
+        require(
+          jar.isFile,
+          s"Packaged project artifact is missing: ${jar.getName}"
+        )
+        jar -> jar.getName
+      }
       val projectJarPaths = projectJars.map(_._1.getCanonicalPath).toSet
       val classpath = (Runtime / fullClasspath).value
         .map(entry => converter.toPath(entry.data).toFile)
