@@ -34,7 +34,8 @@ final class ProviderSpiSuite extends CatsEffectSuite:
   private def feed(
       name: String,
       capability: TransitCapability,
-      support: CapabilitySupport = CapabilitySupport.Supported
+      support: CapabilitySupport = CapabilitySupport.Supported,
+      updateSemantics: FeedUpdateSemantics = FeedUpdateSemantics.FullOnly
   ): FeedDescriptor =
     val feedId = right(FeedId.from(providerId, name))
     val scope = right(
@@ -72,7 +73,7 @@ final class ProviderSpiSuite extends CatsEffectSuite:
         SourceFormat.GtfsRealtime,
         Vector(scope),
         Vector(declaration),
-        FeedUpdateSemantics.FullOnly
+        updateSemantics
       )
     )
 
@@ -96,14 +97,15 @@ final class ProviderSpiSuite extends CatsEffectSuite:
       name: String,
       support: CapabilitySupport = CapabilitySupport.Supported,
       kind: FeedKind = FeedKind.StaticSchedule,
-      format: SourceFormat = SourceFormat.GtfsSchedule
+      format: SourceFormat = SourceFormat.GtfsSchedule,
+      capability: TransitCapability = TransitCapability.StaticSchedule
   ): FeedDescriptor =
     val scope = right(
       FeedIdentityScope.from(scheduleDatasetNamespace, Set(datasetA))
     )
     val declaration = right(
       CapabilityDeclaration.from(
-        TransitCapability.StaticSchedule,
+        capability,
         support,
         coverage[RegionId],
         coverage[TransportMode]
@@ -125,7 +127,14 @@ final class ProviderSpiSuite extends CatsEffectSuite:
   private def metadata(
       feeds: Vector[FeedDescriptor],
       operationalState: ProviderOperationalState =
-        ProviderOperationalState.NotMeasured
+        ProviderOperationalState.NotMeasured,
+      certification: ProviderCertification = ProviderCertification.Proposed,
+      providerCoverage: ProviderCoverage = right(
+        ProviderCoverage.from(
+          DeclaredCoverage.ProviderWide,
+          DeclaredCoverage.ProviderWide
+        )
+      )
   ): ProviderMetadata =
     val datasets = Vector(
       right(
@@ -151,15 +160,10 @@ final class ProviderSpiSuite extends CatsEffectSuite:
       ProviderMetadata.from(
         providerId,
         Some("Test-only provider"),
-        right(
-          ProviderCoverage.from(
-            DeclaredCoverage.ProviderWide,
-            DeclaredCoverage.ProviderWide
-          )
-        ),
+        providerCoverage,
         datasets,
         feeds,
-        ProviderCertification.Proposed,
+        certification,
         operationalState
       )
     )
@@ -175,7 +179,8 @@ final class ProviderSpiSuite extends CatsEffectSuite:
         feedDescriptor.id,
         datasetId,
         namespace,
-        capability
+        capability,
+        purpose = AdmissionPurpose.ControlledValidation
       )
     )
 
@@ -242,7 +247,7 @@ final class ProviderSpiSuite extends CatsEffectSuite:
           FeedSnapshot.stopDepartures(scope, records, publishedAt, receivedAt)
       )
 
-    private def fetch[A](
+    private def fetch[A <: RealtimeCandidate](
         request: RealtimeRequest,
         build: (
             FeedSnapshotScope,
@@ -284,7 +289,8 @@ final class ProviderSpiSuite extends CatsEffectSuite:
             scope.feedId,
             scope.datasetId,
             scope.identityNamespace,
-            scope.capability
+            scope.capability,
+            purpose = scope.purpose
           )
           val snapshotScope = admittedScope.flatMap(FeedSnapshotScope.from)
           val empty = FeedSnapshotResult.records[A](
@@ -314,7 +320,8 @@ final class ProviderSpiSuite extends CatsEffectSuite:
         metadata(Vector(scheduleFeed)),
         scheduleFeed.id,
         datasetA,
-        scheduleDatasetNamespace
+        scheduleDatasetNamespace,
+        AdmissionPurpose.ControlledValidation
       )
     )
 
@@ -514,7 +521,10 @@ final class ProviderSpiSuite extends CatsEffectSuite:
       val snapshot = right(
         empty.left.map(_ => InvalidObservation("expected empty snapshot"))
       )
-      assert(snapshot.result.isInstanceOf[FeedSnapshotResult.Records[?]])
+      assert(
+        snapshot.result
+          .isInstanceOf[AdmittedFeedSnapshotResult.Records[?]]
+      )
       assertEquals(
         unknownAdmission.left.toOption.map(_.problem),
         Some(RequestAdmissionProblem.CapabilityUnverified)
@@ -539,7 +549,7 @@ final class ProviderSpiSuite extends CatsEffectSuite:
       )
     )
     val positionlessSource = right(
-      RealtimeSourceContext.from(namespace, positionFeed.id)
+      RealtimeSourceContext.from(datasetA, namespace, positionFeed.id)
     )
     val positionlessMetadata = right(
       ObservationMetadata.from(
@@ -630,7 +640,7 @@ final class ProviderSpiSuite extends CatsEffectSuite:
       case Left(error)     => fail(error.toString)
       case Right(snapshot) =>
         val records = snapshot.result
-          .asInstanceOf[FeedSnapshotResult.Records[VehicleObservation]]
+          .asInstanceOf[AdmittedFeedSnapshotResult.Records[VehicleObservation]]
         assertEquals(records.upserts.size, 2)
         assert(
           records.upserts.head.value.isInstanceOf[PositionedVehicleObservation]
@@ -705,11 +715,15 @@ final class ProviderSpiSuite extends CatsEffectSuite:
       datasetA,
       scheduleDatasetNamespace
     )
+    val missingCapabilityFeed = staticScheduleFeed(
+      "route-geometry-only",
+      capability = TransitCapability.RouteGeometry
+    )
     val missingCapability = ScheduleRequest.from(
-      metadata(Vector(positionFeed)),
-      positionFeed.id,
+      metadata(Vector(missingCapabilityFeed)),
+      missingCapabilityFeed.id,
       datasetA,
-      namespace
+      scheduleDatasetNamespace
     )
     val wrongNamespace = ScheduleRequest.from(
       metadata(Vector(scheduleFeed)),
@@ -720,7 +734,8 @@ final class ProviderSpiSuite extends CatsEffectSuite:
     val unavailable = ScheduleRequest.from(
       metadata(
         feeds = Vector(scheduleFeed),
-        operationalState = ProviderOperationalState.Unavailable
+        operationalState = ProviderOperationalState.Unavailable,
+        certification = ProviderCertification.Verified
       ),
       scheduleFeed.id,
       datasetA,
@@ -729,6 +744,9 @@ final class ProviderSpiSuite extends CatsEffectSuite:
 
     assertEquals(accepted.feedId, scheduleFeed.id)
     assertEquals(accepted.identityNamespace, scheduleDatasetNamespace)
+    assertEquals(accepted.sourceScope.providerId, providerId)
+    assertEquals(accepted.sourceScope.feedId, scheduleFeed.id)
+    assertEquals(accepted.purpose, AdmissionPurpose.ControlledValidation)
     assertEquals(
       admissionProblem(missingFeed),
       Some(RequestAdmissionProblem.InvalidScope)
@@ -756,6 +774,179 @@ final class ProviderSpiSuite extends CatsEffectSuite:
     assertEquals(
       admissionProblem(unavailable),
       Some(RequestAdmissionProblem.ProviderUnavailable)
+    )
+  }
+
+  test("static JSON admission shares compatibility and full-coverage policy") {
+    val jsonSchedule = staticScheduleFeed(
+      "json-static-schedule",
+      format = SourceFormat.Json
+    )
+    val jsonRequest = ScheduleRequest.from(
+      metadata(Vector(jsonSchedule)),
+      jsonSchedule.id,
+      datasetA,
+      scheduleDatasetNamespace,
+      AdmissionPurpose.ControlledValidation
+    )
+    val jsonGeometry = staticScheduleFeed(
+      "json-route-geometry",
+      format = SourceFormat.Json,
+      capability = TransitCapability.RouteGeometry
+    )
+    val geometryMetadata = metadata(Vector(jsonGeometry))
+    val geometryAdmission = geometryMetadata.admitSourceScope(
+      jsonGeometry.id,
+      datasetA,
+      scheduleDatasetNamespace,
+      TransitCapability.RouteGeometry,
+      purpose = AdmissionPurpose.ControlledValidation
+    )
+    val unverifiedOtherFormat = staticScheduleFeed(
+      "other-static-format",
+      format = SourceFormat.Other("CITY_STATIC")
+    )
+    val otherFormatMetadata = metadata(Vector(unverifiedOtherFormat))
+    val otherFormatAdmission = ScheduleRequest.from(
+      otherFormatMetadata,
+      unverifiedOtherFormat.id,
+      datasetA,
+      scheduleDatasetNamespace,
+      AdmissionPurpose.ControlledValidation
+    )
+    val incompleteCoverage = right(
+      ProviderCoverage.from(
+        DeclaredCoverage.Unspecified,
+        DeclaredCoverage.ProviderWide
+      )
+    )
+    val incompleteMetadata = metadata(
+      Vector(jsonSchedule),
+      providerCoverage = incompleteCoverage
+    )
+    val incompleteRequest = ScheduleRequest.from(
+      incompleteMetadata,
+      jsonSchedule.id,
+      datasetA,
+      scheduleDatasetNamespace,
+      AdmissionPurpose.ControlledValidation
+    )
+    val staticScope = right(
+      FeedIdentityScope.from(scheduleDatasetNamespace, Set(datasetA))
+    )
+    val staticCapability = right(
+      CapabilityDeclaration.from(
+        TransitCapability.StaticSchedule,
+        CapabilitySupport.Supported,
+        coverage[RegionId],
+        coverage[TransportMode]
+      )
+    )
+    def descriptor(
+        name: String,
+        kind: FeedKind,
+        format: SourceFormat,
+        semantics: FeedUpdateSemantics
+    ) =
+      FeedDescriptor.from(
+        right(FeedId.from(providerId, name)),
+        kind,
+        format,
+        Vector(staticScope),
+        Vector(staticCapability),
+        semantics
+      )
+    val gtfsRealtimeAsStatic = descriptor(
+      "gtfs-realtime-as-static",
+      FeedKind.StaticSchedule,
+      SourceFormat.GtfsRealtime,
+      FeedUpdateSemantics.NotApplicable
+    )
+    val mismatchedKind = descriptor(
+      "mismatched-static-kind",
+      FeedKind.VehiclePositions,
+      SourceFormat.Json,
+      FeedUpdateSemantics.NotApplicable
+    )
+    val mismatchedSemantics = descriptor(
+      "mismatched-static-semantics",
+      FeedKind.StaticSchedule,
+      SourceFormat.Json,
+      FeedUpdateSemantics.FullOnly
+    )
+
+    assert(jsonRequest.isRight)
+    assertEquals(
+      geometryMetadata.capabilitySupport(
+        jsonGeometry.id,
+        datasetA,
+        scheduleDatasetNamespace,
+        TransitCapability.RouteGeometry
+      ),
+      CapabilitySupport.Supported
+    )
+    assert(geometryAdmission.isRight)
+    assertEquals(
+      otherFormatMetadata.capabilitySupport(
+        unverifiedOtherFormat.id,
+        datasetA,
+        scheduleDatasetNamespace,
+        TransitCapability.StaticSchedule
+      ),
+      CapabilitySupport.Unknown
+    )
+    assertEquals(
+      admissionProblem(otherFormatAdmission),
+      Some(RequestAdmissionProblem.CapabilityUnverified)
+    )
+    assertEquals(
+      admissionProblem(incompleteRequest),
+      Some(RequestAdmissionProblem.CapabilityUnverified)
+    )
+    assert(gtfsRealtimeAsStatic.isLeft)
+    assert(mismatchedKind.isLeft)
+    assert(mismatchedSemantics.isLeft)
+  }
+
+  test("unknown realtime update semantics cannot produce an executable scope") {
+    val unknownSemanticsFeed = feed(
+      "unknown-update-semantics",
+      TransitCapability.VehiclePositions,
+      updateSemantics = FeedUpdateSemantics.Unknown
+    )
+    val provider = metadata(Vector(unknownSemanticsFeed))
+    val admission = provider.admitSourceScope(
+      unknownSemanticsFeed.id,
+      datasetA,
+      namespace,
+      TransitCapability.VehiclePositions,
+      purpose = AdmissionPurpose.ControlledValidation
+    )
+    val requestScope = RealtimeFeedScope.from(
+      provider,
+      unknownSemanticsFeed.id,
+      datasetA,
+      namespace,
+      TransitCapability.VehiclePositions,
+      purpose = AdmissionPurpose.ControlledValidation
+    )
+
+    assertEquals(
+      provider.capabilitySupport(
+        unknownSemanticsFeed.id,
+        datasetA,
+        namespace,
+        TransitCapability.VehiclePositions
+      ),
+      CapabilitySupport.Unknown
+    )
+    assertEquals(
+      admission.left.toOption.map(_.problem),
+      Some(RequestAdmissionProblem.CapabilityUnverified)
+    )
+    assertEquals(
+      admissionProblem(requestScope),
+      Some(RequestAdmissionProblem.CapabilityUnverified)
     )
   }
 
@@ -790,7 +981,9 @@ final class ProviderSpiSuite extends CatsEffectSuite:
     val stop =
       right(Stop.from(stopId, Some("Stop A"), None, Some(areaId), None))
     val serviceId = right(ServiceId.from(scheduleDatasetNamespace, "service-1"))
-    val calendar = right(ServiceCalendar.from(serviceId, None, Vector.empty))
+    val calendar = right(
+      ServiceCalendar.from(version.id, serviceId, None, Vector.empty)
+    )
     val sequence = right(StopSequence.from(1))
     val serviceTime = right(ServiceTime.fromSeconds(3600))
     val stopTime = right(
@@ -856,12 +1049,21 @@ final class ProviderSpiSuite extends CatsEffectSuite:
     )
     val foreignCalendar = right(
       ServiceCalendar.from(
+        scheduleVersion(datasetM, "foreign-calendar-version").id,
         right(ServiceId.from(foreignNamespace, "foreign-service")),
         None,
         Vector.empty
       )
     )
     val priorVersion = scheduleVersion(datasetA, "prior-source-version")
+    val priorCalendar = right(
+      ServiceCalendar.from(
+        priorVersion.id,
+        serviceId,
+        None,
+        Vector.empty
+      )
+    )
     val priorTrip = right(
       Trip.from(
         right(TripId.from(scheduleDatasetNamespace, "prior-trip")),
@@ -886,6 +1088,11 @@ final class ProviderSpiSuite extends CatsEffectSuite:
       right(
         ScheduleChunk.from(
           Vector(ScheduleRecord.CalendarValue(foreignCalendar))
+        )
+      ),
+      right(
+        ScheduleChunk.from(
+          Vector(ScheduleRecord.CalendarValue(priorCalendar))
         )
       ),
       right(ScheduleChunk.from(Vector(ScheduleRecord.TripValue(priorTrip)))),
@@ -946,6 +1153,7 @@ final class ProviderSpiSuite extends CatsEffectSuite:
     for
       afterInvalid <- Ref.of[IO, Int](0)
       afterTypedFailure <- Ref.of[IO, Int](0)
+      afterWrongCalendar <- Ref.of[IO, Int](0)
       invalidSequence =
         Stream.emit(Right(chunk)).covary[IO] ++
           Stream.emit(Right(foreignChunk)).covary[IO] ++
@@ -962,19 +1170,54 @@ final class ProviderSpiSuite extends CatsEffectSuite:
             .as(
               Right(chunk): Either[ProviderError, ScheduleChunk]
             )
+      wrongVersion = scheduleVersion(datasetA, "wrong-calendar-version")
+      serviceId = right(ServiceId.from(scheduleDatasetNamespace, "service-1"))
+      wrongVersionCalendar = right(
+        ServiceCalendar.from(wrongVersion.id, serviceId, None, Vector.empty)
+      )
+      wrongVersionCalendarChunk = right(
+        ScheduleChunk.from(
+          Vector(ScheduleRecord.CalendarValue(wrongVersionCalendar))
+        )
+      )
+      wrongCalendarSequence =
+        Stream.emit(Right(wrongVersionCalendarChunk)).covary[IO] ++
+          Stream
+            .eval(afterWrongCalendar.update(_ + 1))
+            .as(Right(chunk): Either[ProviderError, ScheduleChunk])
       invalidAcquisition = makeAcquisition(request, version, invalidSequence)
       failedAcquisition = makeAcquisition(request, version, failedSequence)
+      wrongCalendarAcquisition = makeAcquisition(
+        request,
+        version,
+        wrongCalendarSequence
+      )
       completed <- consume(successfulAcquisition)
       failed <- consume(failedAcquisition)
       invalid <- consume(invalidAcquisition)
+      wrongCalendarOutput <- wrongCalendarAcquisition.chunks.compile.toVector
       laterChunksEvaluated <- afterInvalid.get
       afterFailureEvaluated <- afterTypedFailure.get
+      afterWrongCalendarEvaluated <- afterWrongCalendar.get
     yield
       assertEquals(completed, Right(1))
       assertEquals(failed, Left(failure))
       assert(invalid.isLeft)
+      assertEquals(
+        wrongCalendarOutput,
+        Vector(
+          Left(
+            ProviderError.InvalidPayload(
+              providerId,
+              scheduleFeed.id,
+              PayloadProblem.InvalidReference
+            )
+          )
+        )
+      )
       assertEquals(laterChunksEvaluated, 0)
       assertEquals(afterFailureEvaluated, 0)
+      assertEquals(afterWrongCalendarEvaluated, 0)
       assert(
         ScheduleChunk
           .from(
@@ -989,6 +1232,152 @@ final class ProviderSpiSuite extends CatsEffectSuite:
           .from(request, scheduleVersion(datasetM), Stream.empty)
           .isLeft
       )
+  }
+
+  test("schedule acquisition validates terminal provider error ownership") {
+    val request = scheduleRequest()
+    val version = scheduleVersion(datasetA)
+    val otherProvider = right(ProviderId.from("other-provider"))
+    val otherFeed = right(FeedId.from(providerId, "other-schedule-feed"))
+    val malformed = ProviderError.InvalidPayload(
+      providerId,
+      scheduleFeed.id,
+      null
+    )
+    val malformedRetry = ProviderError.RateLimited(
+      providerId,
+      scheduleFeed.id,
+      Some(null)
+    )
+    val foreignProvider = ProviderError.Timeout(otherProvider, scheduleFeed.id)
+    val foreignFeed = ProviderError.Unavailable(providerId, otherFeed)
+    val wrongCapability = ProviderError.UnsupportedCapability(
+      providerId,
+      TransitCapability.RouteGeometry,
+      Some(scheduleFeed.id)
+    )
+    val wrongOptionalFeed = ProviderError.CapabilityUnverified(
+      providerId,
+      TransitCapability.StaticSchedule,
+      Some(otherFeed)
+    )
+    val invalidErrors = Vector(
+      (null: ProviderError, PayloadProblem.Malformed),
+      (malformed, PayloadProblem.Malformed),
+      (malformedRetry, PayloadProblem.Malformed),
+      (
+        ProviderError.Timeout(null.asInstanceOf[ProviderId], scheduleFeed.id),
+        PayloadProblem.Malformed
+      ),
+      (ProviderError.Timeout(providerId, null), PayloadProblem.Malformed),
+      (foreignProvider, PayloadProblem.InvalidReference),
+      (foreignFeed, PayloadProblem.InvalidReference),
+      (wrongCapability, PayloadProblem.InvalidReference),
+      (wrongOptionalFeed, PayloadProblem.InvalidReference),
+      (
+        ProviderError.CapabilityUnverified(
+          providerId,
+          TransitCapability.StaticSchedule,
+          Some(null)
+        ),
+        PayloadProblem.Malformed
+      )
+    )
+    val providerWideCapabilityError = ProviderError.CapabilityUnverified(
+      providerId,
+      TransitCapability.StaticSchedule,
+      None
+    )
+    val validRateLimit = ProviderError.RateLimited(
+      providerId,
+      scheduleFeed.id,
+      Some(retryAt)
+    )
+    val validTimeout = ProviderError.Timeout(providerId, scheduleFeed.id)
+    val validUnavailable =
+      ProviderError.Unavailable(providerId, scheduleFeed.id)
+
+    def output(error: ProviderError) =
+      makeAcquisition(
+        request,
+        version,
+        Stream
+          .emit(Left(error): Either[ProviderError, ScheduleChunk])
+          .covary[IO]
+      ).chunks.compile.toVector
+
+    val agency = right(
+      Agency.from(
+        right(AgencyId.from(scheduleDatasetNamespace, "terminal-agency")),
+        None
+      )
+    )
+    val chunk = right(
+      ScheduleChunk.from(Vector(ScheduleRecord.AgencyValue(agency)))
+    )
+
+    for
+      invalidOutputs <- invalidErrors.traverse { case (error, problem) =>
+        output(error).map(_ -> problem)
+      }
+      optionalOutput <- output(providerWideCapabilityError)
+      timeoutOutput <- output(validTimeout)
+      unavailableOutput <- output(validUnavailable)
+      rateLimitOutput <- output(validRateLimit)
+      terminalEffects <- Ref.of[IO, Int](0)
+      terminalSequence =
+        Stream.emit(Right(chunk)).covary[IO] ++
+          Stream
+            .emit(Left(foreignFeed): Either[ProviderError, ScheduleChunk])
+            .covary[IO] ++
+          Stream
+            .eval(terminalEffects.update(_ + 1))
+            .as(Right(chunk): Either[ProviderError, ScheduleChunk])
+      terminalOutput <- makeAcquisition(
+        request,
+        version,
+        terminalSequence
+      ).chunks.compile.toVector
+      effectsAfterTerminal <- terminalEffects.get
+      emptyStream: Stream[IO, Either[ProviderError, ScheduleChunk]] =
+        Stream.empty
+      emptyAcquisition = makeAcquisition(request, version, emptyStream)
+      emptyOutput <- emptyAcquisition.chunks.compile.toVector
+      emptyCount <- consume(emptyAcquisition)
+    yield
+      invalidOutputs.foreach { case (records, problem) =>
+        assertEquals(
+          records,
+          Vector(
+            Left(
+              ProviderError.InvalidPayload(
+                request.providerId,
+                request.feedId,
+                problem
+              )
+            )
+          )
+        )
+      }
+      assertEquals(optionalOutput, Vector(Left(providerWideCapabilityError)))
+      assertEquals(timeoutOutput, Vector(Left(validTimeout)))
+      assertEquals(unavailableOutput, Vector(Left(validUnavailable)))
+      assertEquals(rateLimitOutput, Vector(Left(validRateLimit)))
+      assertEquals(terminalOutput.size, 2)
+      assert(terminalOutput.head.isRight)
+      assertEquals(
+        terminalOutput.last,
+        Left(
+          ProviderError.InvalidPayload(
+            request.providerId,
+            request.feedId,
+            PayloadProblem.InvalidReference
+          )
+        )
+      )
+      assertEquals(effectsAfterTerminal, 0)
+      assertEquals(emptyOutput, Vector.empty)
+      assertEquals(emptyCount, Right(0))
   }
 
   test("schedule Resource finalizes after upstream failure and cancellation") {

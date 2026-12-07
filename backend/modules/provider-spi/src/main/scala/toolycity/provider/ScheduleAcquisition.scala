@@ -16,91 +16,35 @@ object ScheduleRecord:
   final case class ShapeValue(value: RouteShape) extends ScheduleRecord
 
 final class ScheduleRequest private (
-    val providerId: ProviderId,
-    val feedId: FeedId,
-    val datasetId: DatasetId,
-    val identityNamespace: SourceNamespace
-)
+    val sourceScope: AuthorizedSourceScope
+):
+  def providerId: ProviderId = sourceScope.providerId
+  def feedId: FeedId = sourceScope.feedId
+  def datasetId: DatasetId = sourceScope.datasetId
+  def identityNamespace: SourceNamespace = sourceScope.identityNamespace
+  def purpose: AdmissionPurpose = sourceScope.purpose
 
 object ScheduleRequest:
   def from(
       metadata: ProviderMetadata,
       feedId: FeedId,
       datasetId: DatasetId,
-      identityNamespace: SourceNamespace
+      identityNamespace: SourceNamespace,
+      purpose: AdmissionPurpose = AdmissionPurpose.Production
   ): Either[DomainError, ScheduleRequest] =
-    if metadata == null || feedId == null || datasetId == null || identityNamespace == null
-    then Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
-    else if feedId.providerId != metadata.providerId ||
-      datasetId.providerId != metadata.providerId ||
-      identityNamespace.providerId != metadata.providerId ||
-      !metadata.datasets.exists(_.id == datasetId)
-    then Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+    if metadata == null then
+      Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
     else
-      metadata.feeds.find(_.id == feedId) match
-        case None =>
-          Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
-        case Some(feed) =>
-          feed.capabilities.find(
-            _.capability == TransitCapability.StaticSchedule
-          ) match
-            case None =>
-              Left(
-                RequestNotAdmitted(RequestAdmissionProblem.UnknownCapability)
-              )
-            case Some(declaration)
-                if declaration.support == CapabilitySupport.Unsupported =>
-              Left(
-                RequestNotAdmitted(
-                  RequestAdmissionProblem.UnsupportedCapability
-                )
-              )
-            case Some(declaration)
-                if declaration.support == CapabilitySupport.Unknown ||
-                  feed.kind.isInstanceOf[FeedKind.Other] ||
-                  feed.format == SourceFormat.Unknown ||
-                  feed.format.isInstanceOf[SourceFormat.Other] =>
-              Left(
-                RequestNotAdmitted(
-                  RequestAdmissionProblem.CapabilityUnverified
-                )
-              )
-            case Some(declaration)
-                if declaration.support != CapabilitySupport.Supported =>
-              Left(
-                RequestNotAdmitted(
-                  RequestAdmissionProblem.CapabilityUnverified
-                )
-              )
-            case Some(_)
-                if feed.kind != FeedKind.StaticSchedule ||
-                  feed.format != SourceFormat.GtfsSchedule ||
-                  feed.updateSemantics != FeedUpdateSemantics.NotApplicable =>
-              Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
-            case Some(_)
-                if !feed.scopes.exists(scope =>
-                  scope.namespace == identityNamespace &&
-                    scope.datasetIds.contains(datasetId)
-                ) =>
-              Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
-            case Some(_)
-                if identityNamespace != SourceNamespace.forDataset(datasetId) =>
-              Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
-            case Some(_)
-                if metadata.operationalState == ProviderOperationalState.Unavailable ||
-                  metadata.operationalState == ProviderOperationalState.Disabled =>
-              Left(
-                RequestNotAdmitted(RequestAdmissionProblem.ProviderUnavailable)
-              )
-            case Some(_) =>
-              Right(
-                new ScheduleRequest(
-                  metadata.providerId,
-                  feedId,
-                  datasetId,
-                  identityNamespace
-                )
-              )
+      // No selectors means the complete dataset; admission must prove full coverage.
+      metadata
+        .admitSourceScope(
+          feedId,
+          datasetId,
+          identityNamespace,
+          TransitCapability.StaticSchedule,
+          purpose = purpose
+        )
+        .map(new ScheduleRequest(_))
 
 final class ScheduleChunk private (val records: Vector[ScheduleRecord])
 
@@ -155,7 +99,7 @@ object ScheduleAcquisition:
                 PayloadProblem.Malformed
               )
             )
-          case Left(error) => Left(error)
+          case Left(error) => Left(validateProviderError(request, error))
           case Right(null) =>
             Left(
               ProviderError.InvalidPayload(
@@ -168,6 +112,88 @@ object ScheduleAcquisition:
         }
         .takeThrough(_.isRight)
       Right(new ScheduleAcquisition(version, validated))
+
+  private def validateProviderError(
+      request: ScheduleRequest,
+      error: ProviderError
+  ): ProviderError =
+    val malformed = ProviderError.InvalidPayload(
+      request.providerId,
+      request.feedId,
+      PayloadProblem.Malformed
+    )
+    val invalidReference = ProviderError.InvalidPayload(
+      request.providerId,
+      request.feedId,
+      PayloadProblem.InvalidReference
+    )
+
+    def validProviderId(providerId: ProviderId): Boolean =
+      ProviderId.from(providerId.value).isRight
+
+    def exactScope(providerId: ProviderId, feedId: FeedId): Boolean =
+      providerId == request.providerId && feedId == request.feedId
+
+    def scopedError(
+        providerId: ProviderId,
+        feedId: FeedId,
+        original: ProviderError
+    ): ProviderError =
+      if !validProviderId(providerId) || feedId == null then malformed
+      else if exactScope(providerId, feedId) then original
+      else invalidReference
+
+    def optionalCapabilityScope(
+        providerId: ProviderId,
+        capability: TransitCapability,
+        feedId: Option[FeedId],
+        original: ProviderError
+    ): ProviderError =
+      if !validProviderId(providerId) || feedId == null || feedId.exists(
+          _ == null
+        ) ||
+        capability == null
+      then malformed
+      else if providerId != request.providerId ||
+        capability != TransitCapability.StaticSchedule ||
+        feedId.exists(_ != request.feedId)
+      then invalidReference
+      else original
+
+    error match
+      case null => malformed
+      case value @ ProviderError.UnsupportedCapability(
+            providerId,
+            capability,
+            feedId
+          ) =>
+        optionalCapabilityScope(providerId, capability, feedId, value)
+      case value @ ProviderError.CapabilityUnverified(
+            providerId,
+            capability,
+            feedId
+          ) =>
+        optionalCapabilityScope(providerId, capability, feedId, value)
+      case value @ ProviderError.InvalidPayload(providerId, feedId, problem) =>
+        if problem == null then malformed
+        else scopedError(providerId, feedId, value)
+      case value @ ProviderError.Unavailable(providerId, feedId) =>
+        scopedError(providerId, feedId, value)
+      case value @ ProviderError.RateLimited(
+            providerId,
+            feedId,
+            retryAfter
+          ) =>
+        if retryAfter == null || retryAfter.exists(_ == null) then malformed
+        else scopedError(providerId, feedId, value)
+      case value @ ProviderError.Timeout(providerId, feedId) =>
+        scopedError(providerId, feedId, value)
+      case value @ ProviderError.Unauthorized(providerId, feedId) =>
+        scopedError(providerId, feedId, value)
+      case value @ ProviderError.Forbidden(providerId, feedId) =>
+        scopedError(providerId, feedId, value)
+      case value @ ProviderError.UnsupportedFeedSemantics(providerId, feedId) =>
+        scopedError(providerId, feedId, value)
 
   private def validateChunk(
       request: ScheduleRequest,
@@ -216,6 +242,7 @@ object ScheduleAcquisition:
         value.shapeId.forall(_.namespace == datasetNamespace) &&
         value.stopTimes.forall(_.stopId.namespace == datasetNamespace)
       case ScheduleRecord.CalendarValue(value) =>
+        value.scheduleVersionId == versionId &&
         value.serviceId.namespace == datasetNamespace
       case ScheduleRecord.ShapeValue(value) =>
         value.scheduleVersionId == versionId &&

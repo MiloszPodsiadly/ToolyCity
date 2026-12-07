@@ -11,6 +11,7 @@ final class RealtimeFeedScope private (
   def datasetId: DatasetId = sourceScope.datasetId
   def identityNamespace: SourceNamespace = sourceScope.identityNamespace
   def capability: TransitCapability = sourceScope.capability
+  def purpose: AdmissionPurpose = sourceScope.purpose
 
 object RealtimeFeedScope:
   def from(
@@ -21,7 +22,8 @@ object RealtimeFeedScope:
       capability: TransitCapability,
       region: Option[RegionId] = None,
       network: Option[NetworkId] = None,
-      mode: Option[TransportMode] = None
+      mode: Option[TransportMode] = None,
+      purpose: AdmissionPurpose = AdmissionPurpose.Production
   ): Either[DomainError, RealtimeFeedScope] =
     if metadata == null then
       Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
@@ -34,7 +36,8 @@ object RealtimeFeedScope:
           capability,
           region,
           network,
-          mode
+          mode,
+          purpose
         )
         .map(new RealtimeFeedScope(_))
 
