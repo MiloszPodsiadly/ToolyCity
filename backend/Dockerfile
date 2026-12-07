@@ -16,6 +16,7 @@ COPY backend/build.sbt ./build.sbt
 RUN java -Dsbt.supershell=false -jar /opt/sbt/sbt/bin/sbt-launch.jar "Runtime / dependencyClasspath"
 
 COPY backend/src ./src
+COPY backend/modules ./modules
 RUN java -Dsbt.supershell=false -jar /opt/sbt/sbt/bin/sbt-launch.jar runtimeDistribution
 
 FROM ${JAVA_RUNTIME_IMAGE} AS runtime

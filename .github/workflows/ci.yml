@@ -53,7 +53,7 @@ jobs:
           disk-cache: 'false'
       - name: Check formatting, compile, and run unit tests
         if: matrix.job.id == 'unit'
-        run: sbt "scalafmtCheckAll ; scalafmtSbtCheck ; integration/scalafmtCheckAll ; compile ; testFull"
+        run: sbt "set root / scalafmtCheckAll / aggregate := false ; set root / Test / testFull / aggregate := false ; scalafmtSbtCheck ; root/scalafmtCheckAll ; domain/scalafmtCheckAll ; providerSpi/scalafmtCheckAll ; domain/compile ; domain/testFull ; providerSpi/compile ; providerSpi/testFull ; root/compile ; root/testFull"
       - name: Run storage script unit tests
         if: matrix.job.id == 'unit'
         working-directory: .
@@ -103,6 +103,33 @@ jobs:
           "${compose[@]}" build backend migrate
           app_image="${TOOLYCITY_CI_PROJECT}-app:local"
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$app_image")" = "linux/amd64"
+
+          (
+            artifact_container="${TOOLYCITY_CI_PROJECT}-artifact-check"
+            artifact_dir="$(mktemp -d)"
+            trap 'docker rm -f "$artifact_container" >/dev/null 2>&1 || true; rm -rf "$artifact_dir"' EXIT
+            docker create --name "$artifact_container" "$app_image" >/dev/null
+            docker cp "$artifact_container:/opt/toolycity/lib/." "$artifact_dir/"
+            for entry in \
+              toolycity/Main.class \
+              toolycity/HealthProbe.class \
+              toolycity/domain/ProviderMetadata.class \
+              toolycity/provider/TransitProvider.class \
+              db/migration/V1__grant_foundation_access.sql; do
+              found=false
+              for archive in "$artifact_dir"/*.jar; do
+                if jar tf "$archive" | grep -Fxq "$entry"; then
+                  found=true
+                  break
+                fi
+              done
+              if [[ "$found" != "true" ]]; then
+                printf 'Runtime image is missing %s\n' "$entry" >&2
+                exit 1
+              fi
+            done
+          )
+
           "${compose[@]}" up --detach --no-build
 
           migration_id="$("${compose[@]}" ps --all --quiet migrate)"
