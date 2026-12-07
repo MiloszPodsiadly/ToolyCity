@@ -64,6 +64,23 @@ final class IdentitySuite extends ScalaCheckSuite:
     )
   }
 
+  test("scoped identifiers reject missing providers and namespaces") {
+    val nullProvider = null.asInstanceOf[ProviderId]
+    val nullDataset = null.asInstanceOf[DatasetId]
+
+    assert(DatasetId.from(nullProvider, "dataset").isLeft)
+    assert(IdentityAuthorityId.from(nullProvider, "authority").isLeft)
+    assert(FeedId.from(nullProvider, "feed").isLeft)
+    assert(ScheduleVersionId.from(nullDataset, "version").isLeft)
+    assert(AgencyId.from(null, "agency").isLeft)
+    assert(RouteId.from(null, "route").isLeft)
+    assert(ScopedSourceId.from[EntityKind.Stop](null, "stop", "Stop").isLeft)
+    assertEquals(
+      InconsistentReference("provider feed").message,
+      "provider feed is inconsistent with its declared context"
+    )
+  }
+
   test(
     "source identifiers preserve leading zeroes, case, punctuation and Unicode"
   ) {

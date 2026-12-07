@@ -23,9 +23,12 @@ object DatasetId:
       providerId: ProviderId,
       value: String
   ): Either[DomainError, DatasetId] =
-    IdentifierValidation
-      .validate(value, "dataset id")
-      .map(new DatasetId(providerId, _))
+    if IdentifierValidation.isNull(providerId) then
+      Left(InvalidIdentifier("dataset provider id", IdentifierProblem.Empty))
+    else
+      IdentifierValidation
+        .validate(value, "dataset id")
+        .map(new DatasetId(providerId, _))
 
 final class IdentityAuthorityId private (
     val providerId: ProviderId,
@@ -38,9 +41,17 @@ object IdentityAuthorityId:
       providerId: ProviderId,
       value: String
   ): Either[DomainError, IdentityAuthorityId] =
-    IdentifierValidation
-      .validate(value, "identity authority id")
-      .map(new IdentityAuthorityId(providerId, _))
+    if IdentifierValidation.isNull(providerId) then
+      Left(
+        InvalidIdentifier(
+          "identity authority provider id",
+          IdentifierProblem.Empty
+        )
+      )
+    else
+      IdentifierValidation
+        .validate(value, "identity authority id")
+        .map(new IdentityAuthorityId(providerId, _))
 
 object SourceNamespace:
   def forDataset(datasetId: DatasetId): SourceNamespace = datasetId

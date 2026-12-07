@@ -4,12 +4,28 @@ enum TimepointPrecision:
   case Exact
   case Approximate
 
+enum StopTimeAccessRule:
+  case Regular
+  case NotAvailable
+  case ArrangeByPhone
+  case CoordinateWithDriver
+  case Unknown
+  case Other(sourceCode: String)
+
+object StopTimeAccessRule:
+  private[domain] def containsNullValue(value: StopTimeAccessRule): Boolean =
+    value match
+      case Other(sourceCode) => sourceCode == null
+      case _                 => false
+
 final class StopTime private (
     val sequence: StopSequence,
     val stopId: StopId,
     val arrival: Option[ServiceTime],
     val departure: Option[ServiceTime],
-    val precision: Option[TimepointPrecision]
+    val precision: Option[TimepointPrecision],
+    val pickupRule: Option[StopTimeAccessRule],
+    val dropOffRule: Option[StopTimeAccessRule]
 )
 
 object StopTime:
@@ -18,22 +34,40 @@ object StopTime:
       stopId: StopId,
       arrival: Option[ServiceTime],
       departure: Option[ServiceTime],
-      precision: Option[TimepointPrecision]
+      precision: Option[TimepointPrecision],
+      pickupRule: Option[StopTimeAccessRule] = None,
+      dropOffRule: Option[StopTimeAccessRule] = None
   ): Either[DomainError, StopTime] =
     if sequence == null || IdentifierValidation.isNull(
         stopId
-      ) || arrival == null || departure == null || precision == null
+      ) || arrival == null || departure == null || precision == null ||
+      pickupRule == null || dropOffRule == null
     then Left(InvalidSchedule("stop time fields must be present"))
     else if arrival.exists(IdentifierValidation.isNull) || departure.exists(
         IdentifierValidation.isNull
-      ) || precision.exists(IdentifierValidation.isNull)
+      ) || precision.exists(IdentifierValidation.isNull) ||
+      pickupRule.exists(IdentifierValidation.isNull) ||
+      dropOffRule.exists(IdentifierValidation.isNull) ||
+      pickupRule.exists(StopTimeAccessRule.containsNullValue) ||
+      dropOffRule.exists(StopTimeAccessRule.containsNullValue)
     then Left(InvalidSchedule("stop time values must not be null"))
     else if (arrival, departure) match
         case (Some(arrivalTime), Some(departureTime)) =>
           arrivalTime > departureTime
         case _ => false
     then Left(InvalidSchedule("stop arrival must not be after departure"))
-    else Right(new StopTime(sequence, stopId, arrival, departure, precision))
+    else
+      Right(
+        new StopTime(
+          sequence,
+          stopId,
+          arrival,
+          departure,
+          precision,
+          pickupRule,
+          dropOffRule
+        )
+      )
 
 enum FrequencySemantics:
   case HeadwayBased
@@ -44,7 +78,11 @@ final class FrequencyWindow private (
     val end: ServiceTime,
     val headwaySeconds: Long,
     val semantics: FrequencySemantics
-)
+):
+  def containsOccurrence(reportedStart: ServiceTime): Boolean =
+    reportedStart != null && reportedStart >= start && reportedStart < end &&
+      (semantics != FrequencySemantics.ExactHeadwaySchedule ||
+        (reportedStart.seconds - start.seconds) % headwaySeconds == 0)
 
 object FrequencyWindow:
   def from(
@@ -146,8 +184,13 @@ object Trip:
       )
     else if directionId.exists(IdentifierValidation.isNull) || shapeId.exists(
         IdentifierValidation.isNull
+      ) || headsign.exists(_ == null)
+    then
+      Left(
+        InvalidSchedule(
+          "trip optional references and headsign must not be null"
+        )
       )
-    then Left(InvalidSchedule("trip references must not be null"))
     else if stopTimes.isEmpty || stopTimes.exists(
         IdentifierValidation.isNull
       ) || frequencyWindows.exists(IdentifierValidation.isNull)

@@ -14,6 +14,16 @@ final class AlertSuite extends FunSuite:
   private val namespace = SourceNamespace.forDataset(datasetId)
   private val feedId = right(FeedId.from(providerId, "alerts-feed"))
   private val source = right(RealtimeSourceContext.from(namespace, feedId))
+  private val metadata = right(
+    ObservationMetadata.from(
+      source,
+      ObservationIdentityEvidence.NoStableId,
+      None,
+      None,
+      None,
+      Instant.parse("2026-12-07T10:00:00Z")
+    )
+  )
 
   test(
     "service alert retains independent selectors and source-defined cause/effect"
@@ -35,7 +45,7 @@ final class AlertSuite extends FunSuite:
       right(LocalizedText.from(Some("pl"), "Komunikat źródłowy\nDruga linia"))
     val alert = right(
       ServiceAlert.from(
-        source,
+        metadata,
         Some(alertId),
         Vector(period),
         Vector(text),
@@ -52,6 +62,10 @@ final class AlertSuite extends FunSuite:
     assertEquals(alert.selectors.map(_.map(_.targets.size)), Some(Vector(2, 1)))
     assertEquals(alert.cause, Some(AlertCause.Other("provider-cause-9")))
     assertEquals(alert.effect, Some(AlertEffect.Unknown))
+    assertEquals(alert.metadata.source, source)
+    assertEquals(alert.metadata.observedAt, None)
+    assertEquals(alert.metadata.publishedAt, None)
+    assertEquals(alert.metadata.receivedAt, metadata.receivedAt)
   }
 
   test(
@@ -59,7 +73,7 @@ final class AlertSuite extends FunSuite:
   ) {
     val alert = right(
       ServiceAlert.from(
-        source,
+        metadata,
         None,
         Vector.empty,
         Vector.empty,
@@ -82,6 +96,7 @@ final class AlertSuite extends FunSuite:
     val later = Instant.parse("2026-12-07T09:00:00Z")
     assert(AlertActivePeriod.from(Some(later), Some(earlier)).isLeft)
     assert(AlertSelector.from(Vector.empty).isLeft)
+    assert(AlertSelector.from(Vector(null)).isLeft)
     assert(LocalizedText.from(None, " \t ").isLeft)
 
     val otherProvider = right(ProviderId.from("another-alert-provider"))
@@ -94,7 +109,7 @@ final class AlertSuite extends FunSuite:
     assert(
       ServiceAlert
         .from(
-          source,
+          metadata,
           None,
           Vector.empty,
           Vector.empty,
@@ -107,13 +122,52 @@ final class AlertSuite extends FunSuite:
     assert(
       ServiceAlert
         .from(
-          source,
+          metadata,
+          None,
+          Vector.empty,
+          Vector.empty,
+          None,
+          None,
+          Some(null)
+        )
+        .isLeft
+    )
+    assert(
+      ServiceAlert
+        .from(
+          metadata,
           None,
           Vector.empty,
           Vector.empty,
           None,
           None,
           Some(Vector.empty)
+        )
+        .isLeft
+    )
+    assert(
+      ServiceAlert
+        .from(
+          metadata,
+          None,
+          Vector.empty,
+          Vector.empty,
+          None,
+          None,
+          Some(Vector(null))
+        )
+        .isLeft
+    )
+    assert(
+      ServiceAlert
+        .from(
+          metadata,
+          None,
+          Vector.empty,
+          Vector.empty,
+          Some(AlertCause.Other(null)),
+          None,
+          None
         )
         .isLeft
     )

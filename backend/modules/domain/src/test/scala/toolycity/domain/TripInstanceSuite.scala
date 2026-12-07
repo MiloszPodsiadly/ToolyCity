@@ -1,6 +1,6 @@
 package toolycity.domain
 
-import java.time.LocalDate
+import java.time.{DayOfWeek, LocalDate}
 import munit.ScalaCheckSuite
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
@@ -26,6 +26,9 @@ final class TripInstanceSuite extends ScalaCheckSuite:
       versionName: String = "schedule-v1",
       dataset: DatasetId = datasetId,
       frequency: Boolean = false,
+      semantics: FrequencySemantics = FrequencySemantics.HeadwayBased,
+      frequencyStart: String = "07:00:00",
+      frequencyEnd: String = "10:00:00",
       firstDeparture: Option[ServiceTime] = Some(scheduledStart),
       secondArrival: Option[ServiceTime] = Some(
         right(ServiceTime.parse("09:00:00"))
@@ -61,10 +64,10 @@ final class TripInstanceSuite extends ScalaCheckSuite:
         Vector(
           right(
             FrequencyWindow.from(
-              right(ServiceTime.parse("07:00:00")),
-              right(ServiceTime.parse("10:00:00")),
+              right(ServiceTime.parse(frequencyStart)),
+              right(ServiceTime.parse(frequencyEnd)),
               900,
-              FrequencySemantics.HeadwayBased
+              semantics
             )
           )
         )
@@ -86,6 +89,8 @@ final class TripInstanceSuite extends ScalaCheckSuite:
 
   private def sourceReference(
       trip: Trip,
+      tripId: Option[TripId] = None,
+      includeTripId: Boolean = true,
       date: Option[ServiceDate] = Some(serviceDate),
       start: Option[ServiceTime] = None,
       relationship: SourceTripRelationship = SourceTripRelationship.Scheduled
@@ -93,7 +98,7 @@ final class TripInstanceSuite extends ScalaCheckSuite:
     right(
       SourceTripReference.from(
         trip.id.namespace,
-        Some(trip.id),
+        if includeTripId then tripId.orElse(Some(trip.id)) else None,
         Some(trip.routeId),
         None,
         date,
@@ -101,6 +106,44 @@ final class TripInstanceSuite extends ScalaCheckSuite:
         None,
         None,
         relationship
+      )
+    )
+
+  private def scheduleVersionFor(trip: Trip): ScheduleVersion =
+    right(
+      ScheduleVersion.from(
+        trip.scheduleVersionId,
+        None,
+        None,
+        None,
+        None
+      )
+    )
+
+  private def calendarFor(trip: Trip): ServiceCalendar =
+    val start = right(ServiceDate.from(LocalDate.parse("2026-01-01")))
+    val end = right(ServiceDate.from(LocalDate.parse("2027-12-31")))
+    val weekly = right(
+      WeeklyService.from(start, end, DayOfWeek.values().toSet)
+    )
+    right(ServiceCalendar.from(trip.serviceId, Some(weekly), Vector.empty))
+
+  private def resolve(
+      source: SourceTripReference,
+      trip: Trip,
+      version: ScheduleVersion = null,
+      calendar: ServiceCalendar = null
+  ): TripReference =
+    val selectedVersion =
+      if version == null then scheduleVersionFor(trip) else version
+    val selectedCalendar =
+      if calendar == null then calendarFor(trip) else calendar
+    right(
+      TripReference.resolved(
+        source,
+        trip,
+        Some(selectedVersion),
+        Some(selectedCalendar)
       )
     )
 
@@ -130,6 +173,32 @@ final class TripInstanceSuite extends ScalaCheckSuite:
     assertNotEquals(
       right(TripInstanceKey.from(trip, serviceDate, Some(first))),
       right(TripInstanceKey.from(trip, serviceDate, Some(second)))
+    )
+  }
+
+  test("exact frequency occurrences must lie on the declared headway grid") {
+    val trip = makeTrip(
+      frequency = true,
+      semantics = FrequencySemantics.ExactHeadwaySchedule,
+      frequencyStart = "08:00:00",
+      frequencyEnd = "09:00:00"
+    )
+    val valid = Vector("08:00:00", "08:15:00", "08:45:00").map(value =>
+      right(ServiceTime.parse(value))
+    )
+    val invalid = Vector("07:59:59", "08:07:00", "09:00:00").map(value =>
+      right(ServiceTime.parse(value))
+    )
+
+    assert(
+      valid.forall(time =>
+        TripInstanceKey.from(trip, serviceDate, Some(time)).isRight
+      )
+    )
+    assert(
+      invalid.forall(time =>
+        TripInstanceKey.from(trip, serviceDate, Some(time)).isLeft
+      )
     )
   }
 
@@ -185,16 +254,207 @@ final class TripInstanceSuite extends ScalaCheckSuite:
     )
 
     assert(unknown.status.isInstanceOf[TripReferenceStatus.Unresolved])
-    assert(TripReference.resolved(missingDate, trip).isLeft)
-    assert(TripReference.resolved(unscheduled, trip).isLeft)
+    assertEquals(
+      resolve(missingDate, trip).status,
+      TripReferenceStatus.Unresolved(TripResolutionReason.MissingServiceDate)
+    )
+    assert(
+      resolve(unscheduled, trip).status
+        .isInstanceOf[TripReferenceStatus.Unresolved]
+    )
     assert(ambiguous.status.isInstanceOf[TripReferenceStatus.Ambiguous])
     assert(
-      TripReference
-        .resolved(
-          sourceReference(trip, start = Some(scheduledStart)),
-          trip
+      resolve(sourceReference(trip, start = Some(scheduledStart)), trip).status
+        .isInstanceOf[TripReferenceStatus.Resolved]
+    )
+  }
+
+  test("a date and route hint alone cannot confirm an arbitrary trip") {
+    val trip = makeTrip()
+    val indirect = sourceReference(
+      trip,
+      includeTripId = false,
+      start = None
+    )
+
+    assert(
+      resolve(indirect, trip).status == TripReferenceStatus.Unresolved(
+        TripResolutionReason.InsufficientIdentity
+      )
+    )
+  }
+
+  test("resolution requires matching version, calendar and service date") {
+    val trip = makeTrip()
+    val source = sourceReference(trip)
+    val wrongVersion = right(
+      ScheduleVersion.from(
+        right(ScheduleVersionId.from(datasetId, "schedule-v2")),
+        None,
+        None,
+        None,
+        None
+      )
+    )
+    val missingService = right(
+      ServiceCalendar.from(
+        right(ServiceId.from(namespace, "different-service")),
+        None,
+        Vector.empty
+      )
+    )
+    val inactiveService = right(
+      ServiceCalendar.from(trip.serviceId, None, Vector.empty)
+    )
+    val outsidePeriod = right(
+      ScheduleVersion.from(
+        trip.scheduleVersionId,
+        None,
+        None,
+        None,
+        Some(
+          right(
+            EffectivePeriod.from(
+              LocalDate.parse("2027-01-01"),
+              LocalDate.parse("2027-12-31")
+            )
+          )
         )
-        .isRight
+      )
+    )
+
+    assert(
+      resolve(source, trip, wrongVersion).status
+        .isInstanceOf[TripReferenceStatus.Unresolved]
+    )
+    assert(
+      resolve(source, trip, calendar = missingService).status
+        .isInstanceOf[TripReferenceStatus.Unresolved]
+    )
+    assert(
+      resolve(source, trip, calendar = inactiveService).status
+        .isInstanceOf[TripReferenceStatus.Unresolved]
+    )
+    assert(
+      resolve(source, trip, outsidePeriod).status
+        .isInstanceOf[TripReferenceStatus.Unresolved]
+    )
+    assertEquals(
+      right(TripReference.resolved(source, trip, None, None)).status,
+      TripReferenceStatus.Unresolved(
+        TripResolutionReason.MissingScheduleEvidence
+      )
+    )
+  }
+
+  test("scheduled and unscheduled relationships follow the matched window") {
+    val headwayTrip = makeTrip(frequency = true)
+    val occurrenceStart = right(ServiceTime.parse("08:07:00"))
+    val scheduled = sourceReference(
+      headwayTrip,
+      start = Some(occurrenceStart),
+      relationship = SourceTripRelationship.Scheduled
+    )
+    val unscheduled = sourceReference(
+      headwayTrip,
+      start = Some(occurrenceStart),
+      relationship = SourceTripRelationship.Unscheduled
+    )
+    val exactTrip = makeTrip(
+      frequency = true,
+      semantics = FrequencySemantics.ExactHeadwaySchedule
+    )
+    val exactUnscheduled = sourceReference(
+      exactTrip,
+      start = Some(right(ServiceTime.parse("08:15:00"))),
+      relationship = SourceTripRelationship.Unscheduled
+    )
+
+    assert(
+      resolve(scheduled, headwayTrip).status
+        .isInstanceOf[TripReferenceStatus.Unresolved]
+    )
+    assert(
+      resolve(unscheduled, headwayTrip).status
+        .isInstanceOf[TripReferenceStatus.Resolved]
+    )
+    assert(
+      resolve(exactUnscheduled, exactTrip).status
+        .isInstanceOf[TripReferenceStatus.Unresolved]
+    )
+  }
+
+  test("new-trip relationships remain separate from their template identity") {
+    val trip = makeTrip()
+    val duplicateId = right(TripId.from(namespace, "duplicate-01"))
+    val duplicate = right(
+      SourceTripReference.from(
+        namespace,
+        Some(trip.id),
+        Some(trip.routeId),
+        None,
+        Some(serviceDate),
+        None,
+        None,
+        None,
+        SourceTripRelationship.Duplicated,
+        Some(duplicateId),
+        Some(serviceDate),
+        Some(right(ServiceTime.parse("10:15:00")))
+      )
+    )
+    val replacement = sourceReference(
+      trip,
+      relationship = SourceTripRelationship.Replacement
+    )
+    val newTrip = sourceReference(
+      trip,
+      relationship = SourceTripRelationship.New
+    )
+    val addedTrip = sourceReference(
+      trip,
+      relationship = SourceTripRelationship.Added
+    )
+    val unknownRelationship = sourceReference(
+      trip,
+      relationship = SourceTripRelationship.Unknown(Some("FUTURE_CODE"))
+    )
+    val canceled = sourceReference(
+      trip,
+      relationship = SourceTripRelationship.Canceled
+    )
+    val deleted = sourceReference(
+      trip,
+      relationship = SourceTripRelationship.Deleted
+    )
+
+    assertEquals(duplicate.tripId, Some(trip.id))
+    assertEquals(duplicate.newOccurrenceTripId, Some(duplicateId))
+    assertEquals(duplicate.newOccurrenceServiceDate, Some(serviceDate))
+    assert(
+      resolve(duplicate, trip).status
+        .isInstanceOf[TripReferenceStatus.Unresolved]
+    )
+    assert(
+      resolve(replacement, trip).status
+        .isInstanceOf[TripReferenceStatus.Unresolved]
+    )
+    assert(
+      resolve(newTrip, trip).status.isInstanceOf[TripReferenceStatus.Unresolved]
+    )
+    assert(
+      resolve(addedTrip, trip).status
+        .isInstanceOf[TripReferenceStatus.Unresolved]
+    )
+    assertEquals(
+      unknownRelationship.relationship,
+      SourceTripRelationship.Unknown(Some("FUTURE_CODE"))
+    )
+    assert(
+      resolve(canceled, trip).status.isInstanceOf[TripReferenceStatus.Resolved]
+    )
+    assert(
+      resolve(deleted, trip).status.isInstanceOf[TripReferenceStatus.Resolved]
     )
   }
 

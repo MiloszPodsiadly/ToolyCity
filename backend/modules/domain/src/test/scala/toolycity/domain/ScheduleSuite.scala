@@ -131,6 +131,206 @@ final class ScheduleSuite extends FunSuite:
     )
   }
 
+  test("routes retain an optional source agency separately from operator") {
+    val agencyId = right(AgencyId.from(namespace, "agency-01"))
+    val routeWithAgency = right(
+      Route.from(
+        routeId,
+        Some("Central line"),
+        Some("C1"),
+        TransportMode.Tram,
+        None,
+        Some(agencyId)
+      )
+    )
+    val routeWithoutAgency = right(
+      Route.from(routeId, None, None, TransportMode.Tram, None)
+    )
+    val foreignDataset =
+      right(DatasetId.from(providerId, "foreign-agency-data"))
+    val foreignAgency = right(
+      AgencyId.from(SourceNamespace.forDataset(foreignDataset), "agency-01")
+    )
+
+    assertEquals(routeWithAgency.agencyId, Some(agencyId))
+    assertEquals(routeWithoutAgency.agencyId, None)
+    val foreignAgencyError = Route.from(
+      routeId,
+      None,
+      None,
+      TransportMode.Tram,
+      None,
+      Some(foreignAgency)
+    )
+    assert(foreignAgencyError.isLeft)
+    assertEquals(
+      foreignAgencyError.left.toOption.map(_.message),
+      Some("route agency is inconsistent with its declared context")
+    )
+    assert(Route.from(routeId, null, None, TransportMode.Tram, None).isLeft)
+    assert(
+      Route.from(routeId, Some(null), None, TransportMode.Tram, None).isLeft
+    )
+    assert(
+      Route.from(routeId, None, Some(null), TransportMode.Tram, None).isLeft
+    )
+    assert(
+      Route.from(routeId, None, None, TransportMode.Other(null), None).isLeft
+    )
+  }
+
+  test("stops retain accessibility and reject null optional values") {
+    val accessible = right(
+      Stop.from(
+        right(StopId.from(namespace, "accessible-stop")),
+        Some("Accessible stop"),
+        Some(right(GeoPosition.from(0.0, 0.0).toEither.left.map(_.head))),
+        None,
+        Some(AccessibilityStatus.Accessible)
+      )
+    )
+    val inherited = right(
+      Stop.from(
+        right(StopId.from(namespace, "inherited-stop")),
+        None,
+        None,
+        None,
+        Some(AccessibilityStatus.InheritedFromParent)
+      )
+    )
+
+    assertEquals(
+      accessible.wheelchairBoarding,
+      Some(AccessibilityStatus.Accessible)
+    )
+    assertEquals(
+      inherited.wheelchairBoarding,
+      Some(AccessibilityStatus.InheritedFromParent)
+    )
+    assert(
+      Stop
+        .from(
+          right(StopId.from(namespace, "null-name")),
+          null,
+          None,
+          None,
+          None
+        )
+        .isLeft
+    )
+    assert(
+      Stop
+        .from(
+          right(StopId.from(namespace, "nested-name")),
+          Some(null),
+          None,
+          None,
+          None
+        )
+        .isLeft
+    )
+    assert(
+      Stop
+        .from(
+          right(StopId.from(namespace, "null-position")),
+          None,
+          null,
+          None,
+          None
+        )
+        .isLeft
+    )
+    assert(
+      Stop
+        .from(
+          right(StopId.from(namespace, "nested-position")),
+          None,
+          Some(null),
+          None,
+          None
+        )
+        .isLeft
+    )
+    assert(
+      Stop
+        .from(
+          right(StopId.from(namespace, "null-accessibility")),
+          None,
+          None,
+          None,
+          Some(null)
+        )
+        .isLeft
+    )
+    assert(
+      Stop
+        .from(
+          right(StopId.from(namespace, "null-access-code")),
+          None,
+          None,
+          None,
+          Some(AccessibilityStatus.Other(null))
+        )
+        .isLeft
+    )
+  }
+
+  test("trip headsings cannot retain null text values") {
+    val stop = stopTime(10, "headsign-stop", None, None)
+    assert(
+      Trip
+        .from(
+          tripId,
+          versionId,
+          routeId,
+          serviceId,
+          None,
+          Some(null),
+          None,
+          Vector(stop),
+          Vector.empty
+        )
+        .isLeft
+    )
+  }
+
+  test("stop time access rules preserve pickup and drop-off semantics") {
+    val sequence = right(StopSequence.from(10))
+    val stop = right(StopId.from(namespace, "boarding-stop"))
+    val time = right(ServiceTime.fromSeconds(0))
+    val stopTime = right(
+      StopTime.from(
+        sequence,
+        stop,
+        Some(time),
+        None,
+        Some(TimepointPrecision.Approximate),
+        Some(StopTimeAccessRule.ArrangeByPhone),
+        Some(StopTimeAccessRule.Other("source-rule-9"))
+      )
+    )
+
+    assertEquals(stopTime.arrival, Some(time))
+    assertEquals(stopTime.departure, None)
+    assertEquals(stopTime.pickupRule, Some(StopTimeAccessRule.ArrangeByPhone))
+    assertEquals(
+      stopTime.dropOffRule,
+      Some(StopTimeAccessRule.Other("source-rule-9"))
+    )
+    assert(
+      StopTime
+        .from(
+          sequence,
+          stop,
+          None,
+          None,
+          None,
+          Some(StopTimeAccessRule.Other(null))
+        )
+        .isLeft
+    )
+  }
+
   test(
     "frequency windows require positive headway and may touch without overlapping"
   ) {

@@ -197,7 +197,9 @@ object BoundingBox:
       north: Latitude,
       east: Longitude
   ): Either[DomainError, BoundingBox] =
-    if south.value > north.value then
+    if south == null || west == null || north == null || east == null then
+      Left(InvalidBoundingBox(BoundingBoxProblem.MissingAxis))
+    else if south.value > north.value then
       Left(InvalidBoundingBox(BoundingBoxProblem.SouthAfterNorth))
     else if west.value > east.value then
       Left(

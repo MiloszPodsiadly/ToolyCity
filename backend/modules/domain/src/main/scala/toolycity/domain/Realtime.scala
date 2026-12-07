@@ -66,7 +66,6 @@ object SourceObservationId:
 
 enum ObservationIdentityEvidence:
   case AuthoritativeSourceId(value: SourceObservationId)
-  case FeedEntityIdOnly(value: FeedEntityId)
   case NoStableId
   case Unknown
 
@@ -76,7 +75,6 @@ object ObservationIdentityEvidence:
   ): Boolean =
     value match
       case AuthoritativeSourceId(id) => IdentifierValidation.isNull(id)
-      case FeedEntityIdOnly(id)      => IdentifierValidation.isNull(id)
       case NoStableId | Unknown      => false
 
 final class ObservationMetadata private (
@@ -115,8 +113,6 @@ object ObservationMetadata:
     else
       val identityFeed = identity match
         case ObservationIdentityEvidence.AuthoritativeSourceId(value) =>
-          Some(value.feedId)
-        case ObservationIdentityEvidence.FeedEntityIdOnly(value) =>
           Some(value.feedId)
         case ObservationIdentityEvidence.NoStableId |
             ObservationIdentityEvidence.Unknown =>
@@ -198,10 +194,25 @@ enum PositionEvidence:
   case Scheduled
   case Estimated
 
+enum VehicleStopStatus:
+  case Incoming
+  case At
+  case InTransitTo
+  case Unknown(sourceCode: String)
+
+object VehicleStopStatus:
+  private[domain] def containsNullValue(value: VehicleStopStatus): Boolean =
+    value match
+      case Unknown(sourceCode) => sourceCode == null
+      case _                   => false
+
 sealed trait VehicleObservation:
   def metadata: ObservationMetadata
   def vehicleId: Option[VehicleId]
   def tripReference: Option[TripReference]
+  def stopId: Option[StopId]
+  def stopSequence: Option[StopSequence]
+  def stopStatus: Option[VehicleStopStatus]
 
 final class PositionedVehicleObservation private (
     val metadata: ObservationMetadata,
@@ -215,7 +226,8 @@ final class PositionedVehicleObservation private (
     val bearing: Option[Bearing],
     val stopId: Option[StopId],
     val stopSequence: Option[StopSequence],
-    val occupancy: Option[OccupancyStatus]
+    val occupancy: Option[OccupancyStatus],
+    val stopStatus: Option[VehicleStopStatus]
 ) extends VehicleObservation
 
 object PositionedVehicleObservation:
@@ -231,7 +243,8 @@ object PositionedVehicleObservation:
       bearing: Option[Bearing],
       stopId: Option[StopId],
       stopSequence: Option[StopSequence],
-      occupancy: Option[OccupancyStatus]
+      occupancy: Option[OccupancyStatus],
+      stopStatus: Option[VehicleStopStatus] = None
   ): Either[DomainError, PositionedVehicleObservation] =
     val optionalValues = Vector(
       vehicleId,
@@ -242,13 +255,15 @@ object PositionedVehicleObservation:
       bearing,
       stopId,
       stopSequence,
-      occupancy
+      occupancy,
+      stopStatus
     )
     if metadata == null || position == null || positionEvidence == null || optionalValues
         .exists(_ == null)
     then Left(InvalidObservation("position observation fields must be present"))
     else if optionalValues.exists(_.exists(IdentifierValidation.isNull)) ||
-      occupancy.exists(OccupancyStatus.containsNullValue)
+      occupancy.exists(OccupancyStatus.containsNullValue) ||
+      stopStatus.exists(VehicleStopStatus.containsNullValue)
     then
       Left(InvalidObservation("position observation values must not be null"))
     else if vehicleId.exists(
@@ -273,7 +288,8 @@ object PositionedVehicleObservation:
           bearing,
           stopId,
           stopSequence,
-          occupancy
+          occupancy,
+          stopStatus
         )
       )
 
@@ -283,7 +299,8 @@ final class PositionlessVehicleUpdate private (
     val tripReference: Option[TripReference],
     val stopId: Option[StopId],
     val stopSequence: Option[StopSequence],
-    val occupancy: Option[OccupancyStatus]
+    val occupancy: Option[OccupancyStatus],
+    val stopStatus: Option[VehicleStopStatus]
 ) extends VehicleObservation
 
 object PositionlessVehicleUpdate:
@@ -293,16 +310,25 @@ object PositionlessVehicleUpdate:
       tripReference: Option[TripReference],
       stopId: Option[StopId],
       stopSequence: Option[StopSequence],
-      occupancy: Option[OccupancyStatus]
+      occupancy: Option[OccupancyStatus],
+      stopStatus: Option[VehicleStopStatus] = None
   ): Either[DomainError, PositionlessVehicleUpdate] =
     val optionalValues =
-      Vector(vehicleId, tripReference, stopId, stopSequence, occupancy)
+      Vector(
+        vehicleId,
+        tripReference,
+        stopId,
+        stopSequence,
+        occupancy,
+        stopStatus
+      )
     if metadata == null || optionalValues.exists(_ == null) then
       Left(
         InvalidObservation("positionless vehicle update fields must be present")
       )
     else if optionalValues.exists(_.exists(IdentifierValidation.isNull)) ||
-      occupancy.exists(OccupancyStatus.containsNullValue)
+      occupancy.exists(OccupancyStatus.containsNullValue) ||
+      stopStatus.exists(VehicleStopStatus.containsNullValue)
     then
       Left(
         InvalidObservation(
@@ -326,7 +352,8 @@ object PositionlessVehicleUpdate:
           tripReference,
           stopId,
           stopSequence,
-          occupancy
+          occupancy,
+          stopStatus
         )
       )
 
@@ -465,52 +492,102 @@ object StopTimeUpdate:
       Right(new StopTimeUpdate(stop, StopUpdateKind.Timed, arrival, departure))
 
 final class TripUpdate private (
-    val source: RealtimeSourceContext,
+    val metadata: ObservationMetadata,
     val tripReference: Option[TripReference],
     val vehicleId: Option[VehicleId],
     val stopUpdates: Vector[StopTimeUpdate],
-    val relationship: SourceTripRelationship
-)
+    val relationship: SourceTripRelationship,
+    val calculatedAt: Option[Instant]
+):
+  def source: RealtimeSourceContext = metadata.source
 
 object TripUpdate:
   def from(
-      source: RealtimeSourceContext,
+      metadata: ObservationMetadata,
       tripReference: Option[TripReference],
       vehicleId: Option[VehicleId],
       stopUpdates: Vector[StopTimeUpdate],
-      relationship: SourceTripRelationship
+      relationship: SourceTripRelationship,
+      calculatedAt: Option[Instant] = None
   ): Either[DomainError, TripUpdate] =
     val optionalValues = Vector(tripReference, vehicleId)
-    if source == null || optionalValues.exists(
+    if metadata == null || optionalValues.exists(
         _ == null
-      ) || stopUpdates == null || relationship == null
+      ) || stopUpdates == null || relationship == null || calculatedAt == null
     then Left(InvalidObservation("trip update fields must be present"))
     else if optionalValues.exists(
         _.exists(IdentifierValidation.isNull)
-      ) || stopUpdates.exists(IdentifierValidation.isNull)
+      ) || stopUpdates.exists(IdentifierValidation.isNull) ||
+      calculatedAt.exists(IdentifierValidation.isNull)
     then Left(InvalidObservation("trip update values must not be null"))
+    else if SourceTripRelationship.containsNullValue(relationship) ||
+      tripReference.exists(reference =>
+        SourceTripRelationship.containsNullValue(reference.source.relationship)
+      )
+    then
+      Left(InvalidObservation("trip update relationship values must be valid"))
     else if tripReference.exists(
-        _.source.namespace.providerId != source.providerId
+        _.source.namespace.providerId != metadata.source.providerId
       ) ||
-      vehicleId.exists(_.namespace.providerId != source.providerId) ||
+      vehicleId.exists(_.namespace.providerId != metadata.source.providerId) ||
       stopUpdates
         .flatMap(_.stop.stopId)
-        .exists(_.namespace.providerId != source.providerId)
+        .exists(_.namespace.providerId != metadata.source.providerId)
     then Left(InconsistentReference("trip update source identity"))
     else
       val sequences = stopUpdates.flatMap(_.stop.sequence.map(_.value))
-      if sequences.distinct.size != sequences.size then
-        Left(InvalidObservation("trip update stop sequences must be unique"))
+      if tripReference.exists(_.source.relationship != relationship) then
+        Left(
+          InvalidObservation(
+            "trip update relationship must match its trip reference"
+          )
+        )
+      else if sequences.distinct.size != sequences.size || sequences
+          .sliding(2)
+          .exists {
+            case Vector(first, second) => first >= second
+            case _                     => false
+          }
+      then
+        Left(
+          InvalidObservation(
+            "trip update stop sequences must be unique and increasing"
+          )
+        )
+      else if !stopDelaysHaveResolvedContext(stopUpdates, tripReference) then
+        Left(
+          InvalidObservation(
+            "resolved stop delay requires a matching trip occurrence, time and sequence"
+          )
+        )
       else
         Right(
           new TripUpdate(
-            source,
+            metadata,
             tripReference,
             vehicleId,
             stopUpdates,
-            relationship
+            relationship,
+            calculatedAt
           )
         )
+
+  private def stopDelaysHaveResolvedContext(
+      stopUpdates: Vector[StopTimeUpdate],
+      tripReference: Option[TripReference]
+  ): Boolean =
+    stopUpdates.forall { update =>
+      Vector(update.arrival, update.departure).flatten.forall { event =>
+        event.prediction.forall {
+          case TimePrediction.DelayFromSchedule(_, schedule) =>
+            event.scheduledTime.nonEmpty && update.stop.sequence.nonEmpty &&
+            tripReference.exists(_.status match
+              case TripReferenceStatus.Resolved(key) => key.trip == schedule
+              case _                                 => false)
+          case _ => true
+        }
+      }
+    }
 
 final class ArrivalObservation private (
     val metadata: ObservationMetadata,
@@ -522,25 +599,35 @@ final class ArrivalObservation private (
 
 object ArrivalObservation:
   def from(
+      scope: AuthorizedSourceScope,
       metadata: ObservationMetadata,
       stopId: StopId,
       vehicleId: Option[VehicleId],
       tripReference: Option[TripReference],
       arrivedAt: Instant
   ): Either[DomainError, ArrivalObservation] =
-    if metadata == null || IdentifierValidation.isNull(
+    if scope == null || metadata == null || IdentifierValidation.isNull(
         stopId
       ) || vehicleId == null || tripReference == null || arrivedAt == null
     then Left(InvalidObservation("arrival observation fields must be present"))
     else if vehicleId.exists(IdentifierValidation.isNull) || tripReference
         .exists(IdentifierValidation.isNull)
     then Left(InvalidObservation("arrival observation values must not be null"))
+    else if metadata.source.feedId != scope.feedId ||
+      metadata.source.namespace != scope.identityNamespace
+    then Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
     else if stopId.namespace.providerId != metadata.source.providerId ||
       vehicleId.exists(_.namespace.providerId != metadata.source.providerId) ||
       tripReference.exists(
         _.source.namespace.providerId != metadata.source.providerId
       )
     then Left(InconsistentReference("arrival observation source identity"))
+    else if !scope.authorizesStop(stopId) ||
+      vehicleId.exists(id => !scope.authorizesVehicle(id)) ||
+      tripReference.exists(reference =>
+        !scope.authorizesTripReference(reference)
+      )
+    then Left(InconsistentReference("arrival observation reference scope"))
     else
       Right(
         new ArrivalObservation(
@@ -572,7 +659,8 @@ final class DeparturePrediction private (
     val stopId: StopId,
     val estimate: DepartureEstimate,
     val vehicleId: Option[VehicleId],
-    val tripReference: Option[TripReference]
+    val tripReference: Option[TripReference],
+    val stopSequence: Option[StopSequence]
 )
 
 object DeparturePrediction:
@@ -581,15 +669,15 @@ object DeparturePrediction:
       stopId: StopId,
       estimate: DepartureEstimate,
       vehicleId: Option[VehicleId],
-      tripReference: Option[TripReference]
+      tripReference: Option[TripReference],
+      stopSequence: Option[StopSequence] = None
   ): Either[DomainError, DeparturePrediction] =
-    if metadata == null || IdentifierValidation.isNull(
-        stopId
-      ) || estimate == null || vehicleId == null || tripReference == null
+    val optionalValues = Vector(vehicleId, tripReference, stopSequence)
+    if metadata == null || IdentifierValidation.isNull(stopId) ||
+      estimate == null || optionalValues.exists(_ == null)
     then Left(InvalidObservation("departure prediction fields must be present"))
-    else if vehicleId.exists(IdentifierValidation.isNull) || tripReference
-        .exists(IdentifierValidation.isNull) || DepartureEstimate
-        .containsNullValue(estimate)
+    else if optionalValues.exists(_.exists(IdentifierValidation.isNull)) ||
+      DepartureEstimate.containsNullValue(estimate)
     then
       Left(InvalidObservation("departure prediction values must not be null"))
     else if stopId.namespace.providerId != metadata.source.providerId ||
@@ -598,6 +686,18 @@ object DeparturePrediction:
         _.source.namespace.providerId != metadata.source.providerId
       )
     then Left(InconsistentReference("departure prediction source identity"))
+    else if estimate match
+        case DepartureEstimate.DelayFromSchedule(_, schedule) =>
+          stopSequence.isEmpty || !tripReference.exists(_.status match
+            case TripReferenceStatus.Resolved(key) => key.trip == schedule
+            case _                                 => false)
+        case _ => false
+    then
+      Left(
+        InvalidObservation(
+          "resolved departure delay requires a matching trip occurrence and stop sequence"
+        )
+      )
     else
       Right(
         new DeparturePrediction(
@@ -605,6 +705,7 @@ object DeparturePrediction:
           stopId,
           estimate,
           vehicleId,
-          tripReference
+          tripReference,
+          stopSequence
         )
       )

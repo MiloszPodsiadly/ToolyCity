@@ -34,9 +34,17 @@ private[domain] object ScopedSourceId:
       value: String,
       kind: String
   ): Either[DomainError, ScopedSourceId[Kind]] =
-    IdentifierValidation
-      .validate(value, s"${kind.toLowerCase} id")
-      .map(new ScopedSourceId(namespace, _, kind))
+    if namespace == null then
+      Left(
+        InvalidIdentifier(
+          s"${kind.toLowerCase} namespace",
+          IdentifierProblem.Empty
+        )
+      )
+    else
+      IdentifierValidation
+        .validate(value, s"${kind.toLowerCase} id")
+        .map(new ScopedSourceId(namespace, _, kind))
 
 opaque type AgencyId = ScopedSourceId[EntityKind.Agency]
 

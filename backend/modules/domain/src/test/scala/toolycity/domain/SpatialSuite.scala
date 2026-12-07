@@ -71,4 +71,8 @@ final class SpatialSuite extends FunSuite:
     assert(BoundingBox.from(south, west, north, east).isRight)
     assert(BoundingBox.from(north, west, south, east).isLeft)
     assert(BoundingBox.from(south, east, north, west).isLeft)
+    assert(BoundingBox.from(null, west, north, east).isLeft)
+    assert(BoundingBox.from(south, null, north, east).isLeft)
+    assert(BoundingBox.from(south, west, null, east).isLeft)
+    assert(BoundingBox.from(south, west, north, null).isLeft)
   }

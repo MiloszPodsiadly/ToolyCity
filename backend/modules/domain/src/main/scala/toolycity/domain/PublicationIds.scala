@@ -10,9 +10,12 @@ final class FeedId private (val providerId: ProviderId, val value: String):
 
 object FeedId:
   def from(providerId: ProviderId, value: String): Either[DomainError, FeedId] =
-    IdentifierValidation
-      .validate(value, "feed id")
-      .map(new FeedId(providerId, _))
+    if IdentifierValidation.isNull(providerId) then
+      Left(InvalidIdentifier("feed provider id", IdentifierProblem.Empty))
+    else
+      IdentifierValidation
+        .validate(value, "feed id")
+        .map(new FeedId(providerId, _))
 
 final class ScheduleVersionId private (
     val datasetId: DatasetId,
@@ -31,6 +34,14 @@ object ScheduleVersionId:
       datasetId: DatasetId,
       value: String
   ): Either[DomainError, ScheduleVersionId] =
-    IdentifierValidation
-      .validate(value, "schedule version id")
-      .map(new ScheduleVersionId(datasetId, _))
+    if datasetId == null then
+      Left(
+        InvalidIdentifier(
+          "schedule version dataset id",
+          IdentifierProblem.Empty
+        )
+      )
+    else
+      IdentifierValidation
+        .validate(value, "schedule version id")
+        .map(new ScheduleVersionId(datasetId, _))

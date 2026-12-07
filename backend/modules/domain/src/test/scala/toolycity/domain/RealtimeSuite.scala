@@ -1,7 +1,6 @@
 package toolycity.domain
 
-import java.time.Duration
-import java.time.Instant
+import java.time.{DayOfWeek, Duration, Instant, LocalDate}
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZoneOffset
@@ -49,6 +48,150 @@ final class RealtimeSuite extends FunSuite:
       .toEither
       .fold(errors => fail(errors.head.message), identity)
 
+  private lazy val authorizedScope: AuthorizedSourceScope =
+    val dataset = right(
+      DatasetDescriptor.from(
+        datasetId,
+        Some("Realtime test schedule"),
+        SourceFormat.GtfsSchedule,
+        None,
+        Set.empty
+      )
+    )
+    val identityScope = right(
+      FeedIdentityScope.from(
+        namespace,
+        Set(datasetId),
+        Set(
+          SourceReferenceRole.Direction,
+          SourceReferenceRole.Route,
+          SourceReferenceRole.Stop,
+          SourceReferenceRole.Trip,
+          SourceReferenceRole.Vehicle
+        )
+      )
+    )
+    val capability = right(
+      CapabilityDeclaration.from(
+        TransitCapability.VehiclePositions,
+        CapabilitySupport.Supported,
+        DeclaredCoverage.ProviderWide,
+        DeclaredCoverage.ProviderWide
+      )
+    )
+    val feed = right(
+      FeedDescriptor.from(
+        feedId,
+        FeedKind.VehiclePositions,
+        SourceFormat.GtfsRealtime,
+        Vector(identityScope),
+        Vector(capability),
+        FeedUpdateSemantics.FullOnly
+      )
+    )
+    val provider = right(
+      ProviderMetadata.from(
+        providerId,
+        None,
+        right(
+          ProviderCoverage.from(
+            DeclaredCoverage.ProviderWide,
+            DeclaredCoverage.ProviderWide
+          )
+        ),
+        Vector(dataset),
+        Vector(feed),
+        ProviderCertification.Proposed,
+        ProviderOperationalState.Healthy
+      )
+    )
+    right(
+      provider.admitSourceScope(
+        feedId,
+        datasetId,
+        namespace,
+        TransitCapability.VehiclePositions
+      )
+    )
+
+  private lazy val scheduleDate =
+    right(ServiceDate.from(LocalDate.parse("2026-12-07")))
+
+  private lazy val staticTrip: Trip =
+    val versionId = right(ScheduleVersionId.from(datasetId, "schedule-v1"))
+    val scheduleStopTime = right(
+      StopTime.from(
+        right(StopSequence.from(10)),
+        stopId,
+        Some(right(ServiceTime.parse("08:00:00"))),
+        Some(right(ServiceTime.parse("08:00:00"))),
+        None
+      )
+    )
+    right(
+      Trip.from(
+        right(TripId.from(namespace, "trip-001")),
+        versionId,
+        right(RouteId.from(namespace, "route-001")),
+        right(ServiceId.from(namespace, "weekday")),
+        None,
+        None,
+        None,
+        Vector(scheduleStopTime),
+        Vector.empty
+      )
+    )
+
+  private lazy val resolvedTripReference: TripReference =
+    val sourceReference = right(
+      SourceTripReference.from(
+        namespace,
+        Some(staticTrip.id),
+        Some(staticTrip.routeId),
+        None,
+        Some(scheduleDate),
+        None,
+        None,
+        None,
+        SourceTripRelationship.Scheduled
+      )
+    )
+    val scheduleVersion = right(
+      ScheduleVersion.from(
+        staticTrip.scheduleVersionId,
+        None,
+        None,
+        None,
+        None
+      )
+    )
+    val weekly = right(
+      WeeklyService.from(
+        right(ServiceDate.from(LocalDate.parse("2026-01-01"))),
+        right(ServiceDate.from(LocalDate.parse("2027-12-31"))),
+        DayOfWeek.values().toSet
+      )
+    )
+    val calendar = right(
+      ServiceCalendar.from(staticTrip.serviceId, Some(weekly), Vector.empty)
+    )
+    right(
+      TripReference.resolved(
+        sourceReference,
+        staticTrip,
+        Some(scheduleVersion),
+        Some(calendar)
+      )
+    )
+
+  private lazy val versionedTrip =
+    right(
+      VersionedTripReference.from(
+        staticTrip.scheduleVersionId,
+        staticTrip.id
+      )
+    )
+
   test("feed entity IDs remain feed-scoped and are not vehicle IDs") {
     val otherFeed = right(FeedId.from(providerId, "combined-feed"))
     val first = right(FeedEntityId.from(feedId, "entity-001"))
@@ -78,7 +221,7 @@ final class RealtimeSuite extends FunSuite:
     )
     val feedEntity = right(FeedEntityId.from(feedId, "entity-002"))
     val withUnresolvedTime = metadata(
-      identity = ObservationIdentityEvidence.FeedEntityIdOnly(feedEntity),
+      identity = ObservationIdentityEvidence.NoStableId,
       observed = None,
       unresolved = Some(localTime),
       published = Some(published)
@@ -146,7 +289,8 @@ final class RealtimeSuite extends FunSuite:
         None,
         Some(stopId),
         Some(right(StopSequence.from(10))),
-        Some(OccupancyStatus.Empty)
+        Some(OccupancyStatus.Empty),
+        Some(VehicleStopStatus.Incoming)
       )
     )
     val positionless = right(
@@ -156,18 +300,42 @@ final class RealtimeSuite extends FunSuite:
         None,
         Some(stopId),
         None,
-        Some(OccupancyStatus.Unknown(Some("vendor-code-7")))
+        Some(OccupancyStatus.Unknown(Some("vendor-code-7"))),
+        Some(VehicleStopStatus.Unknown("provider-stop-code-7"))
       )
     )
 
     assertEquals(positioned.position.latitude.value, 0.0)
     assertEquals(positioned.speed.map(_.metresPerSecond), Some(0.0))
     assertEquals(positioned.occupancy, Some(OccupancyStatus.Empty))
+    assertEquals(positioned.stopStatus, Some(VehicleStopStatus.Incoming))
     assertEquals(
       positionless.occupancy,
       Some(OccupancyStatus.Unknown(Some("vendor-code-7")))
     )
     assertEquals(positionless.tripReference, None)
+    assertEquals(
+      positionless.stopStatus,
+      Some(VehicleStopStatus.Unknown("provider-stop-code-7"))
+    )
+    assert(!typeChecks("""
+      import toolycity.domain.*
+      val update: PositionlessVehicleUpdate = ???
+      update.position
+    """))
+    assert(
+      PositionlessVehicleUpdate
+        .from(
+          metadata(),
+          None,
+          None,
+          None,
+          None,
+          None,
+          Some(VehicleStopStatus.Unknown(null))
+        )
+        .isLeft
+    )
     val sameEstimate = right(
       PositionedVehicleObservation.from(
         metadata(),
@@ -231,7 +399,7 @@ final class RealtimeSuite extends FunSuite:
     val timed = right(StopTimeUpdate.timed(nextLoopStop, Some(estimated), None))
     val update = right(
       TripUpdate.from(
-        source,
+        metadata(),
         None,
         Some(vehicleId),
         Vector(noData, skipped, timed),
@@ -248,7 +416,7 @@ final class RealtimeSuite extends FunSuite:
     assert(
       TripUpdate
         .from(
-          source,
+          metadata(),
           None,
           None,
           Vector(noData, right(StopTimeUpdate.noData(firstStop))),
@@ -260,6 +428,37 @@ final class RealtimeSuite extends FunSuite:
     assertEquals(SignedDelay.fromSeconds(0).seconds, 0L)
     assert(PredictionUncertainty.fromSeconds(-1).isLeft)
     assert(PredictionUncertainty.fromSeconds(0).isRight)
+  }
+
+  test("trip update keeps source metadata and calculation time distinct") {
+    val calculatedAt = Instant.parse("2026-12-07T09:59:45Z")
+    val recordMetadata = metadata(
+      identity = ObservationIdentityEvidence.AuthoritativeSourceId(
+        right(SourceObservationId.from(feedId, "trip-update-17"))
+      ),
+      observed = Some(observedAt),
+      published = Some(Instant.parse("2026-12-07T09:59:30Z"))
+    )
+    val update = right(
+      TripUpdate.from(
+        recordMetadata,
+        None,
+        None,
+        Vector.empty,
+        SourceTripRelationship.Unknown(None),
+        Some(calculatedAt)
+      )
+    )
+
+    assertEquals(update.metadata, recordMetadata)
+    assertEquals(update.metadata.observedAt, Some(observedAt))
+    assertEquals(
+      update.metadata.publishedAt,
+      Some(Instant.parse("2026-12-07T09:59:30Z"))
+    )
+    assertEquals(update.metadata.receivedAt, receivedAt)
+    assertEquals(update.calculatedAt, Some(calculatedAt))
+    assertNotEquals(update.calculatedAt, update.metadata.observedAt)
   }
 
   test(
@@ -276,6 +475,7 @@ final class RealtimeSuite extends FunSuite:
     )
     val arrival = right(
       ArrivalObservation.from(
+        authorizedScope,
         metadata(),
         stopId,
         None,
@@ -290,11 +490,226 @@ final class RealtimeSuite extends FunSuite:
       DepartureEstimate.UnresolvedDelay(SignedDelay.fromSeconds(-120))
     )
     assertEquals(arrival.arrivedAt, Instant.parse("2026-12-07T09:55:00Z"))
+    val unrelatedDataset = right(
+      DatasetId.from(providerId, "unrelated-schedule")
+    )
+    val unrelatedStop = right(
+      StopId.from(SourceNamespace.forDataset(unrelatedDataset), "stop-001")
+    )
+    assert(
+      ArrivalObservation
+        .from(
+          authorizedScope,
+          metadata(),
+          unrelatedStop,
+          None,
+          None,
+          Instant.parse("2026-12-07T09:55:00Z")
+        )
+        .isLeft
+    )
     assertEquals(Evidence.Unavailable, Evidence.Unavailable)
     assertNotEquals(Evidence.Unknown, Evidence.Unavailable)
     assertEquals(Evidence.Observed(0), Evidence.Observed(0))
     assertEquals(Evidence.Scheduled(0), Evidence.Scheduled(0))
     assertEquals(Evidence.Estimated(0), Evidence.Estimated(0))
+  }
+
+  test("resolved delays bind to one trip version and ordered stop occurrence") {
+    val stopSequence = right(StopSequence.from(10))
+    val stopReference =
+      right(SourceStopReference.from(Some(stopId), Some(stopSequence)))
+    val eventTime = Instant.parse("2026-12-07T08:00:00Z")
+    val matchingDelay = right(
+      StopTimeEvent.from(
+        Some(eventTime),
+        Some(
+          TimePrediction.DelayFromSchedule(
+            SignedDelay.fromSeconds(-30),
+            versionedTrip
+          )
+        ),
+        None
+      )
+    )
+    val matchingUpdate = right(
+      TripUpdate.from(
+        metadata(),
+        Some(resolvedTripReference),
+        Some(vehicleId),
+        Vector(
+          right(
+            StopTimeUpdate.timed(stopReference, Some(matchingDelay), None)
+          )
+        ),
+        SourceTripRelationship.Scheduled
+      )
+    )
+    val wrongTrip = right(
+      VersionedTripReference.from(
+        staticTrip.scheduleVersionId,
+        right(TripId.from(namespace, "another-trip"))
+      )
+    )
+    val mismatchedDelay = right(
+      StopTimeEvent.from(
+        Some(eventTime),
+        Some(
+          TimePrediction.DelayFromSchedule(
+            SignedDelay.fromSeconds(0),
+            wrongTrip
+          )
+        ),
+        None
+      )
+    )
+    val validStopTimeUpdate = right(
+      StopTimeUpdate.timed(stopReference, Some(mismatchedDelay), None)
+    )
+    val missingBaseTime = right(
+      StopTimeEvent.from(
+        None,
+        Some(
+          TimePrediction.DelayFromSchedule(
+            SignedDelay.fromSeconds(-30),
+            versionedTrip
+          )
+        ),
+        None
+      )
+    )
+    val missingTimeUpdate = right(
+      StopTimeUpdate.timed(stopReference, Some(missingBaseTime), None)
+    )
+    val departure = right(
+      DeparturePrediction.from(
+        metadata(),
+        stopId,
+        DepartureEstimate.DelayFromSchedule(
+          SignedDelay.fromSeconds(-30),
+          versionedTrip
+        ),
+        Some(vehicleId),
+        Some(resolvedTripReference),
+        Some(stopSequence)
+      )
+    )
+
+    assertEquals(matchingUpdate.relationship, SourceTripRelationship.Scheduled)
+    assert(
+      TripUpdate
+        .from(
+          metadata(),
+          Some(resolvedTripReference),
+          Some(vehicleId),
+          Vector(validStopTimeUpdate),
+          SourceTripRelationship.Scheduled
+        )
+        .isLeft
+    )
+    assert(
+      TripUpdate
+        .from(
+          metadata(),
+          Some(resolvedTripReference),
+          Some(vehicleId),
+          Vector(missingTimeUpdate),
+          SourceTripRelationship.Scheduled
+        )
+        .isLeft
+    )
+    assertEquals(
+      departure.stopSequence,
+      Some(stopSequence)
+    )
+    assertEquals(
+      SignedDelay.fromSeconds(0).seconds,
+      0L
+    )
+    assertNotEquals(
+      SignedDelay.fromSeconds(-30),
+      SignedDelay.fromSeconds(0)
+    )
+  }
+
+  test("trip update relationship and stop sequence order must agree") {
+    val sourceHints = right(
+      SourceTripReference.from(
+        namespace,
+        Some(staticTrip.id),
+        Some(staticTrip.routeId),
+        None,
+        Some(scheduleDate),
+        None,
+        None,
+        None,
+        SourceTripRelationship.Unknown(None)
+      )
+    )
+    val unresolved = right(
+      TripReference.unresolved(
+        sourceHints,
+        TripResolutionReason.InsufficientIdentity
+      )
+    )
+    val later = right(
+      StopTimeUpdate.noData(
+        right(
+          SourceStopReference.from(None, Some(right(StopSequence.from(20))))
+        )
+      )
+    )
+    val earlier = right(
+      StopTimeUpdate.skipped(
+        right(
+          SourceStopReference.from(None, Some(right(StopSequence.from(10))))
+        )
+      )
+    )
+    val repeatedStopLater = right(
+      StopTimeUpdate.noData(
+        right(
+          SourceStopReference.from(
+            Some(stopId),
+            Some(right(StopSequence.from(20)))
+          )
+        )
+      )
+    )
+
+    assert(
+      TripUpdate
+        .from(
+          metadata(),
+          Some(unresolved),
+          None,
+          Vector.empty,
+          SourceTripRelationship.Scheduled
+        )
+        .isLeft
+    )
+    assert(
+      TripUpdate
+        .from(
+          metadata(),
+          None,
+          None,
+          Vector(later, earlier),
+          SourceTripRelationship.Unknown(None)
+        )
+        .isLeft
+    )
+    assert(
+      TripUpdate
+        .from(
+          metadata(),
+          None,
+          None,
+          Vector(earlier, repeatedStopLater),
+          SourceTripRelationship.Unknown(None)
+        )
+        .isRight
+    )
   }
 
   test(

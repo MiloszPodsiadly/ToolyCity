@@ -108,18 +108,19 @@ object AlertSelector:
       case AlertTarget.Stop(value)    => IdentifierValidation.isNull(value)
 
 final class ServiceAlert private (
-    val source: RealtimeSourceContext,
+    val metadata: ObservationMetadata,
     val id: Option[AlertId],
     val activePeriods: Vector[AlertActivePeriod],
     val text: Vector[LocalizedText],
     val cause: Option[AlertCause],
     val effect: Option[AlertEffect],
     val selectors: Option[Vector[AlertSelector]]
-)
+):
+  def source: RealtimeSourceContext = metadata.source
 
 object ServiceAlert:
   def from(
-      source: RealtimeSourceContext,
+      metadata: ObservationMetadata,
       id: Option[AlertId],
       activePeriods: Vector[AlertActivePeriod],
       text: Vector[LocalizedText],
@@ -128,7 +129,7 @@ object ServiceAlert:
       selectors: Option[Vector[AlertSelector]]
   ): Either[DomainError, ServiceAlert] =
     val optionalFields = Vector(id, cause, effect, selectors)
-    if source == null || activePeriods == null || text == null || optionalFields
+    if metadata == null || activePeriods == null || text == null || optionalFields
         .exists(_ == null)
     then Left(InvalidServiceAlert("service alert fields must be present"))
     else if optionalFields.exists(_.exists(IdentifierValidation.isNull)) ||
@@ -140,20 +141,22 @@ object ServiceAlert:
         AlertEffect.containsNullValue
       )
     then Left(InvalidServiceAlert("alert source codes must not be null"))
+    else if selectors.exists(_.exists(IdentifierValidation.isNull)) then
+      Left(InvalidServiceAlert("alert selectors must not contain null values"))
     else if selectors.exists(_.isEmpty) then
       Left(
         InvalidServiceAlert("an explicit alert selector list must not be empty")
       )
-    else if id.exists(_.namespace.providerId != source.providerId) then
+    else if id.exists(_.namespace.providerId != metadata.source.providerId) then
       Left(InconsistentReference("service alert source identity"))
     else if selectors.toVector.flatten
         .flatMap(_.targets)
-        .exists(targetProviderMismatch(_, source.providerId))
+        .exists(targetProviderMismatch(_, metadata.source.providerId))
     then Left(InconsistentReference("service alert selector source identity"))
     else
       Right(
         new ServiceAlert(
-          source,
+          metadata,
           id,
           activePeriods,
           text,

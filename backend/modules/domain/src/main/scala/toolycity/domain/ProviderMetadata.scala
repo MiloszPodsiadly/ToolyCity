@@ -35,7 +35,7 @@ object DeclaredCoverage:
       case Unspecified       => None
       case subset: Subset[?] =>
         value match
-          case None            => Some(subset.values.nonEmpty)
+          case None            => None
           case Some(candidate) => Some(subset.values.exists(_ == candidate))
 
 final class ProviderCoverage private (
@@ -95,6 +95,15 @@ enum CapabilitySupport:
   case Unsupported
   case Unknown
 
+enum SourceReferenceRole:
+  case Agency
+  case Alert
+  case Direction
+  case Route
+  case Stop
+  case Trip
+  case Vehicle
+
 final class CapabilityDeclaration private (
     val capability: TransitCapability,
     val support: CapabilitySupport,
@@ -107,12 +116,8 @@ final class CapabilityDeclaration private (
   ): CapabilitySupport =
     if support != CapabilitySupport.Supported then support
     else
-      val regionMatch = region match
-        case None        => Some(true)
-        case Some(value) => DeclaredCoverage.includes(regions, Some(value))
-      val modeMatch = mode match
-        case None        => Some(true)
-        case Some(value) => DeclaredCoverage.includes(modes, Some(value))
+      val regionMatch = DeclaredCoverage.includes(regions, region)
+      val modeMatch = DeclaredCoverage.includes(modes, mode)
       if regionMatch.contains(false) || modeMatch.contains(false) then
         CapabilitySupport.Unsupported
       else if regionMatch.isEmpty || modeMatch.isEmpty then
@@ -131,7 +136,22 @@ object CapabilityDeclaration:
       Left(
         InvalidProviderMetadata("capability declaration fields must be present")
       )
+    else if invalidTransportMode(modes) then
+      Left(
+        InvalidProviderMetadata("capability modes must contain valid values")
+      )
     else Right(new CapabilityDeclaration(capability, support, regions, modes))
+
+  private def invalidTransportMode(
+      modes: DeclaredCoverage[TransportMode]
+  ): Boolean =
+    modes match
+      case subset: DeclaredCoverage.Subset[?] =>
+        subset.values.exists {
+          case mode: TransportMode => TransportMode.containsNullValue(mode)
+          case null                => true
+        }
+      case _ => false
 
 final class DatasetDescriptor private (
     val id: DatasetId,
@@ -171,37 +191,43 @@ object DatasetDescriptor:
 
 final class FeedIdentityScope private (
     val namespace: SourceNamespace,
-    val datasetIds: Set[DatasetId]
+    val datasetIds: Set[DatasetId],
+    val referenceRoles: Set[SourceReferenceRole]
 ):
   override def equals(other: Any): Boolean =
     other match
       case that: FeedIdentityScope =>
         namespace == that.namespace && datasetIds == that.datasetIds
+        && referenceRoles == that.referenceRoles
       case _ => false
 
-  override def hashCode(): Int = (namespace, datasetIds).hashCode()
+  override def hashCode(): Int =
+    (namespace, datasetIds, referenceRoles).hashCode()
 
 object FeedIdentityScope:
   def from(
       namespace: SourceNamespace,
-      datasetIds: Set[DatasetId]
+      datasetIds: Set[DatasetId],
+      referenceRoles: Set[SourceReferenceRole] = Set.empty
   ): Either[DomainError, FeedIdentityScope] =
     if IdentifierValidation.isNull(
         namespace
-      ) || datasetIds == null || datasetIds.isEmpty
+      ) || datasetIds == null || datasetIds.isEmpty || referenceRoles == null
     then
       Left(
         InvalidProviderMetadata(
           "feed identity scope requires a namespace and dataset"
         )
       )
-    else if datasetIds.exists(IdentifierValidation.isNull) then
+    else if datasetIds.exists(IdentifierValidation.isNull) ||
+      referenceRoles.exists(IdentifierValidation.isNull)
+    then
       Left(
-        InvalidProviderMetadata("feed identity scope datasets must not be null")
+        InvalidProviderMetadata("feed identity scope values must not be null")
       )
     else if datasetIds.exists(_.providerId != namespace.providerId) then
       Left(InconsistentReference("feed identity scope provider"))
-    else Right(new FeedIdentityScope(namespace, datasetIds))
+    else Right(new FeedIdentityScope(namespace, datasetIds, referenceRoles))
 
 enum DeltaRemovalSupport:
   case Supported
@@ -243,6 +269,21 @@ final class FeedDescriptor private (
       scope.namespace == namespace && scope.datasetIds.contains(datasetId)
     )
 
+  private[domain] def authorizesReference(
+      namespace: SourceNamespace,
+      datasetId: DatasetId,
+      role: SourceReferenceRole
+  ): Boolean =
+    scopes.exists(scope =>
+      scope.namespace == namespace && scope.datasetIds.contains(datasetId) &&
+        scope.referenceRoles.contains(role)
+    )
+
+  private[domain] def compatibility(
+      capability: TransitCapability
+  ): Option[Boolean] =
+    FeedDescriptor.compatibility(kind, format, capability, updateSemantics)
+
   private[domain] def declaration(
       capability: TransitCapability
   ): Option[CapabilityDeclaration] =
@@ -277,8 +318,15 @@ object FeedDescriptor:
       )
     else if scopes.exists(_.namespace.providerId != id.providerId) then
       Left(InconsistentReference("feed descriptor provider"))
-    else if scopes.flatMap(_.datasetIds).distinct.size != scopes
-        .flatMap(_.datasetIds)
+    else if scopes
+        .flatMap(scope =>
+          scope.datasetIds.map(datasetId => scope.namespace -> datasetId)
+        )
+        .distinct
+        .size != scopes
+        .flatMap(scope =>
+          scope.datasetIds.map(datasetId => scope.namespace -> datasetId)
+        )
         .size
     then
       Left(
@@ -291,6 +339,23 @@ object FeedDescriptor:
       Left(
         InvalidProviderMetadata("feed capability declarations must be unique")
       )
+    else if capabilities.exists(declaration =>
+        declaration.support == CapabilitySupport.Supported &&
+          FeedDescriptor
+            .compatibility(
+              kind,
+              format,
+              declaration.capability,
+              updateSemantics
+            )
+            .contains(false)
+      )
+    then
+      Left(
+        InvalidProviderMetadata(
+          "feed kind, format, capability and update semantics are incompatible"
+        )
+      )
     else
       Right(
         new FeedDescriptor(
@@ -302,6 +367,47 @@ object FeedDescriptor:
           updateSemantics
         )
       )
+
+  private[domain] def compatibility(
+      kind: FeedKind,
+      format: SourceFormat,
+      capability: TransitCapability,
+      updateSemantics: FeedUpdateSemantics
+  ): Option[Boolean] =
+    if kind.isInstanceOf[FeedKind.Other] ||
+      format.isInstanceOf[SourceFormat.Other] ||
+      format == SourceFormat.Unknown
+    then None
+    else
+      val kindMatches = capability match
+        case TransitCapability.StaticSchedule =>
+          kind == FeedKind.StaticSchedule
+        case TransitCapability.RouteGeometry =>
+          kind == FeedKind.StaticSchedule
+        case TransitCapability.VehiclePositions =>
+          kind == FeedKind.VehiclePositions || kind == FeedKind.CombinedRealtime
+        case TransitCapability.TripUpdates =>
+          kind == FeedKind.TripUpdates || kind == FeedKind.CombinedRealtime
+        case TransitCapability.ServiceAlerts =>
+          kind == FeedKind.ServiceAlerts || kind == FeedKind.CombinedRealtime
+        case TransitCapability.StopDepartures =>
+          kind == FeedKind.StopDepartures || kind == FeedKind.CombinedRealtime
+        case TransitCapability.VehicleOccupancy =>
+          kind == FeedKind.VehicleOccupancy ||
+          kind == FeedKind.VehiclePositions ||
+          kind == FeedKind.CombinedRealtime
+      val formatMatches = capability match
+        case TransitCapability.StaticSchedule |
+            TransitCapability.RouteGeometry =>
+          format == SourceFormat.GtfsSchedule
+        case _ =>
+          format == SourceFormat.GtfsRealtime || format == SourceFormat.Json
+      val updateSemanticsMatch = kind match
+        case FeedKind.StaticSchedule =>
+          updateSemantics == FeedUpdateSemantics.NotApplicable
+        case FeedKind.Other(_) => true
+        case _ => updateSemantics != FeedUpdateSemantics.NotApplicable
+      Some(kindMatches && formatMatches && updateSemanticsMatch)
 
 enum ProviderCertification:
   case Proposed
@@ -341,25 +447,113 @@ final class ProviderMetadata private (
         feed.declaration(capability) match
           case None => CapabilitySupport.Unknown
           case Some(declaration)
-              if declaration.lookup(
-                region,
-                mode
-              ) != CapabilitySupport.Supported =>
-            declaration.lookup(region, mode)
+              if declaration.support != CapabilitySupport.Supported =>
+            declaration.support
+          case Some(_) if feed.compatibility(capability).contains(false) =>
+            CapabilitySupport.Unsupported
+          case Some(_) if feed.compatibility(capability).isEmpty =>
+            CapabilitySupport.Unknown
           case Some(declaration) =>
-            val providerRegion = region match
-              case None        => Some(true)
-              case Some(value) =>
-                DeclaredCoverage.includes(coverage.regions, Some(value))
-            val providerNetwork = network match
-              case None        => Some(true)
-              case Some(value) =>
-                DeclaredCoverage.includes(coverage.networks, Some(value))
-            if providerRegion.contains(false) || providerNetwork.contains(false)
+            val providerRegion =
+              DeclaredCoverage.includes(coverage.regions, region)
+            val providerNetwork =
+              DeclaredCoverage.includes(coverage.networks, network)
+            val declaredCapability = declaration.lookup(region, mode)
+            if providerRegion.contains(false) || providerNetwork.contains(
+                false
+              ) ||
+              declaredCapability == CapabilitySupport.Unsupported
             then CapabilitySupport.Unsupported
-            else if providerRegion.isEmpty || providerNetwork.isEmpty then
-              CapabilitySupport.Unknown
-            else declaration.lookup(region, mode)
+            else if providerRegion.isEmpty || providerNetwork.isEmpty ||
+              declaredCapability == CapabilitySupport.Unknown
+            then CapabilitySupport.Unknown
+            else declaredCapability
+
+  def admitSourceScope(
+      feedId: FeedId,
+      datasetId: DatasetId,
+      identityNamespace: SourceNamespace,
+      capability: TransitCapability,
+      region: Option[RegionId] = None,
+      network: Option[NetworkId] = None,
+      mode: Option[TransportMode] = None
+  ): Either[RequestNotAdmitted, AuthorizedSourceScope] =
+    val selectors = Vector(region, network, mode)
+    if feedId == null || datasetId == null || identityNamespace == null ||
+      capability == null || selectors.exists(_ == null) ||
+      selectors.exists(_.exists(IdentifierValidation.isNull)) ||
+      mode.exists(TransportMode.containsNullValue)
+    then Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+    else if feedId.providerId != providerId ||
+      datasetId.providerId != providerId ||
+      identityNamespace.providerId != providerId ||
+      !datasets.exists(_.id == datasetId)
+    then Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+    else
+      feeds.find(_.id == feedId) match
+        case None =>
+          Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+        case Some(feed) if !feed.hasScope(identityNamespace, datasetId) =>
+          Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+        case Some(feed) if feed.declaration(capability).isEmpty =>
+          Left(RequestNotAdmitted(RequestAdmissionProblem.UnknownCapability))
+        case Some(feed)
+            if feed
+              .declaration(capability)
+              .exists(_.support == CapabilitySupport.Unsupported) =>
+          Left(
+            RequestNotAdmitted(RequestAdmissionProblem.UnsupportedCapability)
+          )
+        case Some(feed)
+            if feed
+              .declaration(capability)
+              .exists(_.support == CapabilitySupport.Unknown) ||
+              feed.compatibility(capability).isEmpty =>
+          Left(RequestNotAdmitted(RequestAdmissionProblem.CapabilityUnverified))
+        case Some(feed) if feed.compatibility(capability).contains(false) =>
+          Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+        case Some(feed) =>
+          val declaration = feed.declaration(capability).get
+          val declarationSupport = declaration.lookup(region, mode)
+          val providerRegion =
+            DeclaredCoverage.includes(coverage.regions, region)
+          val providerNetwork =
+            DeclaredCoverage.includes(coverage.networks, network)
+          if providerRegion.contains(false) || providerNetwork.contains(
+              false
+            ) ||
+            declarationSupport == CapabilitySupport.Unsupported
+          then
+            Left(
+              RequestNotAdmitted(
+                RequestAdmissionProblem.OutOfDeclaredCoverage
+              )
+            )
+          else if declarationSupport == CapabilitySupport.Unknown ||
+            providerRegion.isEmpty || providerNetwork.isEmpty
+          then
+            Left(
+              RequestNotAdmitted(RequestAdmissionProblem.CapabilityUnverified)
+            )
+          else if operationalState == ProviderOperationalState.Unavailable ||
+            operationalState == ProviderOperationalState.Disabled
+          then
+            Left(
+              RequestNotAdmitted(RequestAdmissionProblem.ProviderUnavailable)
+            )
+          else
+            Right(
+              new AuthorizedSourceScope(
+                this,
+                feed,
+                datasetId,
+                identityNamespace,
+                capability,
+                region,
+                network,
+                mode
+              )
+            )
 
 object ProviderMetadata:
   def from(
@@ -418,6 +612,27 @@ object ProviderMetadata:
             "feed scopes must reference declared provider datasets"
           )
         )
+      else if feeds.exists(feed =>
+          feed.scopes.exists { scope =>
+            scope.namespace match
+              case sourceDataset: DatasetId =>
+                scope.datasetIds.exists { consumerDatasetId =>
+                  sourceDataset != consumerDatasetId &&
+                  !datasets
+                    .find(_.id == consumerDatasetId)
+                    .exists(
+                      _.companionDatasetIds.contains(sourceDataset)
+                    )
+                }
+              case _: IdentityAuthorityId => false
+          }
+        )
+      then
+        Left(
+          InvalidProviderMetadata(
+            "feed references must target the dataset or a declared companion"
+          )
+        )
       else
         Right(
           new ProviderMetadata(
@@ -430,3 +645,71 @@ object ProviderMetadata:
             operationalState
           )
         )
+
+final class AuthorizedSourceScope private[domain] (
+    private val metadata: ProviderMetadata,
+    private val feed: FeedDescriptor,
+    val datasetId: DatasetId,
+    val identityNamespace: SourceNamespace,
+    val capability: TransitCapability,
+    val region: Option[RegionId],
+    val network: Option[NetworkId],
+    val mode: Option[TransportMode]
+):
+  def providerId: ProviderId = metadata.providerId
+  def feedId: FeedId = feed.id
+  private[domain] def updateSemantics: FeedUpdateSemantics =
+    feed.updateSemantics
+
+  private[domain] def authorizes(
+      namespace: SourceNamespace,
+      role: SourceReferenceRole
+  ): Boolean =
+    namespace != null && role != null &&
+      feed.authorizesReference(namespace, datasetId, role)
+
+  private[domain] def authorizesTripReference(
+      reference: TripReference
+  ): Boolean =
+    if reference == null then false
+    else
+      val source = reference.source
+      val hintsAuthorized =
+        authorizes(source.namespace, SourceReferenceRole.Trip) &&
+          source.tripId.forall(id =>
+            authorizes(id.namespace, SourceReferenceRole.Trip)
+          ) &&
+          source.routeId.forall(id =>
+            authorizes(id.namespace, SourceReferenceRole.Route)
+          ) &&
+          source.directionId.forall(id =>
+            authorizes(id.namespace, SourceReferenceRole.Direction)
+          ) &&
+          source.newOccurrenceTripId.forall(id =>
+            authorizes(id.namespace, SourceReferenceRole.Trip)
+          )
+      val keyAuthorized = reference.status match
+        case TripReferenceStatus.Resolved(key) =>
+          authorizes(
+            SourceNamespace.forDataset(key.trip.datasetId),
+            SourceReferenceRole.Trip
+          )
+        case TripReferenceStatus.Unresolved(_) |
+            TripReferenceStatus.Ambiguous(_, _) =>
+          true
+      hintsAuthorized && keyAuthorized
+
+  private[domain] def authorizesVehicle(id: VehicleId): Boolean =
+    !IdentifierValidation.isNull(id) &&
+      authorizes(id.namespace, SourceReferenceRole.Vehicle)
+
+  private[domain] def authorizesStop(id: StopId): Boolean =
+    !IdentifierValidation.isNull(id) &&
+      authorizes(id.namespace, SourceReferenceRole.Stop)
+
+  private[domain] def covers(network: NetworkId): Boolean =
+    !IdentifierValidation
+      .isNull(network) && this.network.forall(_ == network) &&
+      DeclaredCoverage
+        .includes(metadata.coverage.networks, Some(network))
+        .contains(true)

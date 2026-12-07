@@ -194,7 +194,8 @@ final class Route private (
     val name: Option[String],
     val shortName: Option[String],
     val mode: TransportMode,
-    val directionId: Option[DirectionId]
+    val directionId: Option[DirectionId],
+    val agencyId: Option[AgencyId]
 )
 
 object Route:
@@ -203,17 +204,27 @@ object Route:
       name: Option[String],
       shortName: Option[String],
       mode: TransportMode,
-      directionId: Option[DirectionId]
+      directionId: Option[DirectionId],
+      agencyId: Option[AgencyId] = None
   ): Either[DomainError, Route] =
-    if IdentifierValidation.isNull(id) || mode == null || directionId == null
+    val optionalValues = Vector(name, shortName, directionId, agencyId)
+    if IdentifierValidation.isNull(id) || mode == null || optionalValues.exists(
+        _ == null
+      )
     then Left(InvalidSchedule("route fields must be present"))
+    else if optionalValues.exists(_.exists(IdentifierValidation.isNull)) then
+      Left(InvalidSchedule("route optional values must not be null"))
     else if TransportMode.containsNullValue(mode) then
       Left(InvalidSchedule("route mode source code must not be null"))
-    else if directionId.exists(IdentifierValidation.isNull) then
-      Left(InvalidSchedule("route direction must not be null"))
+    else if directionId.exists(IdentifierValidation.isNull) || agencyId.exists(
+        IdentifierValidation.isNull
+      )
+    then Left(InvalidSchedule("route references must not be null"))
     else if directionId.exists(_.namespace != id.namespace) then
       Left(InconsistentReference("route direction"))
-    else Right(new Route(id, name, shortName, mode, directionId))
+    else if agencyId.exists(_.namespace != id.namespace) then
+      Left(InconsistentReference("route agency"))
+    else Right(new Route(id, name, shortName, mode, directionId, agencyId))
 
 final class StopArea private (
     val id: StopAreaId,
@@ -240,12 +251,25 @@ object StopArea:
         else Right(new StopArea(id, name, position))
       }
 
+enum AccessibilityStatus:
+  case Accessible
+  case NotAccessible
+  case InheritedFromParent
+  case Unknown
+  case Other(sourceCode: String)
+
+object AccessibilityStatus:
+  private[domain] def containsNullValue(value: AccessibilityStatus): Boolean =
+    value match
+      case Other(sourceCode) => sourceCode == null
+      case _                 => false
+
 final class Stop private (
     val id: StopId,
     val name: Option[String],
     val position: Option[GeoPosition],
     val parentAreaId: Option[StopAreaId],
-    val wheelchairBoarding: Option[Boolean]
+    val wheelchairBoarding: Option[AccessibilityStatus]
 )
 
 object Stop:
@@ -254,13 +278,16 @@ object Stop:
       name: Option[String],
       position: Option[GeoPosition],
       parentAreaId: Option[StopAreaId],
-      wheelchairBoarding: Option[Boolean]
+      wheelchairBoarding: Option[AccessibilityStatus]
   ): Either[DomainError, Stop] =
+    val optionalValues =
+      Vector(name, position, parentAreaId, wheelchairBoarding)
     if IdentifierValidation.isNull(
         id
-      ) || position == null || parentAreaId == null || wheelchairBoarding == null
+      ) || optionalValues.exists(_ == null)
     then Left(InvalidSchedule("stop fields must be present"))
-    else if parentAreaId.exists(IdentifierValidation.isNull)
+    else if optionalValues.exists(_.exists(IdentifierValidation.isNull)) ||
+      wheelchairBoarding.exists(AccessibilityStatus.containsNullValue)
     then Left(InvalidSchedule("stop optional values must not be null"))
     else if parentAreaId.exists(_.namespace != id.namespace) then
       Left(InconsistentReference("stop parent area"))

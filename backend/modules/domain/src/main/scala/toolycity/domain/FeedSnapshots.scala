@@ -10,14 +10,114 @@ enum SnapshotCompleteness:
   case Complete
   case Partial
 
+enum SnapshotDiagnosticCategory:
+  case IncompleteCoverage
+  case MalformedRecords
+  case UnauthorizedReferences
+  case UnsupportedSourceValues
+
+final class SnapshotDiagnostics private (
+    val rejectedRecordCount: Option[Long],
+    val omittedRecordCount: Option[Long],
+    val categories: Set[SnapshotDiagnosticCategory]
+):
+  private[domain] def hasIssues: Boolean =
+    rejectedRecordCount.exists(_ > 0) || omittedRecordCount.exists(_ > 0) ||
+      categories.nonEmpty
+
+object SnapshotDiagnostics:
+  val MaxCount: Long = 1000000000L
+
+  def from(
+      rejectedRecordCount: Option[Long],
+      omittedRecordCount: Option[Long],
+      categories: Set[SnapshotDiagnosticCategory]
+  ): Either[DomainError, SnapshotDiagnostics] =
+    if rejectedRecordCount == null || omittedRecordCount == null ||
+      categories == null
+    then
+      Left(InvalidFeedSnapshot("snapshot diagnostics fields must be present"))
+    else if rejectedRecordCount.exists(value =>
+        value.asInstanceOf[AnyRef] == null || invalidCount(value)
+      ) || omittedRecordCount.exists(value =>
+        value.asInstanceOf[AnyRef] == null || invalidCount(value)
+      ) || categories.exists(_ == null)
+    then Left(InvalidFeedSnapshot("snapshot diagnostics values are invalid"))
+    else
+      Right(
+        new SnapshotDiagnostics(
+          rejectedRecordCount,
+          omittedRecordCount,
+          categories
+        )
+      )
+
+  private def invalidCount(value: Long): Boolean =
+    value < 0 || value > MaxCount
+
+final class FeedEntityKey private (
+    val feedId: FeedId,
+    val datasetId: DatasetId,
+    val identityNamespace: SourceNamespace,
+    val capability: TransitCapability,
+    val entityId: FeedEntityId
+):
+  override def equals(other: Any): Boolean =
+    other match
+      case that: FeedEntityKey =>
+        feedId == that.feedId && datasetId == that.datasetId &&
+        identityNamespace == that.identityNamespace &&
+        capability == that.capability && entityId == that.entityId
+      case _ => false
+
+  override def hashCode(): Int =
+    (feedId, datasetId, identityNamespace, capability, entityId).hashCode()
+
+object FeedEntityKey:
+  def from(
+      scope: FeedSnapshotScope,
+      entityId: FeedEntityId
+  ): Either[DomainError, FeedEntityKey] =
+    if scope == null || entityId == null then
+      Left(InvalidFeedSnapshot("feed entity key fields must be present"))
+    else if entityId.feedId != scope.feedId then
+      Left(InconsistentReference("feed entity feed"))
+    else
+      Right(
+        new FeedEntityKey(
+          scope.feedId,
+          scope.datasetId,
+          scope.identityNamespace,
+          scope.capability,
+          entityId
+        )
+      )
+
+final class FeedRecord[A] private (
+    val entityKey: Option[FeedEntityKey],
+    val value: A
+)
+
+object FeedRecord:
+  def from[A](
+      entityKey: Option[FeedEntityKey],
+      value: A
+  ): Either[DomainError, FeedRecord[A]] =
+    if entityKey == null || IdentifierValidation.isNull(value) then
+      Left(InvalidFeedSnapshot("feed record fields must be present"))
+    else if entityKey.exists(IdentifierValidation.isNull) then
+      Left(InvalidFeedSnapshot("feed record key must not be null"))
+    else Right(new FeedRecord(entityKey, value))
+
 sealed trait FeedSnapshotResult[+A]
 
 object FeedSnapshotResult:
   final class Records[A] private[FeedSnapshotResult] (
       val mode: SnapshotUpdateMode,
       val completeness: SnapshotCompleteness,
-      val upserts: Vector[A],
-      val removals: Vector[FeedEntityId]
+      val upserts: Vector[FeedRecord[A]],
+      val removals: Vector[FeedEntityKey],
+      val diagnostics: Option[SnapshotDiagnostics]
   ) extends FeedSnapshotResult[A]
 
   case object Unchanged extends FeedSnapshotResult[Nothing]
@@ -25,70 +125,71 @@ object FeedSnapshotResult:
   def records[A](
       mode: SnapshotUpdateMode,
       completeness: SnapshotCompleteness,
-      upserts: Vector[A],
-      removals: Vector[FeedEntityId] = Vector.empty
+      upserts: Vector[FeedRecord[A]],
+      removals: Vector[FeedEntityKey] = Vector.empty,
+      diagnostics: Option[SnapshotDiagnostics] = None
   ): Either[DomainError, FeedSnapshotResult[A]] =
-    if mode == null || completeness == null || upserts == null || removals == null
+    if mode == null || completeness == null || upserts == null || removals == null ||
+      diagnostics == null
     then Left(InvalidFeedSnapshot("snapshot result fields must be present"))
     else if upserts.exists(IdentifierValidation.isNull) || removals.exists(
         IdentifierValidation.isNull
-      )
+      ) || diagnostics.exists(IdentifierValidation.isNull)
     then Left(InvalidFeedSnapshot("snapshot result values must not be null"))
     else if mode == SnapshotUpdateMode.Full && removals.nonEmpty then
       Left(InvalidFeedSnapshot("full snapshots cannot contain delta removals"))
-    else Right(new Records(mode, completeness, upserts, removals))
+    else if upserts.flatMap(_.entityKey).distinct.size != upserts
+        .flatMap(
+          _.entityKey
+        )
+        .size || removals.distinct.size != removals.size
+    then Left(InvalidFeedSnapshot("snapshot entity operations must be unique"))
+    else if upserts.flatMap(_.entityKey).exists(removals.contains) then
+      Left(
+        InvalidFeedSnapshot(
+          "snapshot entity cannot be both updated and removed"
+        )
+      )
+    else if completeness == SnapshotCompleteness.Complete &&
+      diagnostics.exists(_.hasIssues)
+    then
+      Left(
+        InvalidFeedSnapshot(
+          "complete snapshots cannot report rejected or omitted records"
+        )
+      )
+    else if completeness == SnapshotCompleteness.Partial &&
+      diagnostics.forall(diagnostic => !diagnostic.hasIssues)
+    then
+      Left(InvalidFeedSnapshot("partial snapshots require bounded diagnostics"))
+    else Right(new Records(mode, completeness, upserts, removals, diagnostics))
 
 final class FeedSnapshotScope private (
-    val feedId: FeedId,
-    val datasetId: DatasetId,
-    val identityNamespace: SourceNamespace,
-    val capability: TransitCapability,
-    private[domain] val descriptor: FeedDescriptor
-)
+    private[domain] val authorized: AuthorizedSourceScope
+):
+  def feedId: FeedId = authorized.feedId
+  def datasetId: DatasetId = authorized.datasetId
+  def identityNamespace: SourceNamespace = authorized.identityNamespace
+  def capability: TransitCapability = authorized.capability
+
+  private[domain] def authorizes(
+      namespace: SourceNamespace,
+      role: SourceReferenceRole
+  ): Boolean = authorized.authorizes(namespace, role)
+
+  private[domain] def covers(network: NetworkId): Boolean =
+    authorized.covers(network)
+
+  private[domain] def authorizedUpdateSemantics: FeedUpdateSemantics =
+    authorized.updateSemantics
 
 object FeedSnapshotScope:
   def from(
-      descriptor: FeedDescriptor,
-      datasetId: DatasetId,
-      identityNamespace: SourceNamespace,
-      capability: TransitCapability
+      authorized: AuthorizedSourceScope
   ): Either[DomainError, FeedSnapshotScope] =
-    if descriptor == null || IdentifierValidation.isNull(datasetId) ||
-      IdentifierValidation.isNull(identityNamespace) || capability == null
-    then Left(InvalidFeedSnapshot("snapshot scope fields must be present"))
-    else if datasetId.providerId != descriptor.id.providerId ||
-      identityNamespace.providerId != descriptor.id.providerId
-    then Left(InconsistentReference("snapshot scope provider"))
-    else if !descriptor.hasScope(identityNamespace, datasetId) then
-      Left(
-        InvalidFeedSnapshot(
-          "snapshot dataset and identity scope are not declared for the feed"
-        )
-      )
-    else
-      descriptor.declaration(capability) match
-        case None =>
-          Left(
-            InvalidFeedSnapshot("snapshot capability is unknown for the feed")
-          )
-        case Some(declaration)
-            if declaration.support == CapabilitySupport.Unsupported =>
-          Left(
-            InvalidFeedSnapshot("snapshot capability is declared unsupported")
-          )
-        case Some(declaration)
-            if declaration.support == CapabilitySupport.Unknown =>
-          Left(InvalidFeedSnapshot("snapshot capability has not been verified"))
-        case Some(_) =>
-          Right(
-            new FeedSnapshotScope(
-              descriptor.id,
-              datasetId,
-              identityNamespace,
-              capability,
-              descriptor
-            )
-          )
+    if authorized == null then
+      Left(InvalidFeedSnapshot("snapshot scope must be admitted"))
+    else Right(new FeedSnapshotScope(authorized))
 
 final class FeedSnapshot[A] private (
     val scope: FeedSnapshotScope,
@@ -101,11 +202,11 @@ final class FeedSnapshot[A] private (
 object FeedSnapshot:
   def vehiclePositions(
       scope: FeedSnapshotScope,
-      result: FeedSnapshotResult[PositionedVehicleObservation],
+      result: FeedSnapshotResult[VehicleObservation],
       publishedAt: Option[Instant],
       receivedAt: Instant,
       sourceScheduleVersionHint: Option[SourceReferenceValue] = None
-  ): Either[DomainError, FeedSnapshot[PositionedVehicleObservation]] =
+  ): Either[DomainError, FeedSnapshot[VehicleObservation]] =
     create(
       scope,
       TransitCapability.VehiclePositions,
@@ -114,8 +215,14 @@ object FeedSnapshot:
       receivedAt,
       sourceScheduleVersionHint
     ) {
-      case observation: PositionedVehicleObservation =>
-        matchesSource(observation.metadata.source, scope)
+      case observation: VehicleObservation =>
+        matchesSource(observation.metadata.source, scope) &&
+        validVehicleReferences(
+          observation.vehicleId,
+          observation.tripReference,
+          observation.stopId,
+          scope
+        )
       case _ => false
     }
 
@@ -134,8 +241,10 @@ object FeedSnapshot:
       receivedAt,
       sourceScheduleVersionHint
     ) {
-      case update: TripUpdate => matchesSource(update.source, scope)
-      case _                  => false
+      case update: TripUpdate =>
+        matchesSource(update.metadata.source, scope) &&
+        validTripUpdateReferences(update, scope)
+      case _ => false
     }
 
   def serviceAlerts(
@@ -153,8 +262,10 @@ object FeedSnapshot:
       receivedAt,
       sourceScheduleVersionHint
     ) {
-      case alert: ServiceAlert => matchesSource(alert.source, scope)
-      case _                   => false
+      case alert: ServiceAlert =>
+        matchesSource(alert.metadata.source, scope) &&
+        validAlertReferences(alert, scope)
+      case _ => false
     }
 
   def stopDepartures(
@@ -173,7 +284,8 @@ object FeedSnapshot:
       sourceScheduleVersionHint
     ) {
       case prediction: DeparturePrediction =>
-        matchesSource(prediction.metadata.source, scope)
+        matchesSource(prediction.metadata.source, scope) &&
+        validDepartureReferences(prediction, scope)
       case _ => false
     }
 
@@ -200,18 +312,40 @@ object FeedSnapshot:
     else
       result match
         case records: FeedSnapshotResult.Records[?] =>
-          if records.upserts.exists(value => !matchesPayloadSource(value)) then
-            Left(InconsistentReference("snapshot payload source scope"))
-          else if !scope.descriptor.updateSemantics.supports(records.mode) then
+          if records.upserts.exists(record =>
+              !matchesPayloadSource(record.value) ||
+                record.entityKey.exists(key => !matchesEntityScope(key, scope))
+            )
+          then Left(InconsistentReference("snapshot payload source scope"))
+          else if records.mode == SnapshotUpdateMode.Delta &&
+            records.upserts.exists(_.entityKey.isEmpty)
+          then
+            Left(
+              InvalidFeedSnapshot(
+                "delta upserts require a feed entity key"
+              )
+            )
+          else if publishedAt.exists(feedTime =>
+              records.upserts.exists(record =>
+                recordMetadataPublishedAt(record.value).exists(_ != feedTime)
+              )
+            )
+          then
+            Left(
+              InconsistentReference("snapshot and record publication time")
+            )
+          else if !scope.authorizedUpdateSemantics.supports(records.mode) then
             Left(
               InvalidFeedSnapshot(
                 "snapshot update mode is not supported for this feed"
               )
             )
-          else if records.removals.exists(_.feedId != scope.feedId) then
-            Left(InconsistentReference("snapshot tombstone feed"))
+          else if records.removals.exists(key =>
+              !matchesEntityScope(key, scope)
+            )
+          then Left(InconsistentReference("snapshot tombstone scope"))
           else if records.removals.nonEmpty &&
-            scope.descriptor.updateSemantics.deltaRemovalSupport != DeltaRemovalSupport.Supported
+            scope.authorizedUpdateSemantics.deltaRemovalSupport != DeltaRemovalSupport.Supported
           then
             Left(
               InvalidFeedSnapshot(
@@ -242,3 +376,111 @@ object FeedSnapshot:
       scope: FeedSnapshotScope
   ): Boolean =
     source.feedId == scope.feedId && source.namespace == scope.identityNamespace
+
+  private def matchesEntityScope(
+      key: FeedEntityKey,
+      scope: FeedSnapshotScope
+  ): Boolean =
+    key.feedId == scope.feedId && key.datasetId == scope.datasetId &&
+      key.identityNamespace == scope.identityNamespace &&
+      key.capability == scope.capability
+
+  private def recordMetadataPublishedAt(value: Any): Option[Instant] =
+    value match
+      case observation: VehicleObservation => observation.metadata.publishedAt
+      case update: TripUpdate              => update.metadata.publishedAt
+      case alert: ServiceAlert             => alert.metadata.publishedAt
+      case prediction: DeparturePrediction => prediction.metadata.publishedAt
+      case _                               => None
+
+  private def authorized(
+      scope: FeedSnapshotScope,
+      namespace: SourceNamespace,
+      role: SourceReferenceRole
+  ): Boolean = scope.authorizes(namespace, role)
+
+  private def validTripReference(
+      reference: TripReference,
+      scope: FeedSnapshotScope
+  ): Boolean = scope.authorized.authorizesTripReference(reference)
+
+  private def validVehicleReferences(
+      vehicleId: Option[VehicleId],
+      tripReference: Option[TripReference],
+      stopId: Option[StopId],
+      scope: FeedSnapshotScope
+  ): Boolean =
+    vehicleId.forall(scope.authorized.authorizesVehicle) &&
+      tripReference.forall(validTripReference(_, scope)) &&
+      stopId.forall(id =>
+        authorized(scope, id.namespace, SourceReferenceRole.Stop)
+      )
+
+  private def validTripUpdateReferences(
+      update: TripUpdate,
+      scope: FeedSnapshotScope
+  ): Boolean =
+    update.relationship == update.tripReference
+      .map(_.source.relationship)
+      .getOrElse(update.relationship) &&
+      validVehicleReferences(
+        update.vehicleId,
+        update.tripReference,
+        None,
+        scope
+      ) &&
+      update.stopUpdates.forall(
+        _.stop.stopId.forall(id =>
+          authorized(scope, id.namespace, SourceReferenceRole.Stop)
+        )
+      ) &&
+      update.stopUpdates.forall(stop =>
+        Vector(stop.arrival, stop.departure).flatten.forall(event =>
+          event.prediction.forall {
+            case TimePrediction.DelayFromSchedule(_, schedule) =>
+              authorized(
+                scope,
+                SourceNamespace.forDataset(schedule.datasetId),
+                SourceReferenceRole.Trip
+              )
+            case _ => true
+          }
+        )
+      )
+
+  private def validAlertReferences(
+      alert: ServiceAlert,
+      scope: FeedSnapshotScope
+  ): Boolean =
+    alert.id.forall(id =>
+      authorized(scope, id.namespace, SourceReferenceRole.Alert)
+    ) && alert.selectors.toVector.flatten.forall(_.targets.forall {
+      case AlertTarget.Network(network) => scope.covers(network)
+      case AlertTarget.Agency(id)       =>
+        authorized(scope, id.namespace, SourceReferenceRole.Agency)
+      case AlertTarget.Route(id) =>
+        authorized(scope, id.namespace, SourceReferenceRole.Route)
+      case AlertTarget.Trip(reference) => validTripReference(reference, scope)
+      case AlertTarget.Stop(id)        =>
+        authorized(scope, id.namespace, SourceReferenceRole.Stop)
+    })
+
+  private def validDepartureReferences(
+      prediction: DeparturePrediction,
+      scope: FeedSnapshotScope
+  ): Boolean =
+    authorized(scope, prediction.stopId.namespace, SourceReferenceRole.Stop) &&
+      validVehicleReferences(
+        prediction.vehicleId,
+        prediction.tripReference,
+        None,
+        scope
+      ) &&
+      (prediction.estimate match
+        case DepartureEstimate.DelayFromSchedule(_, schedule) =>
+          authorized(
+            scope,
+            SourceNamespace.forDataset(schedule.datasetId),
+            SourceReferenceRole.Trip
+          )
+        case _ => true)

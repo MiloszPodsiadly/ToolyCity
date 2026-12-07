@@ -52,9 +52,10 @@ final case class InvalidSchedule(reason: String) extends DomainError:
 
 final case class InconsistentReference(field: String) extends DomainError:
   override def message: String =
-    s"$field must reference the same source scope and schedule version"
+    s"$field is inconsistent with its declared context"
 
 enum BoundingBoxProblem:
+  case MissingAxis
   case SouthAfterNorth
   case AntimeridianCrossingUnsupported
 
@@ -62,6 +63,8 @@ final case class InvalidBoundingBox(problem: BoundingBoxProblem)
     extends DomainError:
   override def message: String =
     problem match
+      case BoundingBoxProblem.MissingAxis =>
+        "bounding box axes must be present"
       case BoundingBoxProblem.SouthAfterNorth =>
         "bounding box south must not exceed north"
       case BoundingBoxProblem.AntimeridianCrossingUnsupported =>
@@ -121,6 +124,31 @@ final case class InvalidServiceAlert(reason: String) extends DomainError:
 
 final case class InvalidProviderMetadata(reason: String) extends DomainError:
   override def message: String = reason
+
+enum RequestAdmissionProblem:
+  case InvalidScope
+  case UnknownCapability
+  case UnsupportedCapability
+  case CapabilityUnverified
+  case OutOfDeclaredCoverage
+  case ProviderUnavailable
+
+final case class RequestNotAdmitted(problem: RequestAdmissionProblem)
+    extends DomainError:
+  override def message: String =
+    problem match
+      case RequestAdmissionProblem.InvalidScope =>
+        "feed request scope is not declared"
+      case RequestAdmissionProblem.UnknownCapability =>
+        "feed capability is not declared"
+      case RequestAdmissionProblem.UnsupportedCapability =>
+        "feed capability is declared unsupported"
+      case RequestAdmissionProblem.CapabilityUnverified =>
+        "feed capability has not been verified"
+      case RequestAdmissionProblem.OutOfDeclaredCoverage =>
+        "feed request is outside declared coverage"
+      case RequestAdmissionProblem.ProviderUnavailable =>
+        "provider is currently unavailable"
 
 final case class InvalidCatalog(field: String) extends DomainError:
   override def message: String = s"$field must be present and non-null"

@@ -60,9 +60,8 @@ object TripInstanceKey:
           if trip.frequencyWindows.nonEmpty then
             reportedStartTime match
               case Some(startTime)
-                  if trip.frequencyWindows.exists(window =>
-                    startTime >= window.start && startTime < window.end
-                  ) =>
+                  if trip.frequencyWindows
+                    .exists(window => window.containsOccurrence(startTime)) =>
                 Right(
                   new TripInstanceKey(
                     reference,
@@ -133,10 +132,12 @@ object SourceReferenceValue:
 enum SourceTripRelationship:
   case Scheduled
   case Unscheduled
+  case New
   case Added
   case Replacement
   case Duplicated
   case Canceled
+  case Deleted
   case Unknown(sourceCode: Option[String])
 
 object SourceTripRelationship:
@@ -157,7 +158,10 @@ final class SourceTripReference private (
     val startTime: Option[ServiceTime],
     val directionId: Option[DirectionId],
     val blockOrBrigade: Option[SourceReferenceValue],
-    val relationship: SourceTripRelationship
+    val relationship: SourceTripRelationship,
+    val newOccurrenceTripId: Option[TripId],
+    val newOccurrenceServiceDate: Option[ServiceDate],
+    val newOccurrenceStartTime: Option[ServiceTime]
 )
 
 object SourceTripReference:
@@ -170,7 +174,10 @@ object SourceTripReference:
       startTime: Option[ServiceTime],
       directionId: Option[DirectionId],
       blockOrBrigade: Option[SourceReferenceValue],
-      relationship: SourceTripRelationship
+      relationship: SourceTripRelationship,
+      newOccurrenceTripId: Option[TripId] = None,
+      newOccurrenceServiceDate: Option[ServiceDate] = None,
+      newOccurrenceStartTime: Option[ServiceTime] = None
   ): Either[DomainError, SourceTripReference] =
     val optionalValues = Vector(
       tripId,
@@ -179,7 +186,10 @@ object SourceTripReference:
       serviceDate,
       startTime,
       directionId,
-      blockOrBrigade
+      blockOrBrigade,
+      newOccurrenceTripId,
+      newOccurrenceServiceDate,
+      newOccurrenceStartTime
     )
     if IdentifierValidation.isNull(namespace) || optionalValues.exists(
         _ == null
@@ -196,9 +206,22 @@ object SourceTripReference:
     else
       val namespaces = tripId.toVector.map(_.namespace) ++
         routeId.toVector.map(_.namespace) ++
-        directionId.toVector.map(_.namespace)
+        directionId.toVector.map(_.namespace) ++
+        newOccurrenceTripId.toVector.map(_.namespace)
       if namespaces.exists(_ != namespace) then
         Left(InconsistentReference("source trip hints"))
+      else if relationship == SourceTripRelationship.Duplicated &&
+        newOccurrenceTripId.exists(id => tripId.contains(id))
+      then Left(InconsistentReference("duplicated trip identity"))
+      else if relationship != SourceTripRelationship.Duplicated &&
+        (newOccurrenceTripId.nonEmpty || newOccurrenceServiceDate.nonEmpty ||
+          newOccurrenceStartTime.nonEmpty)
+      then
+        Left(
+          InvalidSchedule(
+            "new occurrence details are only valid for duplicated trips"
+          )
+        )
       else
         Right(
           new SourceTripReference(
@@ -210,15 +233,20 @@ object SourceTripReference:
             startTime,
             directionId,
             blockOrBrigade,
-            relationship
+            relationship,
+            newOccurrenceTripId,
+            newOccurrenceServiceDate,
+            newOccurrenceStartTime
           )
         )
 
 enum TripResolutionReason:
   case MissingServiceDate
+  case MissingScheduleEvidence
   case InsufficientIdentity
   case MultipleMatchingTrips
   case ConflictingHints
+  case RelationshipRequiresResolution
 
 enum TripReferenceStatus:
   case Unresolved(reason: TripResolutionReason)
@@ -261,26 +289,77 @@ object TripReference:
 
   def resolved(
       source: SourceTripReference,
-      trip: Trip
+      trip: Trip,
+      scheduleVersion: Option[ScheduleVersion],
+      serviceCalendar: Option[ServiceCalendar]
   ): Either[DomainError, TripReference] =
-    if source == null || trip == null then
-      Left(InvalidSchedule("resolved trip reference fields must be present"))
-    else if source.relationship == SourceTripRelationship.Unscheduled then
-      Left(InconsistentReference("unscheduled source trip"))
-    else if source.namespace != trip.id.namespace || source.tripId.exists(
-        _ != trip.id
-      ) ||
-      source.routeId.exists(_ != trip.routeId) || source.directionId.exists(
-        id => !trip.directionId.contains(id)
-      )
-    then Left(InconsistentReference("resolved source trip hints"))
+    if source == null || trip == null || scheduleVersion == null ||
+      serviceCalendar == null || scheduleVersion.exists(_ == null) ||
+      serviceCalendar.exists(_ == null)
+    then Left(InvalidSchedule("resolved trip reference fields must be present"))
+    else if source.namespace != trip.id.namespace ||
+      source.tripId.exists(_.namespace != source.namespace) ||
+      source.routeId.exists(_.namespace != source.namespace) ||
+      source.directionId.exists(_.namespace != source.namespace)
+    then Left(InconsistentReference("resolved source trip scope"))
     else
-      source.serviceDate match
-        case None =>
-          Left(
-            InvalidSchedule("a resolved trip requires an explicit service date")
-          )
-        case Some(date) =>
-          TripInstanceKey.from(trip, date, source.startTime).map { key =>
-            new TripReference(source, TripReferenceStatus.Resolved(key))
-          }
+      val unresolved = (reason: TripResolutionReason) =>
+        Right(new TripReference(source, TripReferenceStatus.Unresolved(reason)))
+      if source.tripId.isEmpty then
+        unresolved(TripResolutionReason.InsufficientIdentity)
+      else if !source.tripId.contains(trip.id) ||
+        source.routeId.exists(_ != trip.routeId) ||
+        source.directionId.exists(id => !trip.directionId.contains(id))
+      then unresolved(TripResolutionReason.ConflictingHints)
+      else
+        source.serviceDate match
+          case None       => unresolved(TripResolutionReason.MissingServiceDate)
+          case Some(date) =>
+            (scheduleVersion, serviceCalendar) match
+              case (Some(version), Some(calendar)) =>
+                if version.id != trip.scheduleVersionId ||
+                  calendar.serviceId != trip.serviceId
+                then unresolved(TripResolutionReason.ConflictingHints)
+                else if version.effectivePeriod.exists(period =>
+                    date.value.isBefore(period.start) ||
+                      date.value.isAfter(period.end)
+                  ) || !calendar.runsOn(date)
+                then unresolved(TripResolutionReason.ConflictingHints)
+                else
+                  val matchedWindow = source.startTime.flatMap { startTime =>
+                    trip.frequencyWindows.find(_.containsOccurrence(startTime))
+                  }
+                  val relationshipCanResolve = source.relationship match
+                    case SourceTripRelationship.Scheduled =>
+                      trip.frequencyWindows.isEmpty || matchedWindow.exists(
+                        _.semantics == FrequencySemantics.ExactHeadwaySchedule
+                      )
+                    case SourceTripRelationship.Unscheduled =>
+                      matchedWindow.exists(
+                        _.semantics == FrequencySemantics.HeadwayBased
+                      )
+                    case SourceTripRelationship.Canceled |
+                        SourceTripRelationship.Deleted =>
+                      true
+                    case SourceTripRelationship.New |
+                        SourceTripRelationship.Added |
+                        SourceTripRelationship.Replacement |
+                        SourceTripRelationship.Duplicated |
+                        SourceTripRelationship.Unknown(_) =>
+                      false
+                  if !relationshipCanResolve then
+                    unresolved(
+                      TripResolutionReason.RelationshipRequiresResolution
+                    )
+                  else
+                    TripInstanceKey.from(trip, date, source.startTime) match
+                      case Left(_) =>
+                        unresolved(TripResolutionReason.ConflictingHints)
+                      case Right(key) =>
+                        Right(
+                          new TripReference(
+                            source,
+                            TripReferenceStatus.Resolved(key)
+                          )
+                        )
+              case _ => unresolved(TripResolutionReason.MissingScheduleEvidence)

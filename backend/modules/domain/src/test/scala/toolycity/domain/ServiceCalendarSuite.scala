@@ -161,6 +161,13 @@ final class ServiceCalendarSuite extends ScalaCheckSuite:
     assert(calendar.runsOn(serviceDate("2026-12-13")))
     assert(!calendar.runsOn(serviceDate("2026-12-12")))
     assert(!calendar.runsOn(serviceDate("2026-12-14")))
+    assertEquals(
+      calendar.exceptions.map(value => value.date -> value.exception),
+      Vector(
+        serviceDate("2026-12-13") -> ServiceException.Added,
+        serviceDate("2026-12-08") -> ServiceException.Removed
+      )
+    )
   }
 
   test(
@@ -180,6 +187,10 @@ final class ServiceCalendarSuite extends ScalaCheckSuite:
 
     assert(calendar.runsOn(serviceDate("2030-01-01")))
     assert(!calendar.runsOn(serviceDate("2030-01-02")))
+    assertEquals(
+      calendar.exceptions.map(value => value.date -> value.exception),
+      Vector(serviceDate("2030-01-01") -> ServiceException.Added)
+    )
   }
 
   test("duplicate service exceptions are rejected") {

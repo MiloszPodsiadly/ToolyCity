@@ -137,10 +137,11 @@ object ServiceExceptionDate:
 final class ServiceCalendar private (
     val serviceId: ServiceId,
     val weekly: Option[WeeklyService],
-    private val exceptions: Map[ServiceDate, ServiceException]
+    val exceptions: Vector[ServiceExceptionDate],
+    private val exceptionsByDate: Map[ServiceDate, ServiceException]
 ):
   def runsOn(date: ServiceDate): Boolean =
-    exceptions.get(date) match
+    exceptionsByDate.get(date) match
       case Some(ServiceException.Added)   => true
       case Some(ServiceException.Removed) => false
       case None                           => weekly.exists(_.runsOn(date))
@@ -170,6 +171,7 @@ object ServiceCalendar:
         new ServiceCalendar(
           serviceId,
           weekly,
+          exceptions,
           exceptions.map(value => value.date -> value.exception).toMap
         )
       )
