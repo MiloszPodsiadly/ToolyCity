@@ -15,19 +15,92 @@ object ScheduleRecord:
   final case class CalendarValue(value: ServiceCalendar) extends ScheduleRecord
   final case class ShapeValue(value: RouteShape) extends ScheduleRecord
 
-final class ScheduleRequest private (val datasetId: DatasetId)
+final class ScheduleRequest private (
+    val providerId: ProviderId,
+    val feedId: FeedId,
+    val datasetId: DatasetId,
+    val identityNamespace: SourceNamespace
+)
 
 object ScheduleRequest:
   def from(
       metadata: ProviderMetadata,
-      datasetId: DatasetId
+      feedId: FeedId,
+      datasetId: DatasetId,
+      identityNamespace: SourceNamespace
   ): Either[DomainError, ScheduleRequest] =
-    if metadata == null || datasetId == null then
-      Left(InconsistentReference("schedule request fields"))
-    else if datasetId.providerId != metadata.providerId ||
+    if metadata == null || feedId == null || datasetId == null || identityNamespace == null
+    then Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+    else if feedId.providerId != metadata.providerId ||
+      datasetId.providerId != metadata.providerId ||
+      identityNamespace.providerId != metadata.providerId ||
       !metadata.datasets.exists(_.id == datasetId)
-    then Left(InconsistentReference("schedule request dataset"))
-    else Right(new ScheduleRequest(datasetId))
+    then Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+    else
+      metadata.feeds.find(_.id == feedId) match
+        case None =>
+          Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+        case Some(feed) =>
+          feed.capabilities.find(
+            _.capability == TransitCapability.StaticSchedule
+          ) match
+            case None =>
+              Left(
+                RequestNotAdmitted(RequestAdmissionProblem.UnknownCapability)
+              )
+            case Some(declaration)
+                if declaration.support == CapabilitySupport.Unsupported =>
+              Left(
+                RequestNotAdmitted(
+                  RequestAdmissionProblem.UnsupportedCapability
+                )
+              )
+            case Some(declaration)
+                if declaration.support == CapabilitySupport.Unknown ||
+                  feed.kind.isInstanceOf[FeedKind.Other] ||
+                  feed.format == SourceFormat.Unknown ||
+                  feed.format.isInstanceOf[SourceFormat.Other] =>
+              Left(
+                RequestNotAdmitted(
+                  RequestAdmissionProblem.CapabilityUnverified
+                )
+              )
+            case Some(declaration)
+                if declaration.support != CapabilitySupport.Supported =>
+              Left(
+                RequestNotAdmitted(
+                  RequestAdmissionProblem.CapabilityUnverified
+                )
+              )
+            case Some(_)
+                if feed.kind != FeedKind.StaticSchedule ||
+                  feed.format != SourceFormat.GtfsSchedule ||
+                  feed.updateSemantics != FeedUpdateSemantics.NotApplicable =>
+              Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+            case Some(_)
+                if !feed.scopes.exists(scope =>
+                  scope.namespace == identityNamespace &&
+                    scope.datasetIds.contains(datasetId)
+                ) =>
+              Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+            case Some(_)
+                if identityNamespace != SourceNamespace.forDataset(datasetId) =>
+              Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+            case Some(_)
+                if metadata.operationalState == ProviderOperationalState.Unavailable ||
+                  metadata.operationalState == ProviderOperationalState.Disabled =>
+              Left(
+                RequestNotAdmitted(RequestAdmissionProblem.ProviderUnavailable)
+              )
+            case Some(_) =>
+              Right(
+                new ScheduleRequest(
+                  metadata.providerId,
+                  feedId,
+                  datasetId,
+                  identityNamespace
+                )
+              )
 
 final class ScheduleChunk private (val records: Vector[ScheduleRecord])
 
@@ -71,4 +144,79 @@ object ScheduleAcquisition:
       Left(InvalidSchedule("schedule acquisition fields must be present"))
     else if version.datasetId != request.datasetId then
       Left(InconsistentReference("schedule acquisition version dataset"))
-    else Right(new ScheduleAcquisition(version, chunks))
+    else
+      val validated = chunks
+        .map {
+          case null =>
+            Left(
+              ProviderError.InvalidPayload(
+                request.providerId,
+                request.feedId,
+                PayloadProblem.Malformed
+              )
+            )
+          case Left(error) => Left(error)
+          case Right(null) =>
+            Left(
+              ProviderError.InvalidPayload(
+                request.providerId,
+                request.feedId,
+                PayloadProblem.Malformed
+              )
+            )
+          case Right(chunk) => validateChunk(request, version, chunk)
+        }
+        .takeThrough(_.isRight)
+      Right(new ScheduleAcquisition(version, validated))
+
+  private def validateChunk(
+      request: ScheduleRequest,
+      version: ScheduleVersion,
+      chunk: ScheduleChunk
+  ): Either[ProviderError, ScheduleChunk] =
+    val datasetNamespace = SourceNamespace.forDataset(request.datasetId)
+    if chunk.records.exists(record =>
+        !belongsToAcquisition(record, datasetNamespace, version.id)
+      )
+    then
+      Left(
+        ProviderError.InvalidPayload(
+          request.providerId,
+          request.feedId,
+          PayloadProblem.InvalidReference
+        )
+      )
+    else Right(chunk)
+
+  private def belongsToAcquisition(
+      record: ScheduleRecord,
+      datasetNamespace: SourceNamespace,
+      versionId: ScheduleVersionId
+  ): Boolean =
+    record match
+      case ScheduleRecord.AgencyValue(value) =>
+        value.id.namespace == datasetNamespace
+      case ScheduleRecord.OperatorValue(value) =>
+        value.id.namespace == datasetNamespace
+      case ScheduleRecord.RouteValue(value) =>
+        value.id.namespace == datasetNamespace &&
+        value.agencyId.forall(_.namespace == datasetNamespace) &&
+        value.directionId.forall(_.namespace == datasetNamespace)
+      case ScheduleRecord.StopAreaValue(value) =>
+        value.id.namespace == datasetNamespace
+      case ScheduleRecord.StopValue(value) =>
+        value.id.namespace == datasetNamespace &&
+        value.parentAreaId.forall(_.namespace == datasetNamespace)
+      case ScheduleRecord.TripValue(value) =>
+        value.scheduleVersionId == versionId &&
+        value.id.namespace == datasetNamespace &&
+        value.routeId.namespace == datasetNamespace &&
+        value.serviceId.namespace == datasetNamespace &&
+        value.directionId.forall(_.namespace == datasetNamespace) &&
+        value.shapeId.forall(_.namespace == datasetNamespace) &&
+        value.stopTimes.forall(_.stopId.namespace == datasetNamespace)
+      case ScheduleRecord.CalendarValue(value) =>
+        value.serviceId.namespace == datasetNamespace
+      case ScheduleRecord.ShapeValue(value) =>
+        value.scheduleVersionId == versionId &&
+        value.id.namespace == datasetNamespace

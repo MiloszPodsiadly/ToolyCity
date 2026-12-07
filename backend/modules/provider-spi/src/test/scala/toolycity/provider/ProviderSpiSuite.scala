@@ -12,6 +12,13 @@ final class ProviderSpiSuite extends CatsEffectSuite:
   private def right[A](value: Either[DomainError, A]): A =
     value.fold(error => fail(error.message), identity)
 
+  private def admissionProblem[A](
+      result: Either[DomainError, A]
+  ): Option[RequestAdmissionProblem] =
+    result.left.toOption.collect { case error: RequestNotAdmitted =>
+      error.problem
+    }
+
   private val providerId = right(ProviderId.from("provider-spi-fixture"))
   private val datasetA = right(DatasetId.from(providerId, "schedule-A"))
   private val datasetM = right(DatasetId.from(providerId, "schedule-M"))
@@ -31,7 +38,19 @@ final class ProviderSpiSuite extends CatsEffectSuite:
   ): FeedDescriptor =
     val feedId = right(FeedId.from(providerId, name))
     val scope = right(
-      FeedIdentityScope.from(namespace, Set(datasetA, datasetM))
+      FeedIdentityScope.from(
+        namespace,
+        Set(datasetA, datasetM),
+        Set(
+          SourceReferenceRole.Agency,
+          SourceReferenceRole.Alert,
+          SourceReferenceRole.Direction,
+          SourceReferenceRole.Route,
+          SourceReferenceRole.Stop,
+          SourceReferenceRole.Trip,
+          SourceReferenceRole.Vehicle
+        )
+      )
     )
     val declaration = right(
       CapabilityDeclaration.from(
@@ -72,7 +91,42 @@ final class ProviderSpiSuite extends CatsEffectSuite:
     CapabilitySupport.Unsupported
   )
 
-  private def metadata(feeds: Vector[FeedDescriptor]): ProviderMetadata =
+  private val scheduleDatasetNamespace = SourceNamespace.forDataset(datasetA)
+  private def staticScheduleFeed(
+      name: String,
+      support: CapabilitySupport = CapabilitySupport.Supported,
+      kind: FeedKind = FeedKind.StaticSchedule,
+      format: SourceFormat = SourceFormat.GtfsSchedule
+  ): FeedDescriptor =
+    val scope = right(
+      FeedIdentityScope.from(scheduleDatasetNamespace, Set(datasetA))
+    )
+    val declaration = right(
+      CapabilityDeclaration.from(
+        TransitCapability.StaticSchedule,
+        support,
+        coverage[RegionId],
+        coverage[TransportMode]
+      )
+    )
+    right(
+      FeedDescriptor.from(
+        right(FeedId.from(providerId, name)),
+        kind,
+        format,
+        Vector(scope),
+        Vector(declaration),
+        FeedUpdateSemantics.NotApplicable
+      )
+    )
+
+  private val scheduleFeed = staticScheduleFeed("static-schedule")
+
+  private def metadata(
+      feeds: Vector[FeedDescriptor],
+      operationalState: ProviderOperationalState =
+        ProviderOperationalState.NotMeasured
+  ): ProviderMetadata =
     val datasets = Vector(
       right(
         DatasetDescriptor.from(
@@ -99,14 +153,14 @@ final class ProviderSpiSuite extends CatsEffectSuite:
         Some("Test-only provider"),
         right(
           ProviderCoverage.from(
-            DeclaredCoverage.Unspecified,
-            DeclaredCoverage.Unspecified
+            DeclaredCoverage.ProviderWide,
+            DeclaredCoverage.ProviderWide
           )
         ),
         datasets,
         feeds,
         ProviderCertification.Proposed,
-        ProviderOperationalState.NotMeasured
+        operationalState
       )
     )
 
@@ -117,7 +171,7 @@ final class ProviderSpiSuite extends CatsEffectSuite:
   ): RealtimeFeedScope =
     right(
       RealtimeFeedScope.from(
-        providerId,
+        metadata(Vector(feedDescriptor)),
         feedDescriptor.id,
         datasetId,
         namespace,
@@ -130,23 +184,36 @@ final class ProviderSpiSuite extends CatsEffectSuite:
       IO
     ]]]
 
+  private type VehicleHandler =
+    VehicleObservationsRequest => IO[
+      Either[ProviderError, FeedSnapshot[VehicleObservation]]
+    ]
+
   private final class FixtureProvider(
       val metadata: ProviderMetadata,
-      scheduleHandler: ScheduleHandler
+      scheduleHandler: ScheduleHandler,
+      vehicleHandler: Option[VehicleHandler] = None
   ) extends TransitProvider[IO]:
     override def fetchSchedule(
         request: ScheduleRequest
     ): Resource[IO, Either[ProviderError, ScheduleAcquisition[IO]]] =
       scheduleHandler(request)
 
-    override def fetchVehiclePositions(
-        request: VehiclePositionsRequest
-    ): IO[Either[ProviderError, FeedSnapshot[PositionedVehicleObservation]]] =
-      fetch(
-        request,
-        (scope, records, publishedAt, receivedAt) =>
-          FeedSnapshot.vehiclePositions(scope, records, publishedAt, receivedAt)
-      )
+    override def fetchVehicleObservations(
+        request: VehicleObservationsRequest
+    ): IO[Either[ProviderError, FeedSnapshot[VehicleObservation]]] =
+      vehicleHandler.fold(
+        fetch(
+          request,
+          (scope, records, publishedAt, receivedAt) =>
+            FeedSnapshot.vehiclePositions(
+              scope,
+              records,
+              publishedAt,
+              receivedAt
+            )
+        )
+      )(_(request))
 
     override def fetchTripUpdates(
         request: TripUpdatesRequest
@@ -213,13 +280,13 @@ final class ProviderSpiSuite extends CatsEffectSuite:
             )
           )
         case CapabilitySupport.Supported =>
-          val descriptor = metadata.feeds.find(_.id == scope.feedId).get
-          val snapshotScope = FeedSnapshotScope.from(
-            descriptor,
+          val admittedScope = metadata.admitSourceScope(
+            scope.feedId,
             scope.datasetId,
             scope.identityNamespace,
             scope.capability
           )
+          val snapshotScope = admittedScope.flatMap(FeedSnapshotScope.from)
           val empty = FeedSnapshotResult.records[A](
             SnapshotUpdateMode.Full,
             SnapshotCompleteness.Complete,
@@ -242,12 +309,22 @@ final class ProviderSpiSuite extends CatsEffectSuite:
           )
 
   private def scheduleRequest(): ScheduleRequest =
-    right(ScheduleRequest.from(metadata(Vector.empty), datasetA))
+    right(
+      ScheduleRequest.from(
+        metadata(Vector(scheduleFeed)),
+        scheduleFeed.id,
+        datasetA,
+        scheduleDatasetNamespace
+      )
+    )
 
-  private def scheduleVersion(datasetId: DatasetId): ScheduleVersion =
+  private def scheduleVersion(
+      datasetId: DatasetId,
+      versionLabel: String = "source-version-1"
+  ): ScheduleVersion =
     right(
       ScheduleVersion.from(
-        right(ScheduleVersionId.from(datasetId, "source-version-1")),
+        right(ScheduleVersionId.from(datasetId, versionLabel)),
         Some("synthetic-version"),
         None,
         Some(receivedAt),
@@ -324,28 +401,72 @@ final class ProviderSpiSuite extends CatsEffectSuite:
       datasetA,
       TransitCapability.VehiclePositions
     )
-    val wrongProvider = right(ProviderId.from("different-provider"))
+    val foreignFeedId = right(
+      FeedId.from(right(ProviderId.from("different-provider")), "positions")
+    )
+    val undeclaredFeedId = right(FeedId.from(providerId, "undeclared-feed"))
+    val unsupportedAdmission = RealtimeFeedScope.from(
+      metadata(Vector(unsupportedFeed)),
+      unsupportedFeed.id,
+      datasetA,
+      namespace,
+      TransitCapability.ServiceAlerts
+    )
+    val unknownAdmission = RealtimeFeedScope.from(
+      metadata(Vector(unknownFeed)),
+      unknownFeed.id,
+      datasetA,
+      namespace,
+      TransitCapability.ServiceAlerts
+    )
 
-    assert(VehiclePositionsRequest.from(scope, receivedAt).isRight)
+    assert(VehicleObservationsRequest.from(scope, receivedAt).isRight)
     assert(StopDeparturesRequest.from(scope, receivedAt).isLeft)
     assert(
       RealtimeFeedScope
         .from(
-          wrongProvider,
-          positionFeed.id,
+          metadata(Vector(positionFeed)),
+          foreignFeedId,
           datasetA,
           namespace,
           TransitCapability.VehiclePositions
         )
         .isLeft
     )
+    assertEquals(
+      RealtimeFeedScope
+        .from(
+          metadata(Vector(positionFeed)),
+          undeclaredFeedId,
+          datasetA,
+          namespace,
+          TransitCapability.VehiclePositions
+        )
+        .left
+        .toOption
+        .collect { case error: RequestNotAdmitted => error.problem },
+      Some(RequestAdmissionProblem.InvalidScope)
+    )
+    assertEquals(
+      unsupportedAdmission.left.toOption.collect {
+        case error: RequestNotAdmitted => error.problem
+      },
+      Some(RequestAdmissionProblem.UnsupportedCapability)
+    )
+    assertEquals(
+      unknownAdmission.left.toOption.collect { case error: RequestNotAdmitted =>
+        error.problem
+      },
+      Some(RequestAdmissionProblem.CapabilityUnverified)
+    )
+    assert(VehicleObservationsRequest.from(scope, null).isLeft)
     assert(
       !typeChecks("""
         import toolycity.provider.*
         import toolycity.domain.*
         import cats.effect.IO
         val provider: TransitProvider[IO] = ???
-        val request: VehiclePositionsRequest = ???
+        val request: VehicleObservationsRequest = ???
         provider.fetchStopDepartures(request)
       """)
     )
@@ -365,7 +486,7 @@ final class ProviderSpiSuite extends CatsEffectSuite:
         )
     )
     val positionRequest = right(
-      VehiclePositionsRequest.from(
+      VehicleObservationsRequest.from(
         feedRequestScope(
           positionFeed,
           datasetA,
@@ -374,78 +495,157 @@ final class ProviderSpiSuite extends CatsEffectSuite:
         receivedAt
       )
     )
-    val unknownRequest = right(
-      ServiceAlertsRequest.from(
-        feedRequestScope(
-          unknownFeed,
-          datasetA,
-          TransitCapability.ServiceAlerts
-        ),
-        receivedAt
+    val unknownAdmission = metadata(Vector(unknownFeed)).admitSourceScope(
+      unknownFeed.id,
+      datasetA,
+      namespace,
+      TransitCapability.ServiceAlerts
+    )
+    val unsupportedAdmission =
+      metadata(Vector(unsupportedFeed)).admitSourceScope(
+        unsupportedFeed.id,
+        datasetA,
+        namespace,
+        TransitCapability.ServiceAlerts
       )
-    )
-    val unsupportedRequest = right(
-      ServiceAlertsRequest.from(
-        feedRequestScope(
-          unsupportedFeed,
-          datasetA,
-          TransitCapability.ServiceAlerts
-        ),
-        receivedAt
-      )
-    )
-    val unknownAdapter = new FixtureProvider(
-      metadata(Vector(unknownFeed)),
-      _ =>
-        Resource.pure(
-          Left(
-            ProviderError.UnsupportedFeedSemantics(providerId, unknownFeed.id)
-          )
-        )
-    )
-    val unsupportedAdapter = new FixtureProvider(
-      metadata(Vector(unsupportedFeed)),
-      _ =>
-        Resource.pure(
-          Left(
-            ProviderError.UnsupportedFeedSemantics(
-              providerId,
-              unsupportedFeed.id
-            )
-          )
-        )
-    )
 
-    for
-      empty <- adapter.fetchVehiclePositions(positionRequest)
-      unknown <- unknownAdapter.fetchServiceAlerts(unknownRequest)
-      unsupported <- unsupportedAdapter.fetchServiceAlerts(unsupportedRequest)
-    yield
+    adapter.fetchVehicleObservations(positionRequest).map { empty =>
       assert(empty.isRight)
       val snapshot = right(
         empty.left.map(_ => InvalidObservation("expected empty snapshot"))
       )
       assert(snapshot.result.isInstanceOf[FeedSnapshotResult.Records[?]])
       assertEquals(
-        unknown,
-        Left(
-          ProviderError.CapabilityUnverified(
-            providerId,
-            TransitCapability.ServiceAlerts,
-            Some(unknownFeed.id)
-          )
-        )
+        unknownAdmission.left.toOption.map(_.problem),
+        Some(RequestAdmissionProblem.CapabilityUnverified)
       )
       assertEquals(
-        unsupported,
-        Left(
-          ProviderError.UnsupportedCapability(
+        unsupportedAdmission.left.toOption.map(_.problem),
+        Some(RequestAdmissionProblem.UnsupportedCapability)
+      )
+    }
+  }
+
+  test("vehicle SPI delivers both positioned and positionless observations") {
+    val providerMetadata = metadata(Vector(positionFeed))
+    val request = right(
+      VehicleObservationsRequest.from(
+        feedRequestScope(
+          positionFeed,
+          datasetA,
+          TransitCapability.VehiclePositions
+        ),
+        receivedAt
+      )
+    )
+    val positionlessSource = right(
+      RealtimeSourceContext.from(namespace, positionFeed.id)
+    )
+    val positionlessMetadata = right(
+      ObservationMetadata.from(
+        positionlessSource,
+        ObservationIdentityEvidence.NoStableId,
+        None,
+        None,
+        None,
+        receivedAt
+      )
+    )
+    val positionless = right(
+      PositionlessVehicleUpdate.from(
+        positionlessMetadata,
+        None,
+        None,
+        None,
+        None,
+        Some(OccupancyStatus.Empty)
+      )
+    )
+    val positionedMetadata = right(
+      ObservationMetadata.from(
+        positionlessSource,
+        ObservationIdentityEvidence.NoStableId,
+        Some(receivedAt),
+        None,
+        None,
+        receivedAt
+      )
+    )
+    val position = right(
+      GeoPosition.from(0.0, 0.0).toEither.left.map(_.head)
+    )
+    val positioned = right(
+      PositionedVehicleObservation.from(
+        positionedMetadata,
+        position,
+        PositionEvidence.Observed,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None
+      )
+    )
+    val handler: VehicleHandler = request =>
+      val result = for
+        scope <- FeedSnapshotScope.from(request.scope.sourceScope)
+        records <- FeedSnapshotResult.records[VehicleObservation](
+          SnapshotUpdateMode.Full,
+          SnapshotCompleteness.Complete,
+          Vector(
+            right(FeedRecord.from(None, positioned)),
+            right(FeedRecord.from(None, positionless))
+          )
+        )
+        snapshot <- FeedSnapshot.vehiclePositions(
+          scope,
+          records,
+          None,
+          request.receivedAt
+        )
+      yield snapshot
+      IO.pure(
+        result.left.map(_ =>
+          ProviderError.InvalidPayload(
             providerId,
-            TransitCapability.ServiceAlerts,
-            Some(unsupportedFeed.id)
+            positionFeed.id,
+            PayloadProblem.InvalidReference
           )
         )
       )
+    val provider = new FixtureProvider(
+      providerMetadata,
+      _ =>
+        Resource.pure(
+          Left(ProviderError.Unavailable(providerId, positionFeed.id))
+        ),
+      Some(handler)
+    )
+
+    provider.fetchVehicleObservations(request).map {
+      case Left(error)     => fail(error.toString)
+      case Right(snapshot) =>
+        val records = snapshot.result
+          .asInstanceOf[FeedSnapshotResult.Records[VehicleObservation]]
+        assertEquals(records.upserts.size, 2)
+        assert(
+          records.upserts.head.value.isInstanceOf[PositionedVehicleObservation]
+        )
+        val positionlessValue = records.upserts(1).value
+        assert(positionlessValue.isInstanceOf[PositionlessVehicleUpdate])
+        assertEquals(positionlessValue.stopId, None)
+        assertEquals(positionlessValue.metadata.observedAt, None)
+        assertEquals(
+          positionlessValue.asInstanceOf[PositionlessVehicleUpdate].occupancy,
+          Some(OccupancyStatus.Empty)
+        )
+        assertEquals(positioned.position.latitude.value, 0.0)
+        assertEquals(positioned.position.longitude.value, 0.0)
+    }
   }
 
   test(
@@ -466,6 +666,254 @@ final class ProviderSpiSuite extends CatsEffectSuite:
     )
   }
 
+  test("schedule requests require an explicitly admitted static feed") {
+    val accepted = scheduleRequest()
+    val unsupported = staticScheduleFeed(
+      "unsupported-static",
+      support = CapabilitySupport.Unsupported
+    )
+    val unknown = staticScheduleFeed(
+      "unknown-static",
+      support = CapabilitySupport.Unknown
+    )
+    val unverifiedFormat = staticScheduleFeed(
+      "unverified-static-format",
+      support = CapabilitySupport.Unknown,
+      format = SourceFormat.Unknown
+    )
+    val unsupportedResult = ScheduleRequest.from(
+      metadata(Vector(unsupported)),
+      unsupported.id,
+      datasetA,
+      scheduleDatasetNamespace
+    )
+    val unknownResult = ScheduleRequest.from(
+      metadata(Vector(unknown)),
+      unknown.id,
+      datasetA,
+      scheduleDatasetNamespace
+    )
+    val unverifiedFormatResult = ScheduleRequest.from(
+      metadata(Vector(unverifiedFormat)),
+      unverifiedFormat.id,
+      datasetA,
+      scheduleDatasetNamespace
+    )
+    val missingFeed = ScheduleRequest.from(
+      metadata(Vector.empty),
+      scheduleFeed.id,
+      datasetA,
+      scheduleDatasetNamespace
+    )
+    val missingCapability = ScheduleRequest.from(
+      metadata(Vector(positionFeed)),
+      positionFeed.id,
+      datasetA,
+      namespace
+    )
+    val wrongNamespace = ScheduleRequest.from(
+      metadata(Vector(scheduleFeed)),
+      scheduleFeed.id,
+      datasetA,
+      namespace
+    )
+    val unavailable = ScheduleRequest.from(
+      metadata(
+        feeds = Vector(scheduleFeed),
+        operationalState = ProviderOperationalState.Unavailable
+      ),
+      scheduleFeed.id,
+      datasetA,
+      scheduleDatasetNamespace
+    )
+
+    assertEquals(accepted.feedId, scheduleFeed.id)
+    assertEquals(accepted.identityNamespace, scheduleDatasetNamespace)
+    assertEquals(
+      admissionProblem(missingFeed),
+      Some(RequestAdmissionProblem.InvalidScope)
+    )
+    assertEquals(
+      admissionProblem(missingCapability),
+      Some(RequestAdmissionProblem.UnknownCapability)
+    )
+    assertEquals(
+      admissionProblem(unsupportedResult),
+      Some(RequestAdmissionProblem.UnsupportedCapability)
+    )
+    assertEquals(
+      admissionProblem(unknownResult),
+      Some(RequestAdmissionProblem.CapabilityUnverified)
+    )
+    assertEquals(
+      admissionProblem(unverifiedFormatResult),
+      Some(RequestAdmissionProblem.CapabilityUnverified)
+    )
+    assertEquals(
+      admissionProblem(wrongNamespace),
+      Some(RequestAdmissionProblem.InvalidScope)
+    )
+    assertEquals(
+      admissionProblem(unavailable),
+      Some(RequestAdmissionProblem.ProviderUnavailable)
+    )
+  }
+
+  test(
+    "schedule chunks bind every record to the selected dataset and version"
+  ) {
+    val request = scheduleRequest()
+    val version = scheduleVersion(datasetA)
+    val foreignNamespace = SourceNamespace.forDataset(datasetM)
+    val agencyId = right(AgencyId.from(scheduleDatasetNamespace, "agency-1"))
+    val agency = right(Agency.from(agencyId, Some("Agency A")))
+    val operator = right(
+      Operator.from(
+        right(OperatorId.from(scheduleDatasetNamespace, "operator-1")),
+        Some("Operator A")
+      )
+    )
+    val routeId = right(RouteId.from(scheduleDatasetNamespace, "route-1"))
+    val route = right(
+      Route.from(
+        routeId,
+        Some("Route A"),
+        None,
+        TransportMode.Bus,
+        None,
+        Some(agencyId)
+      )
+    )
+    val areaId = right(StopAreaId.from(scheduleDatasetNamespace, "area-1"))
+    val area = right(StopArea.from(areaId, None, None))
+    val stopId = right(StopId.from(scheduleDatasetNamespace, "stop-1"))
+    val stop =
+      right(Stop.from(stopId, Some("Stop A"), None, Some(areaId), None))
+    val serviceId = right(ServiceId.from(scheduleDatasetNamespace, "service-1"))
+    val calendar = right(ServiceCalendar.from(serviceId, None, Vector.empty))
+    val sequence = right(StopSequence.from(1))
+    val serviceTime = right(ServiceTime.fromSeconds(3600))
+    val stopTime = right(
+      StopTime.from(
+        sequence,
+        stopId,
+        Some(serviceTime),
+        Some(serviceTime),
+        None
+      )
+    )
+    val shapeId = right(ShapeId.from(scheduleDatasetNamespace, "shape-1"))
+    val tripId = right(TripId.from(scheduleDatasetNamespace, "trip-1"))
+    val trip = right(
+      Trip.from(
+        tripId,
+        version.id,
+        routeId,
+        serviceId,
+        None,
+        None,
+        Some(shapeId),
+        Vector(stopTime),
+        Vector.empty
+      )
+    )
+    val shapePoint = right(
+      ShapePoint.from(
+        right(ShapeSequence.from(1)),
+        right(GeoPosition.from(0.0, 0.0).toEither.left.map(_.head)),
+        None
+      )
+    )
+    val shape = right(RouteShape.from(shapeId, version.id, Vector(shapePoint)))
+    val validChunk = right(
+      ScheduleChunk.from(
+        Vector(
+          ScheduleRecord.AgencyValue(agency),
+          ScheduleRecord.OperatorValue(operator),
+          ScheduleRecord.RouteValue(route),
+          ScheduleRecord.StopAreaValue(area),
+          ScheduleRecord.StopValue(stop),
+          ScheduleRecord.TripValue(trip),
+          ScheduleRecord.CalendarValue(calendar),
+          ScheduleRecord.ShapeValue(shape)
+        )
+      )
+    )
+    val foreignAgency = right(
+      Agency.from(
+        right(AgencyId.from(foreignNamespace, "foreign-agency")),
+        None
+      )
+    )
+    val foreignStop = right(
+      Stop.from(
+        right(StopId.from(foreignNamespace, "foreign-stop")),
+        None,
+        None,
+        None,
+        None
+      )
+    )
+    val foreignCalendar = right(
+      ServiceCalendar.from(
+        right(ServiceId.from(foreignNamespace, "foreign-service")),
+        None,
+        Vector.empty
+      )
+    )
+    val priorVersion = scheduleVersion(datasetA, "prior-source-version")
+    val priorTrip = right(
+      Trip.from(
+        right(TripId.from(scheduleDatasetNamespace, "prior-trip")),
+        priorVersion.id,
+        routeId,
+        serviceId,
+        None,
+        None,
+        Some(shapeId),
+        Vector(stopTime),
+        Vector.empty
+      )
+    )
+    val priorShape = right(
+      RouteShape.from(shapeId, priorVersion.id, Vector(shapePoint))
+    )
+    val invalidChunks = Vector(
+      right(
+        ScheduleChunk.from(Vector(ScheduleRecord.AgencyValue(foreignAgency)))
+      ),
+      right(ScheduleChunk.from(Vector(ScheduleRecord.StopValue(foreignStop)))),
+      right(
+        ScheduleChunk.from(
+          Vector(ScheduleRecord.CalendarValue(foreignCalendar))
+        )
+      ),
+      right(ScheduleChunk.from(Vector(ScheduleRecord.TripValue(priorTrip)))),
+      right(ScheduleChunk.from(Vector(ScheduleRecord.ShapeValue(priorShape))))
+    )
+
+    for
+      valid <- consume(
+        makeAcquisition(
+          request,
+          version,
+          Stream.emit(Right(validChunk)).covary[IO]
+        )
+      )
+      invalid <- invalidChunks.traverse(chunk =>
+        consume(
+          makeAcquisition(
+            request,
+            version,
+            Stream.emit(Right(chunk)).covary[IO]
+          )
+        )
+      )
+    yield
+      assertEquals(valid, Right(8))
+      assert(invalid.forall(_.isLeft))
+  }
+
   test(
     "schedule acquisition streams bounded typed chunks and only completes on normal end"
   ) {
@@ -473,30 +921,60 @@ final class ProviderSpiSuite extends CatsEffectSuite:
     val version = scheduleVersion(datasetA)
     val agency = right(
       Agency.from(
-        right(AgencyId.from(namespace, "agency-1")),
+        right(AgencyId.from(scheduleDatasetNamespace, "agency-1")),
         Some("Synthetic agency")
       )
     )
     val chunk =
       right(ScheduleChunk.from(Vector(ScheduleRecord.AgencyValue(agency))))
+    val foreignAgency = right(
+      Agency.from(
+        right(AgencyId.from(SourceNamespace.forDataset(datasetM), "foreign")),
+        None
+      )
+    )
+    val foreignChunk = right(
+      ScheduleChunk.from(Vector(ScheduleRecord.AgencyValue(foreignAgency)))
+    )
     val successfulAcquisition = makeAcquisition(
       request,
       version,
       Stream.emit(Right(chunk)).covary[IO]
     )
-    val failure = ProviderError.Unavailable(providerId, positionFeed.id)
-    val failedAcquisition = makeAcquisition(
-      request,
-      version,
-      Stream.emits(Vector(Right(chunk), Left(failure))).covary[IO]
-    )
+    val failure = ProviderError.Unavailable(providerId, scheduleFeed.id)
 
     for
+      afterInvalid <- Ref.of[IO, Int](0)
+      afterTypedFailure <- Ref.of[IO, Int](0)
+      invalidSequence =
+        Stream.emit(Right(chunk)).covary[IO] ++
+          Stream.emit(Right(foreignChunk)).covary[IO] ++
+          Stream
+            .eval(afterInvalid.update(_ + 1))
+            .as(
+              Right(chunk): Either[ProviderError, ScheduleChunk]
+            )
+      failedSequence =
+        Stream.emit(Right(chunk)).covary[IO] ++
+          Stream.emit(Left(failure)).covary[IO] ++
+          Stream
+            .eval(afterTypedFailure.update(_ + 1))
+            .as(
+              Right(chunk): Either[ProviderError, ScheduleChunk]
+            )
+      invalidAcquisition = makeAcquisition(request, version, invalidSequence)
+      failedAcquisition = makeAcquisition(request, version, failedSequence)
       completed <- consume(successfulAcquisition)
       failed <- consume(failedAcquisition)
+      invalid <- consume(invalidAcquisition)
+      laterChunksEvaluated <- afterInvalid.get
+      afterFailureEvaluated <- afterTypedFailure.get
     yield
       assertEquals(completed, Right(1))
       assertEquals(failed, Left(failure))
+      assert(invalid.isLeft)
+      assertEquals(laterChunksEvaluated, 0)
+      assertEquals(afterFailureEvaluated, 0)
       assert(
         ScheduleChunk
           .from(
@@ -519,6 +997,50 @@ final class ProviderSpiSuite extends CatsEffectSuite:
       started <- Deferred[IO, Unit]
       request = scheduleRequest()
       version = scheduleVersion(datasetA)
+      agency = right(
+        Agency.from(
+          right(AgencyId.from(scheduleDatasetNamespace, "resource-agency")),
+          None
+        )
+      )
+      chunk = right(
+        ScheduleChunk.from(Vector(ScheduleRecord.AgencyValue(agency)))
+      )
+      cleanAcquisition = makeAcquisition(
+        request,
+        version,
+        Stream.emit(Right(chunk)).covary[IO]
+      )
+      cleanProvider = new FixtureProvider(
+        metadata(Vector(scheduleFeed)),
+        _ =>
+          Resource.make(IO.pure(Right(cleanAcquisition)))(_ =>
+            releases.update(_ + 1)
+          )
+      )
+      clean <- cleanProvider.fetchSchedule(request).use {
+        case Left(error)  => IO.pure(Left(error))
+        case Right(value) => consume(value)
+      }
+      afterClean <- releases.get
+      typedError = ProviderError.Unavailable(providerId, scheduleFeed.id)
+      typedErrorAcquisition = makeAcquisition(
+        request,
+        version,
+        Stream.emit(Left(typedError)).covary[IO]
+      )
+      typedErrorProvider = new FixtureProvider(
+        metadata(Vector(scheduleFeed)),
+        _ =>
+          Resource.make(IO.pure(Right(typedErrorAcquisition)))(_ =>
+            releases.update(_ + 1)
+          )
+      )
+      typed <- typedErrorProvider.fetchSchedule(request).use {
+        case Left(error)  => IO.pure(Left(error))
+        case Right(value) => consume(value)
+      }
+      afterTypedError <- releases.get
       failingStream = Stream.raiseError[IO](
         new IllegalStateException("test-only stream failure")
       )
@@ -562,7 +1084,11 @@ final class ProviderSpiSuite extends CatsEffectSuite:
       _ <- fiber.cancel
       afterCancellation <- releases.get
     yield
+      assertEquals(clean, Right(1))
+      assertEquals(afterClean, 1)
+      assertEquals(typed, Left(typedError))
+      assertEquals(afterTypedError, 2)
       assert(failed.isLeft)
-      assertEquals(afterFailure, 1)
-      assertEquals(afterCancellation, 2)
+      assertEquals(afterFailure, 3)
+      assertEquals(afterCancellation, 4)
   }

@@ -4,55 +4,57 @@ import java.time.Instant
 import toolycity.domain.*
 
 final class RealtimeFeedScope private (
-    val providerId: ProviderId,
-    val feedId: FeedId,
-    val datasetId: DatasetId,
-    val identityNamespace: SourceNamespace,
-    val capability: TransitCapability
-)
+    val sourceScope: AuthorizedSourceScope
+):
+  def providerId: ProviderId = sourceScope.providerId
+  def feedId: FeedId = sourceScope.feedId
+  def datasetId: DatasetId = sourceScope.datasetId
+  def identityNamespace: SourceNamespace = sourceScope.identityNamespace
+  def capability: TransitCapability = sourceScope.capability
 
 object RealtimeFeedScope:
   def from(
-      providerId: ProviderId,
+      metadata: ProviderMetadata,
       feedId: FeedId,
       datasetId: DatasetId,
       identityNamespace: SourceNamespace,
-      capability: TransitCapability
+      capability: TransitCapability,
+      region: Option[RegionId] = None,
+      network: Option[NetworkId] = None,
+      mode: Option[TransportMode] = None
   ): Either[DomainError, RealtimeFeedScope] =
-    if feedId == null || datasetId == null ||
-      identityNamespace == null || capability == null
-    then Left(InconsistentReference("realtime request fields"))
-    else if feedId.providerId != providerId || datasetId.providerId != providerId ||
-      identityNamespace.providerId != providerId
-    then Left(InconsistentReference("realtime request provider scope"))
+    if metadata == null then
+      Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
     else
-      Right(
-        new RealtimeFeedScope(
-          providerId,
+      metadata
+        .admitSourceScope(
           feedId,
           datasetId,
           identityNamespace,
-          capability
+          capability,
+          region,
+          network,
+          mode
         )
-      )
+        .map(new RealtimeFeedScope(_))
 
 sealed trait RealtimeRequest:
   def scope: RealtimeFeedScope
   def receivedAt: Instant
 
-final class VehiclePositionsRequest private (
+final class VehicleObservationsRequest private (
     val scope: RealtimeFeedScope,
     val receivedAt: Instant
 ) extends RealtimeRequest
 
-object VehiclePositionsRequest:
+object VehicleObservationsRequest:
   def from(
       scope: RealtimeFeedScope,
       receivedAt: Instant
-  ): Either[DomainError, VehiclePositionsRequest] =
+  ): Either[DomainError, VehicleObservationsRequest] =
     RealtimeRequest
       .validate(scope, receivedAt, TransitCapability.VehiclePositions)
-      .map(_ => new VehiclePositionsRequest(scope, receivedAt))
+      .map(_ => new VehicleObservationsRequest(scope, receivedAt))
 
 final class TripUpdatesRequest private (
     val scope: RealtimeFeedScope,

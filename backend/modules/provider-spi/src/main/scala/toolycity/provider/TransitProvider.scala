@@ -16,9 +16,9 @@ trait TransitProvider[F[_]]:
       request: ScheduleRequest
   ): Resource[F, Either[ProviderError, ScheduleAcquisition[F]]]
 
-  def fetchVehiclePositions(
-      request: VehiclePositionsRequest
-  ): F[Either[ProviderError, FeedSnapshot[PositionedVehicleObservation]]]
+  def fetchVehicleObservations(
+      request: VehicleObservationsRequest
+  ): F[Either[ProviderError, FeedSnapshot[VehicleObservation]]]
 
   def fetchTripUpdates(
       request: TripUpdatesRequest
