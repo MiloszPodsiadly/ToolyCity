@@ -176,6 +176,27 @@ object ShapeDistance:
       Left(InvalidSpatialValue("shape distance", SpatialValueProblem.Negative))
     else Right(new ShapeDistance(value, unit))
 
+final class NearbyRadius private (val metres: Double):
+  override def equals(other: Any): Boolean =
+    other match
+      case that: NearbyRadius =>
+        java.lang.Double.compare(metres, that.metres) == 0
+      case _ => false
+
+  override def hashCode(): Int = java.lang.Double.hashCode(metres)
+
+object NearbyRadius:
+  val maximumMetres: Double = 50000.0
+
+  def fromMetres(value: Double): Either[DomainError, NearbyRadius] =
+    if !java.lang.Double.isFinite(value) then
+      Left(InvalidSpatialValue("nearby radius", SpatialValueProblem.NotFinite))
+    else if value < 0.0 then
+      Left(InvalidSpatialValue("nearby radius", SpatialValueProblem.Negative))
+    else if value > maximumMetres then
+      Left(InvalidSpatialValue("nearby radius", SpatialValueProblem.OutOfRange))
+    else Right(new NearbyRadius(value))
+
 final class BoundingBox private (
     val south: Latitude,
     val west: Longitude,

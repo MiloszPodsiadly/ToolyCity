@@ -160,7 +160,8 @@ final class RealtimeSuite extends FunSuite:
         None,
         None,
         Vector(firstStopTime, repeatedStopTime, finalStopTime),
-        Vector.empty
+        Vector.empty,
+        Some(ZoneId.of("UTC"))
       )
     )
 
@@ -569,6 +570,14 @@ final class RealtimeSuite extends FunSuite:
         utc
       )
     )
+    val wrongZoneEvidence = ScheduledStopOccurrence.fromWithTimezoneEvidence(
+      resolvedTripReference,
+      staticTrip,
+      stopReference,
+      ScheduledEventKind.Arrival,
+      ZoneId.of("Europe/Warsaw")
+    )
+    assert(wrongZoneEvidence.isLeft)
     val departureOccurrence = right(
       ScheduledStopOccurrence.from(
         resolvedTripReference,
@@ -651,7 +660,8 @@ final class RealtimeSuite extends FunSuite:
         None,
         None,
         staticTrip.stopTimes,
-        Vector.empty
+        Vector.empty,
+        Some(utc)
       )
     )
     val wrongTripReference = resolveTrip(wrongTrip)
@@ -687,7 +697,8 @@ final class RealtimeSuite extends FunSuite:
         None,
         None,
         staticTrip.stopTimes,
-        Vector.empty
+        Vector.empty,
+        Some(utc)
       )
     )
     val otherVersionReference = resolveTrip(otherVersionTrip)
@@ -719,7 +730,8 @@ final class RealtimeSuite extends FunSuite:
         None,
         None,
         Vector(missingDepartureTime),
-        Vector.empty
+        Vector.empty,
+        Some(utc)
       )
     )
     val missingDepartureReference = resolveTrip(missingDepartureTrip)
@@ -1010,7 +1022,8 @@ final class RealtimeSuite extends FunSuite:
             )
           )
         ),
-        Vector(exactWindow)
+        Vector(exactWindow),
+        Some(zone)
       )
     )
     val exactReference = resolveTrip(
@@ -1109,7 +1122,8 @@ final class RealtimeSuite extends FunSuite:
               FrequencySemantics.ExactHeadwaySchedule
             )
           )
-        )
+        ),
+        Some(zone)
       )
     )
     val overnightReference = resolveTrip(
@@ -1148,7 +1162,8 @@ final class RealtimeSuite extends FunSuite:
         None,
         None,
         exactTrip.stopTimes,
-        Vector(headwayWindow)
+        Vector(headwayWindow),
+        Some(zone)
       )
     )
     val headwayReference = resolveTrip(
