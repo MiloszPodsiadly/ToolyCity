@@ -1,23 +1,34 @@
 #!/usr/bin/env python3
-"""Measure allocated bytes for the selected local Compose project."""
+"""Collect a bounded physical-storage snapshot for one local Compose project."""
 
 import argparse
+from collections import defaultdict
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
+import stat
 import subprocess
+import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
 LONG_MAX = (1 << 63) - 1
-SCHEMA = "toolycity.storage-usage.v1"
-VOLUMES = {
-    "postgres_volume": ("postgres", "/var/lib/postgresql"),
-    "kafka_volume": ("kafka", "/var/lib/kafka/data"),
-}
-LOG_SERVICES = ("postgres", "kafka", "redis", "backend", "migrate")
-EXPECTED_SOURCES = tuple(VOLUMES) + tuple(f"{name}_logs" for name in LOG_SERVICES)
+MAX_SNAPSHOT_BYTES = 64 * 1024
+MAX_SOURCES = 128
+MAX_BIND_ENTRIES = 50_000
+MAX_BIND_SCAN_SECONDS = 15
+SCHEMA = "toolycity.storage-usage.v2"
+SCHEMA_VERSION = 2
+KNOWN_CONFIGURATION_BIND = (
+    "postgres",
+    "/docker-entrypoint-initdb.d/20-toolycity-roles.sh",
+    ROOT / "infrastructure/docker/postgres/20-toolycity-roles.sh",
+)
 
 
 class SourceUnavailable(Exception):
@@ -40,31 +51,203 @@ def command(*args, input_text=None, timeout=15):
     ).stdout.strip()
 
 
-def allocated_directory(compose, service, directory):
-    result = command(*compose, "exec", "-T", service, "du", "-skx", directory)
+def digest(value):
+    return hashlib.sha256(value.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+
+
+def service_token(service):
+    token = re.sub(r"[^a-z0-9]+", "_", service.lower()).strip("_")
+    if not token:
+        raise InvalidMeasurement("Compose contains an invalid service name")
+    return token[:40]
+
+
+def compose_configuration(compose):
     try:
-        kibibytes = int(result.split()[0])
+        config = json.loads(command(*compose, "config", "--format", "json"))
+    except (json.JSONDecodeError, subprocess.SubprocessError, OSError, ValueError) as error:
+        raise SourceUnavailable("Compose configuration is unavailable") from error
+    project = config.get("name")
+    services = config.get("services")
+    if (
+        not isinstance(project, str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", project)
+        or not isinstance(services, dict)
+        or not services
+        or len(services) > MAX_SOURCES // 2
+    ):
+        raise InvalidMeasurement("Compose project identity or inventory is invalid")
+    return config, project
+
+
+def inspect_containers(compose, project, services):
+    try:
+        identifiers = command(*compose, "ps", "-aq").split()
+        if not identifiers:
+            return []
+        inspected = json.loads(command("docker", "inspect", "--size", *identifiers))
+    except (json.JSONDecodeError, subprocess.SubprocessError, OSError, ValueError) as error:
+        raise SourceUnavailable("Compose containers are unavailable for inspection") from error
+    if not isinstance(inspected, list) or len(inspected) != len(identifiers):
+        raise InvalidMeasurement("Compose container inventory is inconsistent")
+
+    containers = []
+    seen = set()
+    for container in inspected:
+        identifier = container.get("Id")
+        config = container.get("Config") or {}
+        labels = config.get("Labels") or {}
+        service = labels.get("com.docker.compose.service")
+        container_project = labels.get("com.docker.compose.project")
+        if (
+            not isinstance(identifier, str)
+            or identifier in seen
+            or container_project != project
+            or service not in services
+        ):
+            raise InvalidMeasurement("Compose container identity is inconsistent")
+        seen.add(identifier)
+        containers.append(container)
+    return containers
+
+
+def resolved_volume_name(project, logical_name, definitions):
+    definition = definitions.get(logical_name) or {}
+    name = definition.get("name")
+    if isinstance(name, str) and name:
+        return name
+    if definition.get("external"):
+        return logical_name
+    return f"{project}_{logical_name}"
+
+
+def parse_size(value):
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"([0-9]+)([bBkKmMgG]?)", value.strip())
+    if not match:
+        return None
+    amount = int(match.group(1))
+    unit = match.group(2).lower()
+    multiplier = {"": 1, "b": 1, "k": 1024, "m": 1024**2, "g": 1024**3}[unit]
+    result = amount * multiplier
+    return result if result <= LONG_MAX else None
+
+
+def parse_tmpfs_entry(service, entry):
+    if isinstance(entry, dict):
+        target = entry.get("target")
+        options = entry.get("options") or {}
+        size = options.get("size") if isinstance(options, dict) else None
+    elif isinstance(entry, str):
+        target, separator, raw_options = entry.partition(":")
+        size = None
+        if separator:
+            for option in raw_options.split(","):
+                key, equals, value = option.partition("=")
+                if key == "size" and equals:
+                    size = value
+    else:
+        return None
+    if not isinstance(target, str) or not target.startswith("/"):
+        return None
+    return {
+        "service": service,
+        "target": target,
+        "limit_bytes": parse_size(size),
+    }
+
+
+def is_known_configuration_bind(service, target, source, read_only):
+    known_service, known_target, known_source = KNOWN_CONFIGURATION_BIND
+    try:
+        same_source = Path(source).resolve() == known_source.resolve()
+    except (OSError, RuntimeError):
+        same_source = False
+    return (
+        service == known_service
+        and target == known_target
+        and read_only
+        and same_source
+    )
+
+
+def is_collector_storage_path(source):
+    try:
+        candidate = Path(source).resolve()
+        storage_root = (ROOT / ".local").resolve()
+        return candidate == storage_root or candidate.is_relative_to(storage_root)
+    except (OSError, RuntimeError):
+        return False
+
+
+def allocated_directory(container_id, directory):
+    result = command(
+        "docker", "exec", container_id, "du", "-sx", "--block-size=1", directory
+    )
+    try:
+        allocated_bytes = int(result.split()[0])
     except (IndexError, ValueError) as error:
-        raise InvalidMeasurement("du returned a malformed size") from error
-    if kibibytes < 0 or kibibytes > LONG_MAX // 1024:
+        raise InvalidMeasurement("directory size is malformed") from error
+    if allocated_bytes < 0 or allocated_bytes > LONG_MAX:
         raise InvalidMeasurement("directory size is outside the supported range")
-    return kibibytes * 1024
+    return allocated_bytes
 
 
-def container_ids(compose, service):
-    result = command(*compose, "ps", "-aq", service)
-    identifiers = result.split()
-    if not identifiers:
-        raise SourceUnavailable("no service container is available")
-    return identifiers
+def allocated_bind_path(path, seen):
+    path = Path(path)
+    if not path.exists():
+        raise SourceUnavailable("a persistent bind mount is inaccessible")
+
+    total = 0
+    pending = [path]
+    visited_directories = set()
+    entries = 0
+    started = time.monotonic()
+    while pending:
+        entries += 1
+        if entries > MAX_BIND_ENTRIES or time.monotonic() - started > MAX_BIND_SCAN_SECONDS:
+            raise SourceUnavailable("bind mount scan exceeded its bounded scope")
+        current = pending.pop()
+        try:
+            details = os.lstat(current)
+        except OSError as error:
+            raise SourceUnavailable("a persistent bind mount is inaccessible") from error
+        if not hasattr(details, "st_blocks"):
+            raise SourceUnavailable("the host does not expose allocated file blocks")
+        identity = (details.st_dev, details.st_ino)
+        if details.st_ino and identity in seen:
+            continue
+        if details.st_ino:
+            seen.add(identity)
+        if details.st_blocks < 0 or details.st_blocks > LONG_MAX // 512:
+            raise InvalidMeasurement("bind mount size is outside the supported range")
+        total += details.st_blocks * 512
+        if total > LONG_MAX:
+            raise InvalidMeasurement("bind mount total exceeds the supported range")
+
+        if os.path.isdir(current) and not os.path.islink(current):
+            if identity in visited_directories:
+                continue
+            visited_directories.add(identity)
+            try:
+                with os.scandir(current) as entries:
+                    pending.extend(Path(entry.path) for entry in entries)
+            except OSError as error:
+                raise SourceUnavailable("a persistent bind mount is inaccessible") from error
+    return total
 
 
 def allocated_log_path(path, seen):
-    if not path.is_file():
+    if not path or not Path(path).is_file():
         raise SourceUnavailable("engine log path is inaccessible")
 
     total = 0
-    candidates = (path, *sorted(path.parent.glob(f"{path.name}.*")))
+    log_path = Path(path)
+    rotated = sorted(log_path.parent.glob(f"{log_path.name}.*"))
+    if len(rotated) > 32:
+        raise SourceUnavailable("engine log rotation exceeds the measured bound")
+    candidates = (log_path, *rotated)
     for candidate in candidates:
         try:
             details = candidate.stat()
@@ -88,30 +271,390 @@ def allocated_log_path(path, seen):
     return total
 
 
-def allocated_logs(compose, service):
-    seen = set()
+def allocated_logs(containers, seen):
+    if not containers:
+        raise SourceUnavailable("no service container is available")
     total = 0
-    for container in container_ids(compose, service):
-        raw_path = command("docker", "inspect", "--format", "{{.LogPath}}", container)
-        if not raw_path:
-            raise SourceUnavailable("the engine did not report a log path")
-        total += allocated_log_path(Path(raw_path), seen)
+    for container in containers:
+        total += allocated_log_path(container.get("LogPath"), seen)
         if total > LONG_MAX:
             raise InvalidMeasurement("service logs exceed the supported range")
     return total
 
 
-def db_logical_bytes(compose):
-    return int(command(
-        *compose, "exec", "-T", "postgres", "sh", "-ec",
+def inspect_volume(name):
+    try:
+        result = json.loads(command("docker", "volume", "inspect", name))
+    except (json.JSONDecodeError, subprocess.SubprocessError, OSError, ValueError) as error:
+        raise SourceUnavailable("a persistent volume is unavailable for inspection") from error
+    if not isinstance(result, list) or len(result) != 1:
+        raise InvalidMeasurement("persistent volume inventory is inconsistent")
+    return result[0]
+
+
+def mount_source_id(kind, identity):
+    return f"{kind}_{digest(identity)}"
+
+
+def build_plan(compose, config, project, containers):
+    services = config["services"]
+    volume_definitions = config.get("volumes") or {}
+    by_service = defaultdict(list)
+    for container in containers:
+        service = container["Config"]["Labels"]["com.docker.compose.service"]
+        by_service[service].append(container)
+
+    expected = set()
+    readers = {}
+    issues = []
+    mount_inventory = {
+        "persistent": [],
+        "ram_backed": [],
+        "excluded": [],
+        "unexpected_persistent": [],
+    }
+    volume_access = defaultdict(list)
+    bind_paths = {}
+    configured_mounts = {}
+    volume_names = set()
+    seen_log_files = set()
+
+    for service, definition in services.items():
+        token = service_token(service)
+        for kind in ("logs", "writable"):
+            source = f"{kind}_{token}"
+            expected.add(source)
+            service_containers = by_service.get(service, [])
+            if kind == "logs":
+                readers[source] = lambda cs=service_containers, seen=seen_log_files: allocated_logs(
+                    cs, seen
+                )
+            else:
+                def layer_size(cs=service_containers):
+                    if not cs:
+                        raise SourceUnavailable("no service container is available")
+                    total = 0
+                    for container in cs:
+                        value = container.get("SizeRw")
+                        if not isinstance(value, int) or value < 0:
+                            raise SourceUnavailable("container writable layer size is unavailable")
+                        total += value
+                        if total > LONG_MAX:
+                            raise InvalidMeasurement("writable layer total exceeds the supported range")
+                    return total
+
+                readers[source] = layer_size
+
+        for mount in definition.get("volumes") or []:
+            if not isinstance(mount, dict):
+                issues.append("Compose contains an unclassified persistent mount")
+                continue
+            kind = mount.get("type")
+            source = mount.get("source", "")
+            target = mount.get("target", "")
+            if not isinstance(target, str) or not target.startswith("/"):
+                issues.append("Compose contains a mount without a valid target")
+                continue
+            configured_mounts[(service, target)] = mount
+            if kind == "volume":
+                if not isinstance(source, str) or not source:
+                    issues.append("Compose contains a volume without an identity")
+                    continue
+                name = resolved_volume_name(project, source, volume_definitions)
+                source_id = mount_source_id("volume", name)
+                expected.add(source_id)
+                volume_names.add(name)
+                mount_inventory["persistent"].append({
+                    "source": source_id,
+                    "kind": "volume",
+                    "service": service,
+                    "target": target,
+                })
+            elif kind == "bind":
+                host_source = mount.get("source")
+                if not isinstance(host_source, str) or not host_source:
+                    issues.append("Compose contains a bind mount without an identity")
+                    continue
+                read_only = bool(mount.get("read_only"))
+                if is_known_configuration_bind(service, target, host_source, read_only):
+                    mount_inventory["excluded"].append({
+                        "kind": "read_only_configuration",
+                        "service": service,
+                        "target": target,
+                    })
+                    continue
+                source_id = mount_source_id("bind", f"{service}\0{target}\0{host_source}")
+                expected.add(source_id)
+                if is_collector_storage_path(host_source):
+                    bind_paths[source_id] = host_source
+                else:
+                    issues.append("persistent bind mount is outside the collector storage scope")
+                mount_inventory["persistent"].append({
+                    "source": source_id,
+                    "kind": "bind",
+                    "service": service,
+                    "target": target,
+                })
+            else:
+                issues.append("Compose contains an unclassified persistent mount")
+
+        for entry in definition.get("tmpfs") or []:
+            parsed = parse_tmpfs_entry(service, entry)
+            if parsed is None:
+                issues.append("Compose contains an invalid tmpfs declaration")
+                continue
+            parsed["bounded"] = parsed["limit_bytes"] is not None
+            mount_inventory["ram_backed"].append(parsed)
+            if not parsed["bounded"]:
+                issues.append("Compose contains an unbounded tmpfs mount")
+
+    for container in containers:
+        service = container["Config"]["Labels"]["com.docker.compose.service"]
+        for mount in container.get("Mounts") or []:
+            target = mount.get("Destination")
+            kind = mount.get("Type")
+            if not isinstance(target, str):
+                issues.append("Container mount inventory is invalid")
+                continue
+            configured = configured_mounts.get((service, target))
+            if kind == "tmpfs":
+                if not any(
+                    item["service"] == service and item["target"] == target
+                    for item in mount_inventory["ram_backed"]
+                ):
+                    mount_inventory["ram_backed"].append({
+                        "service": service,
+                        "target": target,
+                        "limit_bytes": None,
+                        "bounded": False,
+                    })
+                    issues.append("Container has a tmpfs without a bounded Compose declaration")
+            elif kind == "volume":
+                name = mount.get("Name")
+                if not isinstance(name, str) or not name:
+                    issues.append("Container has a persistent volume without an identity")
+                    continue
+                source_id = mount_source_id("volume", name)
+                expected.add(source_id)
+                volume_names.add(name)
+                volume_access[name].append((container, target, service))
+                if configured is None:
+                    unexpected_mount = {
+                        "source": source_id,
+                        "kind": "image_declared_volume",
+                        "service": service,
+                        "target": target,
+                    }
+                    mount_inventory["persistent"].append(unexpected_mount)
+                    mount_inventory["unexpected_persistent"].append(unexpected_mount)
+            elif kind == "bind":
+                host_source = mount.get("Source")
+                if not isinstance(host_source, str) or not host_source:
+                    issues.append("Container has a bind mount without an identity")
+                    continue
+                read_only = not bool(mount.get("RW", True))
+                if is_known_configuration_bind(service, target, host_source, read_only):
+                    continue
+                source_id = mount_source_id("bind", f"{service}\0{target}\0{host_source}")
+                expected.add(source_id)
+                if is_collector_storage_path(host_source):
+                    bind_paths[source_id] = host_source
+                else:
+                    issues.append("persistent bind mount is outside the collector storage scope")
+                if configured is None:
+                    unexpected_mount = {
+                        "source": source_id,
+                        "kind": "container_bind",
+                        "service": service,
+                        "target": target,
+                    }
+                    mount_inventory["persistent"].append(unexpected_mount)
+                    mount_inventory["unexpected_persistent"].append(unexpected_mount)
+            elif kind not in (None, "tmpfs"):
+                issues.append("Container has an unclassified persistent mount")
+
+    try:
+        project_volumes = command(
+            "docker", "volume", "ls", "-q", "--filter",
+            f"label=com.docker.compose.project={project}",
+        ).split()
+        volume_names.update(project_volumes)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        issues.append("Project volume inventory is unavailable")
+
+    volume_details = {}
+    for name in sorted(volume_names):
+        source_id = mount_source_id("volume", name)
+        expected.add(source_id)
+        try:
+            details = inspect_volume(name)
+            labels = details.get("Labels") or {}
+            owner = labels.get("com.docker.compose.project")
+            if owner and owner != project:
+                raise InvalidMeasurement("volume project identity is inconsistent")
+            volume_details[name] = details
+            if not any(item["source"] == source_id for item in mount_inventory["persistent"]):
+                mount_inventory["persistent"].append({
+                    "source": source_id,
+                    "kind": "orphan_volume",
+                    "service": "",
+                    "target": "",
+                })
+                mount_inventory["unexpected_persistent"].append({
+                    "source": source_id,
+                    "kind": "orphan_volume",
+                    "service": "",
+                    "target": "",
+                })
+        except SourceUnavailable:
+            volume_details[name] = None
+            issues.append("A project volume could not be inspected")
+
+    for name in sorted(volume_names):
+        source_id = mount_source_id("volume", name)
+        accesses = volume_access.get(name, [])
+        running = [
+            access for access in accesses
+            if (access[0].get("State") or {}).get("Running") is True
+        ]
+        if running:
+            container, target, _service = running[0]
+            readers[source_id] = lambda cid=container["Id"], path=target: allocated_directory(
+                cid, path
+            )
+            continue
+        details = volume_details.get(name)
+        mountpoint = (details or {}).get("Mountpoint")
+        if mountpoint:
+            readers[source_id] = lambda path=mountpoint: allocated_bind_path(path, set())
+        else:
+            readers[source_id] = lambda: (_ for _ in ()).throw(
+                SourceUnavailable("persistent volume data is inaccessible")
+            )
+
+    bind_seen = set()
+    for source_id, path in bind_paths.items():
+        readers[source_id] = lambda path=path: allocated_bind_path(path, bind_seen)
+    for source_id in expected:
+        if source_id.startswith("bind_") and source_id not in bind_paths:
+            readers[source_id] = lambda: (_ for _ in ()).throw(
+                SourceUnavailable("persistent bind mount is outside the collector storage scope")
+            )
+
+    if issues:
+        readers["compose_inventory"] = lambda: (_ for _ in ()).throw(
+            SourceUnavailable("Compose mount inventory is incomplete")
+        )
+    expected = tuple(sorted(expected))
+    if not expected or len(expected) > MAX_SOURCES:
+        raise InvalidMeasurement("Compose storage inventory exceeds supported bounds")
+    return (
+        expected,
+        readers,
+        mount_inventory,
+        sorted(set(issues)),
+        sorted(volume_names),
+        by_service,
+        volume_access,
+    )
+
+
+def available_space(volume_names, volume_access):
+    by_filesystem = {}
+    covered_volumes = 0
+    errors = {}
+    for name in sorted(volume_names):
+        accesses = [
+            access for access in volume_access.get(name, [])
+            if (access[0].get("State") or {}).get("Running") is True
+        ]
+        if not accesses:
+            errors[mount_source_id("volume", name)] = "no running volume owner"
+            continue
+        container, target, _service = accesses[0]
+        try:
+            output = command(
+                "docker", "exec", container["Id"], "df", "-P", "-B1", target
+            )
+            lines = output.splitlines()
+            fields = lines[-1].split()
+            if len(fields) < 6:
+                raise InvalidMeasurement("filesystem availability output is malformed")
+            available = int(fields[3])
+            if available < 0 or available > LONG_MAX:
+                raise InvalidMeasurement("available filesystem bytes are outside the supported range")
+            filesystem_id = fields[0]
+            existing = by_filesystem.get(filesystem_id)
+            by_filesystem[filesystem_id] = available if existing is None else min(existing, available)
+            covered_volumes += 1
+        except InvalidMeasurement as error:
+            errors[mount_source_id("volume", name)] = str(error)
+        except (IndexError, ValueError, subprocess.SubprocessError, OSError, SourceUnavailable):
+            errors[mount_source_id("volume", name)] = "filesystem availability is unavailable"
+
+    expected = len(volume_names)
+    if covered_volumes == 0:
+        status = "unavailable"
+        available = None
+    elif covered_volumes < expected:
+        status = "partial"
+        available = min(by_filesystem.values())
+    else:
+        status = "available"
+        available = min(by_filesystem.values())
+    return {
+        "status": status,
+        "bytes": available,
+        "covered_volumes": covered_volumes,
+        "expected_volumes": expected,
+        "unavailable_sources": errors,
+    }
+
+
+def query_database_number(container, sql):
+    script = (
         'psql -XAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
-        "-c 'SELECT pg_database_size(current_database())'",
-    ))
+        f"-c {shlex.quote(sql)}"
+    )
+    result = command("docker", "exec", container["Id"], "sh", "-ec", script)
+    try:
+        value = int(result)
+    except ValueError as error:
+        raise InvalidMeasurement("database diagnostic is malformed") from error
+    if value < 0 or value > LONG_MAX:
+        raise InvalidMeasurement("database diagnostic is outside the supported range")
+    return value
 
 
-def redis_memory_bytes(compose):
+def postgres_wal_bytes(container):
+    script = 'psql -XAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SHOW data_directory"'
+    data_directory = command("docker", "exec", container["Id"], "sh", "-ec", script)
+    if not data_directory.startswith("/var/lib/postgresql/") or "\n" in data_directory:
+        raise InvalidMeasurement("PostgreSQL data directory is outside the measured volume")
+    return allocated_directory(container["Id"], f"{data_directory}/pg_wal")
+
+
+def postgres_temp_bytes(container):
+    script = (
+        "find /var/lib/postgresql -type f -path '*/pgsql_tmp/*' "
+        "-exec du -sx --block-size=1 {} +"
+    )
+    output = command("docker", "exec", container["Id"], "sh", "-ec", script)
+    total = 0
+    for line in output.splitlines():
+        try:
+            allocated_bytes = int(line.split()[0])
+        except (IndexError, ValueError) as error:
+            raise InvalidMeasurement("PostgreSQL temporary-file diagnostic is malformed") from error
+        total += allocated_bytes
+        if allocated_bytes < 0 or total > LONG_MAX:
+            raise InvalidMeasurement("PostgreSQL temporary-file diagnostic exceeds the supported range")
+    return total
+
+
+def redis_memory_bytes(container):
     result = command(
-        *compose, "exec", "-T", "redis", "sh", "-ec",
+        "docker", "exec", container["Id"], "sh", "-ec",
         'REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli INFO memory',
     )
     return next(
@@ -145,12 +688,23 @@ def measure(readers):
                 str(error) if isinstance(error, SourceUnavailable)
                 else type(error).__name__
             )
-
     return measured, unavailable, invalid
 
 
-def measurement(readers):
+def measurement(
+    readers, expected_sources, project_name, storage_identity,
+    inventory_issues, source_services=None,
+):
     measured, unavailable, invalid = measure(readers)
+    expected = set(expected_sources)
+    unexpected = (
+        set(measured) | set(unavailable) | set(invalid)
+    ) - expected - {"compose_inventory"}
+    if unexpected:
+        invalid["compose_inventory"] = "measurement sources do not match the project inventory"
+    if inventory_issues:
+        unavailable["compose_inventory"] = "persistent mount inventory is incomplete"
+
     total = sum(measured.values()) if measured else None
     if total is not None and total > LONG_MAX:
         invalid["observed_allocated_bytes"] = "sum exceeds the supported range"
@@ -158,31 +712,306 @@ def measurement(readers):
 
     if invalid:
         completeness = "invalid"
-    elif len(measured) == len(EXPECTED_SOURCES) and not unavailable:
+    elif len(measured) == len(expected) and not unavailable:
         completeness = "complete"
     elif measured:
         completeness = "partial"
     else:
         completeness = "unavailable"
 
+    by_service = {}
+    for source, services in (source_services or {}).items():
+        if source not in measured:
+            continue
+        for service in services:
+            current = by_service.get(service, 0) + measured[source]
+            if current > LONG_MAX:
+                invalid["observed_allocated_bytes"] = "service allocation exceeds the supported range"
+                completeness = "invalid"
+                by_service = {}
+                break
+            by_service[service] = current
+        if invalid:
+            break
+
     return {
         "schema": SCHEMA,
-        "sampled_at_utc": datetime.now(timezone.utc).isoformat(),
+        "schema_version": SCHEMA_VERSION,
+        "sampled_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "project_name": project_name,
+        "storage_identity": storage_identity,
+        "host_wide_vhdx": {
+            "status": "unavailable",
+            "bytes": None,
+            "reason": "host-wide Docker Desktop storage is outside project scope",
+        },
         "completeness": completeness,
+        "expected_sources": sorted(expected),
+        "coverage": {
+            "status": completeness,
+            "measured_sources": len(measured),
+            "expected_sources": len(expected),
+            "inventory_status": "partial" if inventory_issues else "complete",
+        },
         "observed_allocated_bytes": total,
-        "allocated_bytes": measured,
-        "unavailable_sources": unavailable,
-        "invalid_sources": invalid,
+        "allocated_bytes": dict(sorted(measured.items())),
+        "allocated_bytes_by_service": dict(sorted(by_service.items())),
+        "unavailable_sources": dict(sorted(unavailable.items())),
+        "invalid_sources": dict(sorted(invalid.items())),
     }
 
 
-def diagnostics(compose):
-    readers = {
-        "postgres_database_logical": lambda: db_logical_bytes(compose),
-        "redis_memory": lambda: redis_memory_bytes(compose),
+def diagnostics(by_service):
+    measured = {}
+    unavailable = {}
+    invalid = {}
+
+    postgres = by_service.get("postgres", [])
+    if len(postgres) != 1 or (postgres[0].get("State") or {}).get("Running") is not True:
+        postgres_readers = {}
+        for name in (
+            "postgres_database_logical",
+            "postgres_user_relation_bytes",
+            "postgres_wal_allocated",
+            "postgres_temp_allocated",
+        ):
+            postgres_readers[name] = lambda: (_ for _ in ()).throw(
+                SourceUnavailable("PostgreSQL diagnostics are unavailable")
+            )
+    else:
+        container = postgres[0]
+        postgres_readers = {
+            "postgres_database_logical": lambda: query_database_number(
+                container, "SELECT pg_database_size(current_database())"
+            ),
+            "postgres_user_relation_bytes": lambda: query_database_number(
+                container,
+                "SELECT COALESCE(sum(pg_total_relation_size(c.oid)), 0) "
+                "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE c.relkind IN ('r', 'm') "
+                "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+                "AND n.nspname !~ '^pg_toast'",
+            ),
+            "postgres_wal_allocated": lambda: postgres_wal_bytes(container),
+            "postgres_temp_allocated": lambda: postgres_temp_bytes(container),
+        }
+
+    tuple_estimates = {}
+    if len(postgres) == 1 and (postgres[0].get("State") or {}).get("Running") is True:
+        def read_relation_counts():
+            container = postgres[0]
+            script = (
+                'psql -XAt -F ":" -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+                "-c 'SELECT COALESCE(sum(n_live_tup), 0)::bigint, "
+                "COALESCE(sum(n_dead_tup), 0)::bigint FROM pg_stat_user_tables'"
+            )
+            fields = command("docker", "exec", container["Id"], "sh", "-ec", script).split(":")
+            if len(fields) != 2:
+                raise InvalidMeasurement("PostgreSQL tuple estimate is malformed")
+            live, dead = (int(value) for value in fields)
+            if min(live, dead) < 0 or max(live, dead) > LONG_MAX:
+                raise InvalidMeasurement("PostgreSQL tuple estimate is outside the supported range")
+            return live, dead
+
+        try:
+            live, dead = read_relation_counts()
+            tuple_estimates["postgres_live_tuple_count"] = live
+            tuple_estimates["postgres_dead_tuple_count"] = dead
+        except InvalidMeasurement as error:
+            invalid["postgres_tuple_estimates"] = str(error)
+        except (OSError, ValueError, subprocess.SubprocessError, SourceUnavailable):
+            unavailable["postgres_tuple_estimates"] = "PostgreSQL tuple estimates are unavailable"
+    else:
+        unavailable["postgres_tuple_estimates"] = "PostgreSQL tuple estimates are unavailable"
+
+    values, missing, rejected = measure(postgres_readers)
+    measured.update(values)
+    unavailable.update(missing)
+    invalid.update(rejected)
+    redis = by_service.get("redis", [])
+    if len(redis) == 1 and (redis[0].get("State") or {}).get("Running") is True:
+        redis_values, redis_missing, redis_invalid = measure({
+            "redis_used_memory_diagnostic": lambda: redis_memory_bytes(redis[0])
+        })
+        measured.update(redis_values)
+        unavailable.update(redis_missing)
+        invalid.update(redis_invalid)
+    else:
+        unavailable["redis_used_memory_diagnostic"] = "Redis memory diagnostic is unavailable"
+
+    return {
+        "bytes": dict(sorted(measured.items())),
+        "unavailable": dict(sorted(unavailable.items())),
+        "invalid": dict(sorted(invalid.items())),
+        "estimates": {
+            "postgres_live_tuple_count": tuple_estimates.get("postgres_live_tuple_count"),
+            "postgres_dead_tuple_count": tuple_estimates.get("postgres_dead_tuple_count"),
+            "postgres_dead_tuple_percent": (
+                round(
+                    tuple_estimates["postgres_dead_tuple_count"] * 100.0 /
+                    max(
+                        tuple_estimates["postgres_live_tuple_count"] +
+                        tuple_estimates["postgres_dead_tuple_count"],
+                        1,
+                    ),
+                    4,
+                )
+                if tuple_estimates
+                else None
+            ),
+            "postgres_dead_tuple_method": "pg_stat_user_tables estimate",
+        },
     }
-    measured, unavailable, invalid = measure(readers)
-    return measured, unavailable, invalid
+
+
+def relation_growth(diagnostics_result, snapshot_path, identity, sampled_at):
+    current = diagnostics_result["bytes"].get("postgres_user_relation_bytes")
+    result = {"status": "baseline", "method": "sample-to-sample relation size"}
+    if current is None:
+        return {"status": "unavailable", "method": result["method"]}
+    try:
+        snapshot_path = Path(snapshot_path)
+        details = snapshot_path.lstat()
+        if not stat.S_ISREG(details.st_mode) or details.st_size > MAX_SNAPSHOT_BYTES:
+            return result
+        previous = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        if (
+            previous.get("schema") != SCHEMA
+            or previous.get("storage_identity") != identity
+            or not isinstance(previous.get("sampled_at_utc"), str)
+        ):
+            return result
+        previous_time = datetime.fromisoformat(
+            previous["sampled_at_utc"].replace("Z", "+00:00")
+        )
+        current_time = datetime.fromisoformat(sampled_at.replace("Z", "+00:00"))
+        previous_size = previous.get("diagnostics", {}).get("bytes", {}).get(
+            "postgres_user_relation_bytes"
+        )
+        if (
+            not isinstance(previous_size, int)
+            or previous_size < 0
+            or previous_time.tzinfo is None
+            or current_time <= previous_time
+        ):
+            return result
+        seconds = int((current_time - previous_time).total_seconds())
+        if seconds <= 0 or seconds > 30 * 24 * 60 * 60:
+            return result
+        return {
+            "status": "measured",
+            "method": result["method"],
+            "previous_sampled_at_utc": previous["sampled_at_utc"],
+            "elapsed_seconds": seconds,
+            "previous_bytes": previous_size,
+            "current_bytes": current,
+            "delta_bytes": current - previous_size,
+        }
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        return result
+
+
+def docker_storage_identity(project, volume_names, containers, expected_sources):
+    try:
+        engine_id = command("docker", "info", "--format", "{{.ID}}", timeout=15)
+    except (subprocess.SubprocessError, OSError) as error:
+        raise SourceUnavailable("Docker storage identity is unavailable") from error
+    if not engine_id or len(engine_id) > 256:
+        raise SourceUnavailable("Docker storage identity is unavailable")
+    container_ids = [
+        container.get("Id", "") for container in containers
+    ]
+    values = [
+        engine_id,
+        project,
+        *sorted(volume_names),
+        *sorted(container_ids),
+        *sorted(expected_sources),
+    ]
+    return hashlib.sha256("\0".join(values).encode()).hexdigest()
+
+
+def resolve_backend_image(compose, config, project, by_service):
+    backend_config = config.get("services", {}).get("backend") or {}
+    configured_image = backend_config.get("image")
+    containers = by_service.get("backend", [])
+    if not isinstance(configured_image, str) or not configured_image or not containers:
+        raise SourceUnavailable("the configured backend container is unavailable")
+
+    for container in containers:
+        labels = (container.get("Config") or {}).get("Labels") or {}
+        if (
+            labels.get("com.docker.compose.project") != project
+            or labels.get("com.docker.compose.service") != "backend"
+            or (container.get("Config") or {}).get("Image") != configured_image
+        ):
+            raise InvalidMeasurement("backend container identity is inconsistent")
+
+    try:
+        image_ids = command(
+            "docker", "image", "inspect", "--format", "{{.Id}}", configured_image
+        ).splitlines()
+    except (subprocess.SubprocessError, OSError) as error:
+        raise SourceUnavailable("the configured backend image is unavailable locally") from error
+    if len(image_ids) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_ids[0]):
+        raise SourceUnavailable("the configured backend image is unavailable locally")
+    image_id = image_ids[0]
+    if any(container.get("Image") != image_id for container in containers):
+        raise InvalidMeasurement("the backend container image is stale")
+    return image_id
+
+
+def classify_with_image(image_id, result):
+    try:
+        classified = subprocess.run(
+            [
+                "docker", "run", "--pull=never", "--network", "none", "--rm", "-i",
+                image_id, "storage-status",
+            ],
+            cwd=ROOT,
+            timeout=30,
+            check=False,
+            text=True,
+            input=json.dumps(result, separators=(",", ":")),
+            capture_output=True,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SourceUnavailable("runtime image storage classification failed") from error
+    if classified.returncode != 0:
+        raise SourceUnavailable("runtime image storage classification failed")
+    output = classified.stdout.strip()
+    if not output or len(output) > 512:
+        raise InvalidMeasurement("runtime image storage classification is malformed")
+    return output
+
+
+def publish_snapshot(path, result):
+    payload = json.dumps(result, indent=2, allow_nan=False).encode("utf-8") + b"\n"
+    if len(payload) > MAX_SNAPSHOT_BYTES:
+        raise InvalidMeasurement("storage snapshot exceeds the supported size")
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(path.parent, 0o755)
+        with tempfile.NamedTemporaryFile(
+            mode="wb", prefix=".measurement-", suffix=".tmp",
+            dir=path.parent, delete=False,
+        ) as temporary:
+            temporary_name = temporary.name
+            if hasattr(os, "fchmod"):
+                os.fchmod(temporary.fileno(), 0o644)
+            temporary.write(payload)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_name, path)
+    except OSError as error:
+        try:
+            if "temporary_name" in locals():
+                os.unlink(temporary_name)
+        except OSError:
+            pass
+        raise SourceUnavailable("storage snapshot could not be published") from error
 
 
 def main():
@@ -190,9 +1019,14 @@ def main():
     parser.add_argument("--env-file", type=Path, default=ROOT / ".env")
     parser.add_argument("--project-name")
     parser.add_argument(
+        "--output", type=Path,
+        default=ROOT / ".local/storage/measurement.json",
+        help="atomic snapshot path mounted read-only in the backend",
+    )
+    parser.add_argument(
         "--classify",
         action="store_true",
-        help="classify the measurement with the Scala CLI in the application image",
+        help="classify the measurement with the image used by this Compose backend",
     )
     args = parser.parse_args()
 
@@ -204,40 +1038,62 @@ def main():
     if args.project_name:
         compose += ["--project-name", args.project_name]
 
-    readers = {
-        name: lambda service=service, directory=directory: allocated_directory(
-            compose, service, directory
-        )
-        for name, (service, directory) in VOLUMES.items()
-    }
-    readers.update({
-        f"{service}_logs": lambda service=service: allocated_logs(compose, service)
-        for service in LOG_SERVICES
-    })
+    try:
+        config, project = compose_configuration(compose)
+        if "name" not in config:
+            raise InvalidMeasurement("Compose project identity is missing")
+        try:
+            containers = inspect_containers(compose, project, config["services"])
+            inventory_failure = False
+        except SourceUnavailable:
+            containers = []
+            inventory_failure = True
 
-    result = measurement(readers)
-    diagnostic_bytes, diagnostic_unavailable, diagnostic_invalid = diagnostics(compose)
-    result["diagnostic_bytes"] = diagnostic_bytes
-    result["unavailable_diagnostics"] = diagnostic_unavailable
-    result["invalid_diagnostics"] = diagnostic_invalid
-
-    if args.classify:
-        classified = subprocess.run(
-            [
-                "docker", "run", "--rm", "-i",
-                f"{args.project_name or os.environ.get('COMPOSE_PROJECT_NAME') or ROOT.name.lower()}-app:local",
-                "storage-status",
-            ],
-            cwd=ROOT,
-            timeout=30,
-            check=False,
-            text=True,
-            input=json.dumps(result),
-            capture_output=True,
+        expected, readers, mounts, issues, volume_names, by_service, volume_access = build_plan(
+            compose, config, project, containers
         )
-        if classified.returncode != 0:
-            raise SystemExit("runtime image storage classification failed")
-        result["classification"] = classified.stdout.strip()
+        if inventory_failure:
+            issues.append("Compose containers could not be inspected")
+            readers["compose_inventory"] = lambda: (_ for _ in ()).throw(
+                SourceUnavailable("Compose container inventory is incomplete")
+            )
+        identity = docker_storage_identity(
+            project, volume_names, containers, expected
+        )
+        source_services = defaultdict(set)
+        for service in config["services"]:
+            token = service_token(service)
+            source_services[f"logs_{token}"].add("logs")
+            source_services[f"writable_{token}"].add(
+                service if service in {"postgres", "kafka", "redis"} else "logs"
+            )
+        for mount in mounts.get("persistent", []):
+            source = mount.get("source")
+            service = mount.get("service")
+            if source and service:
+                category = service if service in {"postgres", "kafka", "redis"} else "logs"
+                source_services[source].add(category)
+        result = measurement(
+            readers, expected, project, identity, issues,
+            {name: sorted(values) for name, values in source_services.items()},
+        )
+        result["mount_inventory"] = mounts
+        result["available_space"] = available_space(volume_names, volume_access)
+        result["diagnostics"] = diagnostics(by_service)
+        result["diagnostics"]["relation_growth"] = relation_growth(
+            result["diagnostics"], args.output, identity, result["sampled_at_utc"]
+        )
+
+        if args.classify:
+            image_id = resolve_backend_image(compose, config, project, by_service)
+            result["classification"] = classify_with_image(image_id, result)
+        publish_snapshot(args.output, result)
+    except InvalidMeasurement as error:
+        raise SystemExit(f"storage collection failed: {error}") from None
+    except SourceUnavailable as error:
+        raise SystemExit(f"storage collection failed: {error}") from None
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+        raise SystemExit(f"storage collection failed: {type(error).__name__}") from None
 
     print(json.dumps(result, indent=2))
 

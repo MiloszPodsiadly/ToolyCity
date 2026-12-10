@@ -1,11 +1,12 @@
 package toolycity
 
 import cats.effect.{IO, Resource}
-import java.sql.{Connection, SQLException}
+import java.sql.Connection
 import javax.sql.DataSource
 import munit.CatsEffectSuite
 import scala.concurrent.duration.*
 import scala.util.Using
+import toolycity.persistence.{PersistenceError, PersistenceFailureKind}
 
 class PostgresSuite extends CatsEffectSuite:
   override val munitIOTimeout = 90.seconds
@@ -18,7 +19,7 @@ class PostgresSuite extends CatsEffectSuite:
       val target = fixture.database.target
       val admin = target.dataSource(fixture.admin)
       Database
-        .resource(fixture.database)
+        .resource(fixture.database.copy(maxPoolSize = 1))
         .use { database =>
           for
             before <- database.ready
@@ -43,7 +44,7 @@ class PostgresSuite extends CatsEffectSuite:
             _ <- executeAsAdmin(admin, "CREATE EXTENSION postgis")
             first <- Database.migrate(target, fixture.migrator)
             second <- Database.migrate(target, fixture.migrator)
-            _ = assertEquals((first, second), (1, 0))
+            _ = assertEquals((first, second), (8, 0))
             after <- database.ready
             _ = assertEquals(after, true)
             _ <- database.transaction(checkPostgis)
@@ -125,6 +126,20 @@ class PostgresSuite extends CatsEffectSuite:
 
   private def checkTransactions(database: Database): IO[Unit] =
     for
+      _ <- database.transaction { connection =>
+        assert(!connection.getAutoCommit)
+        connection.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE)
+        connection.setReadOnly(true)
+        execute(connection, "SELECT 1")
+      }
+      _ <- database.transaction { connection =>
+        assert(!connection.getAutoCommit)
+        assert(!connection.isReadOnly)
+        assertEquals(
+          connection.getTransactionIsolation,
+          Connection.TRANSACTION_READ_COMMITTED
+        )
+      }
       _ <- database.transaction(
         execute(_, "INSERT INTO tc001_transaction_test.fixture VALUES (1)")
       )
@@ -200,5 +215,7 @@ class PostgresSuite extends CatsEffectSuite:
       expected: String
   ): Unit =
     result match
-      case Left(sql: SQLException) => assertEquals(sql.getSQLState, expected)
+      case Left(error: PersistenceError) =>
+        assertEquals(error.sqlState, Some(expected))
+        assertEquals(error.kind, PersistenceFailureKind.Authorization)
       case _ => fail("Expected PostgreSQL permission error")

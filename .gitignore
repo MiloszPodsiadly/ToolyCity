@@ -1,5 +1,6 @@
 /.idea/
 /.tools/
+/.local/
 /docs/
 .bsp/
 .metals/

@@ -1,0 +1,1904 @@
+package toolycity.persistence
+
+import cats.effect.{IO, Resource}
+import cats.syntax.all.*
+import java.security.MessageDigest
+import java.sql.{Connection, PreparedStatement, ResultSet, Types}
+import java.time.{DayOfWeek, LocalDate}
+import java.util.UUID
+import scala.util.Using
+import toolycity.domain.*
+
+enum ScheduleImportPhase:
+  case Staging
+  case Materializing
+  case Ready
+  case Failed
+
+final class ScheduleImportFailure(val code: String, message: String)
+    extends IllegalStateException(message)
+
+final case class ScheduleImportOwner(
+    providerId: ProviderId,
+    datasetId: DatasetId,
+    feedId: FeedId,
+    purpose: AdmissionPurpose
+)
+
+sealed trait ScheduleImportEntity
+
+object ScheduleImportEntity:
+  final case class AgencyValue(value: Agency) extends ScheduleImportEntity
+  final case class OperatorValue(value: Operator) extends ScheduleImportEntity
+  final case class RouteValue(value: Route) extends ScheduleImportEntity
+  final case class StopAreaValue(value: StopArea) extends ScheduleImportEntity
+  final case class StopValue(value: Stop) extends ScheduleImportEntity
+  final case class TripValue(value: Trip) extends ScheduleImportEntity
+  final case class CalendarValue(value: ServiceCalendar)
+      extends ScheduleImportEntity
+  final case class ShapeValue(value: RouteShape) extends ScheduleImportEntity
+
+final case class ScheduleImportRecord(
+    kind: String,
+    sourceId: String,
+    identity: Array[Byte],
+    approximateBytes: Long,
+    sqlRows: Int,
+    entity: ScheduleImportEntity,
+    children: Int,
+    sqlParameters: Int
+)
+
+final class ScheduleImportRepository private (
+    transactions: JdbcTransactionRunner,
+    schedules: ScheduleRepository
+):
+  def importOwnerLock(attemptId: UUID): Resource[IO, Boolean] =
+    transactions.advisoryLock(s"toolycity:schedule-import:$attemptId")
+
+  def begin(
+      attemptId: UUID,
+      owner: ScheduleImportOwner,
+      version: ScheduleVersion,
+      maxConcurrentAttempts: Int,
+      reservationId: UUID,
+      fenceEpoch: Long
+  ): IO[ScheduleImportPhase] =
+    transactions.transaction { connection =>
+      val existing = findAttempt(connection, attemptId)
+      existing match
+        case Some(
+              (
+                providerId,
+                datasetId,
+                requestedVersionId,
+                feedId,
+                purpose,
+                phase,
+                state
+              )
+            ) =>
+          if providerId != owner.providerId.value ||
+            datasetId != owner.datasetId.value ||
+            requestedVersionId != version.id.value ||
+            feedId != owner.feedId.value || purpose != encodePurpose(
+              owner.purpose
+            )
+          then
+            throw ScheduleImportFailure(
+              "content_conflict",
+              "attempt ownership conflicts"
+            )
+          decodePhase(phase, state)
+        case None =>
+          if version.datasetId != owner.datasetId ||
+            owner.providerId != owner.datasetId.providerId ||
+            owner.feedId.providerId != owner.providerId
+          then
+            throw ScheduleImportFailure(
+              "invalid_schedule",
+              "schedule owner is inconsistent"
+            )
+          validateVersionTimezone(connection, version)
+          ensureControlRow(connection, owner)
+          lockControl(connection, owner)
+          val activeAttempts = scalarLong(
+            connection,
+            """SELECT count(*) FROM toolycity.schedule_import_attempt
+              |WHERE provider_id = ? AND dataset_id = ? AND state = 'staging'""".stripMargin
+          ) { statement =>
+            statement.setString(1, owner.providerId.value)
+            statement.setString(2, owner.datasetId.value)
+          }
+          if maxConcurrentAttempts <= 0 || activeAttempts >= maxConcurrentAttempts
+          then
+            throw ScheduleImportFailure(
+              "limit_exceeded",
+              "concurrent schedule import limit reached"
+            )
+          StorageReservationGate.consume(
+            connection,
+            reservationId,
+            "schedule_import",
+            attemptId.toString,
+            fenceEpoch,
+            1L,
+            8192L
+          )
+          insertAttempt(connection, attemptId, owner, version)
+          schedules.putVersion(connection, version)
+          execute(
+            connection,
+            """UPDATE toolycity.schedule_import_attempt attempt
+              |SET time_zone_id = version.time_zone_id
+              |FROM toolycity.schedule_version version
+              |WHERE attempt.attempt_id = ? AND version.provider_id = attempt.provider_id
+              |AND version.dataset_id = attempt.dataset_id AND version.version_id = attempt.requested_version_id""".stripMargin
+          )(_.setObject(1, attemptId))
+          execute(
+            connection,
+            """UPDATE toolycity.schedule_version
+              |SET materializing_attempt_id = ?
+              |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?""".stripMargin
+          ) { statement =>
+            statement.setObject(1, attemptId)
+            statement.setString(2, owner.providerId.value)
+            statement.setString(3, owner.datasetId.value)
+            statement.setString(4, version.id.value)
+          }
+          ScheduleImportPhase.Staging
+    }
+
+  def append(
+      attemptId: UUID,
+      records: Vector[ScheduleImportRecord],
+      maxTotalRecords: Long,
+      maxTotalSqlRows: Long,
+      maxTotalBytes: Long,
+      reservationId: UUID,
+      fenceEpoch: Long
+  ): IO[Unit] =
+    if records == null || records.exists(_ == null) then
+      IO.raiseError(
+        ScheduleImportFailure(
+          "invalid_schedule",
+          "schedule import batch contains an invalid record"
+        )
+      )
+    else if maxTotalRecords <= 0L || maxTotalSqlRows <= 0L || maxTotalBytes <= 0L
+    then
+      IO.raiseError(
+        ScheduleImportFailure(
+          "limit_exceeded",
+          "schedule import totals must be positive"
+        )
+      )
+    else if records.isEmpty then IO.unit
+    else
+      transactions.transaction { connection =>
+        val owner =
+          lockAttempt(connection, attemptId, Set("staging"), Set("staging"))
+        lockControl(connection, owner)
+        records.foreach(validateRecordEnvelope)
+        val distinct = distinctRecords(records)
+        val versionId = requestVersionId(connection, attemptId)
+        distinct.foreach(record =>
+          validateOwnership(owner.datasetId, versionId, record.entity)
+        )
+        val added = distinct.filterNot(record =>
+          existingIdentity(connection, attemptId, record) match
+            case Some(value) if MessageDigest.isEqual(value, record.identity) =>
+              true
+            case Some(_) =>
+              throw ScheduleImportFailure(
+                "content_conflict",
+                "a source record changed during retry"
+              )
+            case None => false
+        )
+        val rows = added.flatMap(stageRows(attemptId, _))
+        val current = queryOne(
+          connection,
+          """SELECT record_count, sql_row_count, estimated_bytes
+          |FROM toolycity.schedule_import_attempt WHERE attempt_id = ?""".stripMargin
+        )(_.setObject(1, attemptId))(result =>
+          (result.getLong(1), result.getLong(2), result.getLong(3))
+        ).getOrElse(
+          throw ScheduleImportFailure(
+            "interrupted",
+            "schedule import attempt is unavailable"
+          )
+        )
+        val nextRecords = checkedAdd(current._1, added.size.toLong)
+        val nextRows = checkedAdd(current._2, rows.size.toLong)
+        val addedBytes = added.foldLeft(0L)((total, record) =>
+          checkedAdd(total, record.approximateBytes)
+        )
+        val nextBytes = checkedAdd(current._3, addedBytes)
+        if nextRecords > maxTotalRecords || nextRows > maxTotalSqlRows || nextBytes > maxTotalBytes
+        then
+          throw ScheduleImportFailure(
+            "limit_exceeded",
+            "schedule import exceeds its configured total limit"
+          )
+        if added.nonEmpty then
+          StorageReservationGate.consume(
+            connection,
+            reservationId,
+            "schedule_import",
+            attemptId.toString,
+            fenceEpoch,
+            Math.multiplyExact(rows.size.toLong, 2L),
+            Math.multiplyExact(addedBytes, 2L)
+          )
+        rows.groupBy(_.table).foreach { (table, tableRows) =>
+          val columns = tableRows.head.columns
+          if tableRows.exists(_.columns != columns) then
+            throw ScheduleImportFailure(
+              "invalid_schedule",
+              "staging row layout is inconsistent"
+            )
+          batchInsert(connection, table, columns, tableRows.map(_.values))
+        }
+        if added.nonEmpty then
+          execute(
+            connection,
+            """UPDATE toolycity.schedule_import_attempt
+            |SET record_count = record_count + ?, sql_row_count = sql_row_count + ?,
+            |    estimated_bytes = estimated_bytes + ?, updated_at = clock_timestamp()
+            |WHERE attempt_id = ? AND state = 'staging' AND phase = 'staging'""".stripMargin
+          ) { statement =>
+            statement.setLong(1, added.size.toLong)
+            statement.setLong(2, rows.size.toLong)
+            statement.setLong(3, addedBytes)
+            statement.setObject(4, attemptId)
+            if statement.executeUpdate() != 1 then
+              throw ScheduleImportFailure(
+                "interrupted",
+                "schedule import attempt is no longer writable"
+              )
+          }
+      }
+
+  def complete(
+      attemptId: UUID,
+      allowEmpty: Boolean,
+      materializationPageRows: Int,
+      reservationId: UUID,
+      fenceEpoch: Long,
+      beforeMaterializationPage: IO[Unit]
+  ): IO[Option[ScheduleVersionId]] =
+    if materializationPageRows <= 0 then
+      IO.raiseError(
+        ScheduleImportFailure(
+          "limit_exceeded",
+          "materialization batch limit must be positive"
+        )
+      )
+    else
+      prepare(attemptId, allowEmpty).flatMap {
+        case CompleteResult.Ready(versionId)       => IO.pure(Some(versionId))
+        case CompleteResult.Materialize(versionId) =>
+          materialize(
+            attemptId,
+            materializationPageRows,
+            reservationId,
+            fenceEpoch,
+            beforeMaterializationPage
+          ) *> finalizeReady(
+            attemptId
+          ).as(Some(versionId))
+      }
+
+  def resultVersion(attemptId: UUID): IO[Option[ScheduleVersionId]] =
+    transactions.transaction { connection =>
+      queryOne(
+        connection,
+        """SELECT attempt.provider_id, attempt.dataset_id, attempt.content_version_id
+          |FROM toolycity.schedule_import_attempt AS attempt
+          |JOIN toolycity.schedule_version_readable AS version
+          |  ON version.provider_id = attempt.provider_id
+          | AND version.dataset_id = attempt.dataset_id
+          | AND version.version_id = attempt.content_version_id
+          |WHERE attempt.attempt_id = ? AND attempt.state IN ('ready', 'active', 'superseded')""".stripMargin
+      )(_.setObject(1, attemptId)) { result =>
+        val provider = ProviderId
+          .from(result.getString(1))
+          .fold(
+            _ =>
+              throw ScheduleImportFailure(
+                "invalid_schedule",
+                "stored provider id is invalid"
+              ),
+            identity
+          )
+        val dataset = DatasetId
+          .from(provider, result.getString(2))
+          .fold(
+            _ =>
+              throw ScheduleImportFailure(
+                "invalid_schedule",
+                "stored dataset id is invalid"
+              ),
+            identity
+          )
+        versionIdFor(dataset, result.getString(3))
+      }
+    }
+
+  def usage(attemptId: UUID): IO[(Long, Long)] =
+    transactions.transaction { connection =>
+      queryOne(
+        connection,
+        """SELECT sql_row_count, estimated_bytes
+          |FROM toolycity.schedule_import_attempt WHERE attempt_id = ?""".stripMargin
+      )(_.setObject(1, attemptId))(result =>
+        (result.getLong(1), result.getLong(2))
+      )
+        .getOrElse(
+          throw ScheduleImportFailure(
+            "interrupted",
+            "schedule import attempt is unavailable"
+          )
+        )
+    }
+
+  def fail(attemptId: UUID, code: String): IO[Unit] =
+    val safeCode =
+      if Set(
+          "provider_error",
+          "stream_error",
+          "limit_exceeded",
+          "invalid_schedule",
+          "empty_schedule",
+          "content_conflict",
+          "storage_rejected",
+          "interrupted"
+        ).contains(code)
+      then code
+      else "stream_error"
+    transactions.transaction { connection =>
+      findAttempt(connection, attemptId).foreach {
+        case (provider, dataset, _, _, _, _, state) =>
+          if state == "staging" then
+            val owner = ownerFrom(connection, provider, dataset, attemptId)
+            lockControl(connection, owner)
+            execute(
+              connection,
+              """UPDATE toolycity.schedule_import_attempt
+              |SET state = 'failed', failure_code = ?, updated_at = clock_timestamp()
+              |WHERE attempt_id = ? AND state = 'staging'""".stripMargin
+            ) { statement =>
+              statement.setString(1, safeCode)
+              statement.setObject(2, attemptId)
+            }
+            execute(
+              connection,
+              """UPDATE toolycity.schedule_version
+              |SET visibility_state = 'failed', retired_at = clock_timestamp()
+              |WHERE materializing_attempt_id = ? AND visibility_state = 'staging'""".stripMargin
+            )(_.setObject(1, attemptId))
+      }
+    }
+
+  def activate(versionId: ScheduleVersionId, serviceDate: LocalDate): IO[Unit] =
+    transactions.transaction { connection =>
+      val owner = ScheduleImportOwner(
+        versionId.datasetId.providerId,
+        versionId.datasetId,
+        null,
+        AdmissionPurpose.Production
+      )
+      ensureControlRow(connection, owner)
+      lockControl(connection, owner)
+      val target = queryOne(
+        connection,
+        """SELECT visibility_state, effective_start, effective_end, content_identity,
+          |activated_for_service_date
+          |FROM toolycity.schedule_version
+          |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?""".stripMargin
+      ) { statement =>
+        statement.setString(1, versionId.datasetId.providerId.value)
+        statement.setString(2, versionId.datasetId.value)
+        statement.setString(3, versionId.value)
+      } { result =>
+        (
+          result.getString(1),
+          Option(result.getObject(2, classOf[LocalDate])),
+          Option(result.getObject(3, classOf[LocalDate])),
+          result.getBytes(4),
+          Option(result.getObject(5, classOf[LocalDate]))
+        )
+      }.getOrElse(
+        throw ScheduleImportFailure(
+          "invalid_schedule",
+          "schedule version is unavailable"
+        )
+      )
+      val eligibleState = target._1 == "ready" || target._1 == "active"
+      val eligible =
+        eligibleState && target._2.exists(!_.isAfter(serviceDate)) &&
+          target._3.exists(!_.isBefore(serviceDate)) && target._4 != null
+      if !eligible then
+        throw ScheduleImportFailure(
+          "invalid_schedule",
+          "schedule version is not eligible for the requested service date"
+        )
+      val previous = queryOne(
+        connection,
+        """SELECT active_version_id, active_attempt_id, revision FROM toolycity.schedule_dataset_control
+          |WHERE provider_id = ? AND dataset_id = ?""".stripMargin
+      ) { statement =>
+        statement.setString(1, versionId.datasetId.providerId.value)
+        statement.setString(2, versionId.datasetId.value)
+      }(result =>
+        (
+          Option(result.getString(1)),
+          Option(result.getObject(2, classOf[UUID])),
+          result.getLong(3)
+        )
+      ).getOrElse((None, None, 0L))
+      val nextRevision = try Math.addExact(previous._3, 1L)
+      catch
+        case _: ArithmeticException =>
+          throw ScheduleImportFailure(
+            "limit_exceeded",
+            "schedule activation revision limit reached"
+          )
+      if target._1 == "active" then
+        if target._5.exists(serviceDate.isBefore) then
+          execute(
+            connection,
+            """UPDATE toolycity.schedule_version
+              |SET activated_for_service_date = ?, activation_revision = ?
+              |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?
+              |AND visibility_state = 'active'""".stripMargin
+          ) { statement =>
+            statement.setObject(1, serviceDate)
+            statement.setLong(2, nextRevision)
+            statement.setString(3, versionId.datasetId.providerId.value)
+            statement.setString(4, versionId.datasetId.value)
+            statement.setString(5, versionId.value)
+          }
+        execute(
+          connection,
+          """UPDATE toolycity.schedule_dataset_control
+            |SET active_service_date = ?, revision = ?, updated_at = clock_timestamp()
+            |WHERE provider_id = ? AND dataset_id = ? AND active_version_id = ?""".stripMargin
+        ) { statement =>
+          statement.setObject(1, serviceDate)
+          statement.setLong(2, nextRevision)
+          statement.setString(3, versionId.datasetId.providerId.value)
+          statement.setString(4, versionId.datasetId.value)
+          statement.setString(5, versionId.value)
+        }
+      else
+        val nextAttempt = queryOne(
+          connection,
+          """SELECT attempt_id FROM toolycity.schedule_import_attempt
+            |WHERE provider_id = ? AND dataset_id = ? AND state = 'ready'
+            |AND content_version_id = ? ORDER BY completed_at, attempt_id LIMIT 1""".stripMargin
+        ) { statement =>
+          statement.setString(1, versionId.datasetId.providerId.value)
+          statement.setString(2, versionId.datasetId.value)
+          statement.setString(3, versionId.value)
+        }(_.getObject(1, classOf[UUID]))
+          .getOrElse(
+            throw ScheduleImportFailure(
+              "invalid_schedule",
+              "ready schedule has no completed import attempt"
+            )
+          )
+        previous._1.filter(_ != versionId.value).foreach { oldVersion =>
+          execute(
+            connection,
+            """UPDATE toolycity.schedule_version
+            |SET visibility_state = 'superseded', retired_at = clock_timestamp()
+              |WHERE provider_id = ? AND dataset_id = ? AND version_id = ? AND visibility_state = 'active'""".stripMargin
+          ) { statement =>
+            statement.setString(1, versionId.datasetId.providerId.value)
+            statement.setString(2, versionId.datasetId.value)
+            statement.setString(3, oldVersion)
+          }
+        }
+        previous._2.foreach { oldAttempt =>
+          execute(
+            connection,
+            """UPDATE toolycity.schedule_import_attempt SET state = 'superseded', updated_at = clock_timestamp()
+              |WHERE attempt_id = ? AND state = 'active'""".stripMargin
+          )(_.setObject(1, oldAttempt))
+        }
+        execute(
+          connection,
+          """UPDATE toolycity.schedule_version
+            |SET visibility_state = 'active', activated_for_service_date = ?, activation_revision = ?
+            |WHERE provider_id = ? AND dataset_id = ? AND version_id = ? AND visibility_state = 'ready'""".stripMargin
+        ) { statement =>
+          statement.setObject(1, serviceDate)
+          statement.setLong(2, nextRevision)
+          statement.setString(3, versionId.datasetId.providerId.value)
+          statement.setString(4, versionId.datasetId.value)
+          statement.setString(5, versionId.value)
+          if statement.executeUpdate() != 1 then
+            throw ScheduleImportFailure(
+              "content_conflict",
+              "schedule version changed during activation"
+            )
+        }
+        execute(
+          connection,
+          """UPDATE toolycity.schedule_import_attempt SET state = 'active', updated_at = clock_timestamp()
+            |WHERE attempt_id = ? AND state = 'ready'""".stripMargin
+        ) { statement =>
+          statement.setObject(1, nextAttempt)
+          if statement.executeUpdate() != 1 then
+            throw ScheduleImportFailure(
+              "content_conflict",
+              "schedule import changed during activation"
+            )
+        }
+        execute(
+          connection,
+          """UPDATE toolycity.schedule_dataset_control
+            |SET active_version_id = ?, active_attempt_id = ?, active_service_date = ?,
+            |    revision = ?, updated_at = clock_timestamp()
+            |WHERE provider_id = ? AND dataset_id = ?""".stripMargin
+        ) { statement =>
+          statement.setString(1, versionId.value)
+          statement.setObject(2, nextAttempt)
+          statement.setObject(3, serviceDate)
+          statement.setLong(4, nextRevision)
+          statement.setString(5, versionId.datasetId.providerId.value)
+          statement.setString(6, versionId.datasetId.value)
+        }
+    }
+
+  def activeVersion(
+      datasetId: DatasetId,
+      serviceDate: LocalDate
+  ): IO[Option[ScheduleVersionId]] =
+    transactions.transaction { connection =>
+      queryOne(
+        connection,
+        """SELECT version.version_id
+          |FROM toolycity.schedule_version_readable AS version
+          |WHERE version.provider_id = ? AND version.dataset_id = ?
+          |  AND version.visibility_state IN ('active', 'superseded')
+          |  AND version.activated_for_service_date <= ?
+          |  AND version.effective_start <= ? AND version.effective_end >= ?
+          |ORDER BY version.activation_revision DESC, version.version_id COLLATE "C" DESC
+          |LIMIT 1""".stripMargin
+      ) { statement =>
+        statement.setString(1, datasetId.providerId.value)
+        statement.setString(2, datasetId.value)
+        statement.setObject(3, serviceDate)
+        statement.setObject(4, serviceDate)
+        statement.setObject(5, serviceDate)
+      } { result =>
+        ScheduleVersionId
+          .from(datasetId, result.getString(1))
+          .fold(
+            _ =>
+              throw ScheduleImportFailure(
+                "invalid_schedule",
+                "stored active version id is invalid"
+              ),
+            identity
+          )
+      }
+    }
+
+  private def prepare(
+      attemptId: UUID,
+      allowEmpty: Boolean
+  ): IO[CompleteResult] = transactions.transaction { connection =>
+    val owner = lockAttempt(
+      connection,
+      attemptId,
+      Set("staging"),
+      Set("staging", "materializing", "complete")
+    )
+    lockControl(connection, owner)
+    val (phase, versionId, identity, recordCount) = queryOne(
+      connection,
+      """SELECT phase, content_version_id, content_identity, record_count
+        |FROM toolycity.schedule_import_attempt WHERE attempt_id = ?""".stripMargin
+    )(_.setObject(1, attemptId))(result =>
+      (
+        result.getString(1),
+        Option(result.getString(2)),
+        Option(result.getBytes(3)),
+        result.getLong(4)
+      )
+    ).getOrElse(
+      throw ScheduleImportFailure(
+        "interrupted",
+        "schedule import attempt is unavailable"
+      )
+    )
+    if phase == "complete" then
+      val id = versionId.getOrElse(
+        throw ScheduleImportFailure(
+          "invalid_schedule",
+          "completed import has no schedule version"
+        )
+      )
+      CompleteResult.Ready(versionIdFor(owner.datasetId, id))
+    else if phase == "materializing" then
+      val id = versionId.getOrElse(
+        throw ScheduleImportFailure(
+          "invalid_schedule",
+          "materializing import has no schedule version"
+        )
+      )
+      CompleteResult.Materialize(versionIdFor(owner.datasetId, id))
+    else
+      if recordCount == 0L && !allowEmpty then
+        throw ScheduleImportFailure(
+          "empty_schedule",
+          "empty schedules are not enabled for this source"
+        )
+      validateStage(connection, attemptId)
+      val contentIdentity = calculateContentIdentity(connection, attemptId)
+      val existing = queryOne(
+        connection,
+        """SELECT version_id FROM toolycity.schedule_version
+          |WHERE provider_id = ? AND dataset_id = ? AND content_identity = ?
+          |AND visibility_state IN ('ready', 'active', 'superseded')""".stripMargin
+      ) { statement =>
+        statement.setString(1, owner.providerId.value)
+        statement.setString(2, owner.datasetId.value)
+        statement.setBytes(3, contentIdentity)
+      }(_.getString(1))
+      val currentVersion = requestVersionId(connection, attemptId)
+      existing match
+        case Some(existingId) if existingId != currentVersion.value =>
+          execute(
+            connection,
+            """UPDATE toolycity.schedule_version
+              |SET visibility_state = 'failed', retired_at = clock_timestamp()
+              |WHERE provider_id = ? AND dataset_id = ? AND version_id = ? AND visibility_state = 'staging'""".stripMargin
+          ) { statement =>
+            statement.setString(1, owner.providerId.value)
+            statement.setString(2, owner.datasetId.value)
+            statement.setString(3, currentVersion.value)
+          }
+          execute(
+            connection,
+            """UPDATE toolycity.schedule_import_attempt
+              |SET phase = 'complete', state = 'ready', content_identity = ?,
+              |    content_version_id = ?, completed_at = clock_timestamp(), updated_at = clock_timestamp()
+              |WHERE attempt_id = ?""".stripMargin
+          ) { statement =>
+            statement.setBytes(1, contentIdentity)
+            statement.setString(2, existingId)
+            statement.setObject(3, attemptId)
+          }
+          CompleteResult.Ready(versionIdFor(owner.datasetId, existingId))
+        case _ =>
+          execute(
+            connection,
+            """UPDATE toolycity.schedule_import_attempt
+              |SET phase = 'materializing', content_identity = ?, content_version_id = ?, updated_at = clock_timestamp()
+              |WHERE attempt_id = ? AND state = 'staging'""".stripMargin
+          ) { statement =>
+            statement.setBytes(1, contentIdentity)
+            statement.setString(2, currentVersion.value)
+            statement.setObject(3, attemptId)
+          }
+          execute(
+            connection,
+            """INSERT INTO toolycity.schedule_import_materialization (attempt_id, table_name)
+              |VALUES (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?),
+              |       (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)""".stripMargin
+          ) { statement =>
+            val names = MaterializationStep.steps.map(_.name)
+            names.zipWithIndex.foreach { (name, index) =>
+              statement.setObject(index * 2 + 1, attemptId)
+              statement.setString(index * 2 + 2, name)
+            }
+          }
+          CompleteResult.Materialize(currentVersion)
+  }
+
+  private def materialize(
+      attemptId: UUID,
+      pageRows: Int,
+      reservationId: UUID,
+      fenceEpoch: Long,
+      beforePage: IO[Unit]
+  ): IO[Unit] =
+    MaterializationStep.steps.traverse_(step =>
+      materializeStep(
+        attemptId,
+        step,
+        pageRows,
+        reservationId,
+        fenceEpoch,
+        beforePage
+      )
+    )
+
+  private def materializeStep(
+      attemptId: UUID,
+      step: MaterializationStep,
+      pageRows: Int,
+      reservationId: UUID,
+      fenceEpoch: Long,
+      beforePage: IO[Unit]
+  ): IO[Unit] =
+    def page: IO[Boolean] = transactions.transaction { connection =>
+      val owner =
+        lockAttempt(connection, attemptId, Set("staging"), Set("materializing"))
+      lockControl(connection, owner)
+      val lastRowId = scalarLong(
+        connection,
+        """SELECT last_row_id FROM toolycity.schedule_import_materialization
+          |WHERE attempt_id = ? AND table_name = ?""".stripMargin
+      ) { statement =>
+        statement.setObject(1, attemptId)
+        statement.setString(2, step.name)
+      }
+      val nextLast = queryOne(
+        connection,
+        s"""SELECT max(row_id) FROM (
+           | SELECT row_id FROM toolycity.${step.sourceTable}
+           | WHERE attempt_id = ? AND row_id > ? ORDER BY row_id LIMIT ?
+           |) page""".stripMargin
+      ) { statement =>
+        statement.setObject(1, attemptId)
+        statement.setLong(2, lastRowId)
+        statement.setInt(3, pageRows)
+      }(result =>
+        Option(result.getObject(1)).map(_ => result.getLong(1))
+      ).flatten
+      nextLast match
+        case None           => false
+        case Some(boundary) =>
+          StorageReservationGate.assertActive(
+            connection,
+            reservationId,
+            "schedule_import",
+            attemptId.toString,
+            fenceEpoch
+          )
+          execute(
+            connection,
+            s"""INSERT INTO toolycity.${step.targetTable}
+               |(provider_id, dataset_id, version_id, ${step.targetColumns})
+               |SELECT attempt.provider_id, attempt.dataset_id, attempt.requested_version_id, ${step.sourceColumns}
+               |FROM toolycity.${step.sourceTable} AS source
+               |JOIN toolycity.schedule_import_attempt AS attempt USING (attempt_id)
+               |WHERE source.attempt_id = ? AND source.row_id > ? AND source.row_id <= ?
+               |ORDER BY source.row_id""".stripMargin
+          ) { statement =>
+            statement.setObject(1, attemptId)
+            statement.setLong(2, lastRowId)
+            statement.setLong(3, boundary)
+          }
+          execute(
+            connection,
+            """UPDATE toolycity.schedule_import_materialization
+              |SET last_row_id = ? WHERE attempt_id = ? AND table_name = ?""".stripMargin
+          ) { statement =>
+            statement.setLong(1, boundary)
+            statement.setObject(2, attemptId)
+            statement.setString(3, step.name)
+          }
+          true
+    }
+    beforePage *> page.flatMap {
+      case true =>
+        IO.defer(
+          materializeStep(
+            attemptId,
+            step,
+            pageRows,
+            reservationId,
+            fenceEpoch,
+            beforePage
+          )
+        )
+      case false => IO.unit
+    }
+
+  private def finalizeReady(attemptId: UUID): IO[Unit] =
+    transactions.transaction { connection =>
+      val owner =
+        lockAttempt(connection, attemptId, Set("staging"), Set("materializing"))
+      lockControl(connection, owner)
+      verifyMaterialized(connection, attemptId)
+      val contentIdentity = queryOne(
+        connection,
+        "SELECT content_identity FROM toolycity.schedule_import_attempt WHERE attempt_id = ?"
+      )(_.setObject(1, attemptId))(result => result.getBytes(1))
+        .getOrElse(
+          throw ScheduleImportFailure(
+            "invalid_schedule",
+            "schedule import identity is missing"
+          )
+        )
+      execute(
+        connection,
+        """UPDATE toolycity.schedule_version
+          |SET content_identity = ?, visibility_state = 'ready'
+          |WHERE materializing_attempt_id = ? AND visibility_state = 'staging'""".stripMargin
+      ) { statement =>
+        statement.setBytes(1, contentIdentity)
+        statement.setObject(2, attemptId)
+        if statement.executeUpdate() != 1 then
+          throw ScheduleImportFailure(
+            "content_conflict",
+            "schedule version changed during materialization"
+          )
+      }
+      execute(
+        connection,
+        """UPDATE toolycity.schedule_import_attempt
+          |SET phase = 'complete', state = 'ready', completed_at = clock_timestamp(), updated_at = clock_timestamp()
+          |WHERE attempt_id = ? AND state = 'staging' AND phase = 'materializing'""".stripMargin
+      ) { statement =>
+        statement.setObject(1, attemptId)
+        if statement.executeUpdate() != 1 then
+          throw ScheduleImportFailure(
+            "interrupted",
+            "schedule import attempt changed during finalization"
+          )
+      }
+    }
+
+  private def validateStage(connection: Connection, attemptId: UUID): Unit =
+    val missingReferenceQueries = Vector(
+      """SELECT 1 FROM toolycity.schedule_import_staged_route child
+        |LEFT JOIN toolycity.schedule_import_staged_agency parent
+        | ON parent.attempt_id = child.attempt_id AND parent.agency_id = child.agency_id
+        |WHERE child.attempt_id = ? AND child.agency_id IS NOT NULL AND parent.row_id IS NULL LIMIT 1""",
+      """SELECT 1 FROM toolycity.schedule_import_staged_stop child
+        |LEFT JOIN toolycity.schedule_import_staged_stop_area parent
+        | ON parent.attempt_id = child.attempt_id AND parent.stop_area_id = child.parent_area_id
+        |WHERE child.attempt_id = ? AND child.parent_area_id IS NOT NULL AND parent.row_id IS NULL LIMIT 1""",
+      """SELECT 1 FROM toolycity.schedule_import_staged_calendar_weekly child
+        |LEFT JOIN toolycity.schedule_import_staged_calendar parent
+        | ON parent.attempt_id = child.attempt_id AND parent.service_id = child.service_id
+        |WHERE child.attempt_id = ? AND parent.row_id IS NULL LIMIT 1""",
+      """SELECT 1 FROM toolycity.schedule_import_staged_calendar_exception child
+        |LEFT JOIN toolycity.schedule_import_staged_calendar parent
+        | ON parent.attempt_id = child.attempt_id AND parent.service_id = child.service_id
+        |WHERE child.attempt_id = ? AND parent.row_id IS NULL LIMIT 1""",
+      """SELECT 1 FROM toolycity.schedule_import_staged_shape_point child
+        |LEFT JOIN toolycity.schedule_import_staged_shape parent
+        | ON parent.attempt_id = child.attempt_id AND parent.shape_id = child.shape_id
+        |WHERE child.attempt_id = ? AND parent.row_id IS NULL LIMIT 1""",
+      """SELECT 1 FROM toolycity.schedule_import_staged_trip trip
+        |LEFT JOIN toolycity.schedule_import_staged_route route
+        | ON route.attempt_id = trip.attempt_id AND route.route_id = trip.route_id
+        |LEFT JOIN toolycity.schedule_import_staged_calendar calendar
+        | ON calendar.attempt_id = trip.attempt_id AND calendar.service_id = trip.service_id
+        |LEFT JOIN toolycity.schedule_import_staged_shape shape
+        | ON shape.attempt_id = trip.attempt_id AND shape.shape_id = trip.shape_id
+        |WHERE trip.attempt_id = ? AND (route.row_id IS NULL OR calendar.row_id IS NULL
+        | OR (trip.shape_id IS NOT NULL AND shape.row_id IS NULL)) LIMIT 1""",
+      """SELECT 1 FROM toolycity.schedule_import_staged_stop_time child
+        |LEFT JOIN toolycity.schedule_import_staged_trip trip
+        | ON trip.attempt_id = child.attempt_id AND trip.trip_id = child.trip_id
+        |LEFT JOIN toolycity.schedule_import_staged_stop stop
+        | ON stop.attempt_id = child.attempt_id AND stop.stop_id = child.stop_id
+        |WHERE child.attempt_id = ? AND (trip.row_id IS NULL OR stop.row_id IS NULL) LIMIT 1""",
+      """SELECT 1 FROM toolycity.schedule_import_staged_frequency child
+        |LEFT JOIN toolycity.schedule_import_staged_trip trip
+        | ON trip.attempt_id = child.attempt_id AND trip.trip_id = child.trip_id
+        |WHERE child.attempt_id = ? AND trip.row_id IS NULL LIMIT 1""",
+      """SELECT 1 FROM toolycity.schedule_import_staged_trip trip
+        |LEFT JOIN toolycity.schedule_import_staged_stop_time stop_time
+        | ON stop_time.attempt_id = trip.attempt_id AND stop_time.trip_id = trip.trip_id
+        |WHERE trip.attempt_id = ? AND stop_time.row_id IS NULL LIMIT 1""",
+      """SELECT 1 FROM toolycity.schedule_import_staged_trip trip
+        |JOIN toolycity.schedule_import_attempt attempt USING (attempt_id)
+        |WHERE trip.attempt_id = ? AND trip.schedule_timezone_evidence IS NOT NULL
+        |AND attempt.time_zone_id IS NOT NULL AND trip.schedule_timezone_evidence <> attempt.time_zone_id
+        |LIMIT 1""",
+      """SELECT 1 FROM toolycity.schedule_import_staged_agency agency
+        |JOIN toolycity.schedule_import_attempt attempt USING (attempt_id)
+        |WHERE agency.attempt_id = ? AND agency.time_zone_id IS NOT NULL
+        |AND attempt.time_zone_id IS NOT NULL AND agency.time_zone_id <> attempt.time_zone_id
+        |LIMIT 1""",
+      """SELECT 1 FROM toolycity.schedule_import_staged_agency first_agency
+        |JOIN toolycity.schedule_import_staged_agency next_agency
+        | ON next_agency.attempt_id = first_agency.attempt_id
+        |AND next_agency.row_id > first_agency.row_id
+        |WHERE first_agency.attempt_id = ?
+        |AND first_agency.time_zone_id IS NOT NULL AND next_agency.time_zone_id IS NOT NULL
+        |AND first_agency.time_zone_id <> next_agency.time_zone_id
+        |LIMIT 1""",
+      """SELECT 1 FROM toolycity.schedule_import_staged_trip trip
+        |JOIN toolycity.schedule_import_staged_agency agency USING (attempt_id)
+        |WHERE trip.attempt_id = ? AND trip.schedule_timezone_evidence IS NOT NULL
+        |AND agency.time_zone_id IS NOT NULL
+        |AND trip.schedule_timezone_evidence <> agency.time_zone_id
+        |LIMIT 1""",
+      s"""SELECT 1 FROM toolycity.schedule_import_staged_shape_point
+         |WHERE attempt_id = ? GROUP BY shape_id
+         |HAVING count(*) > ${ScheduleRepository.MaxRouteShapePoints}
+         |LIMIT 1"""
+    ).map(_.stripMargin)
+    if missingReferenceQueries.exists(sql =>
+        exists(connection, sql)(_.setObject(1, attemptId))
+      )
+    then
+      throw ScheduleImportFailure(
+        "invalid_schedule",
+        "schedule contains an unresolved or inconsistent reference"
+      )
+
+  private def verifyMaterialized(
+      connection: Connection,
+      attemptId: UUID
+  ): Unit =
+    MaterializationStep.steps.foreach { step =>
+      val stagedLastRowId = scalarLong(
+        connection,
+        s"""SELECT COALESCE(max(row_id), 0) FROM toolycity.${step.sourceTable}
+           |WHERE attempt_id = ?""".stripMargin
+      )(_.setObject(1, attemptId))
+      val materializedLastRowId = scalarLong(
+        connection,
+        """SELECT last_row_id FROM toolycity.schedule_import_materialization
+          |WHERE attempt_id = ? AND table_name = ?""".stripMargin
+      ) { statement =>
+        statement.setObject(1, attemptId)
+        statement.setString(2, step.name)
+      }
+      // Each page inserts its target rows and advances this cursor in one transaction.
+      // Comparing it with the immutable staging table proves completion without granting
+      // the importer role direct reads from the schedule tables.
+      if stagedLastRowId != materializedLastRowId then
+        throw ScheduleImportFailure(
+          "invalid_schedule",
+          "schedule materialization is incomplete"
+        )
+    }
+
+  private def calculateContentIdentity(
+      connection: Connection,
+      attemptId: UUID
+  ): Array[Byte] =
+    val digest = MessageDigest.getInstance("SHA-256")
+    val metadata = queryOne(
+      connection,
+      """SELECT provider_id, dataset_id, source_version_label, effective_start,
+        |effective_end, time_zone_id FROM toolycity.schedule_import_attempt WHERE attempt_id = ?""".stripMargin
+    )(_.setObject(1, attemptId))(result =>
+      Vector(
+        Option(result.getString(1)),
+        Option(result.getString(2)),
+        Option(result.getString(3)),
+        Option(result.getObject(4, classOf[LocalDate])).map(_.toString),
+        Option(result.getObject(5, classOf[LocalDate])).map(_.toString),
+        Option(result.getString(6))
+      )
+    ).getOrElse(
+      throw ScheduleImportFailure(
+        "interrupted",
+        "schedule import metadata is unavailable"
+      )
+    )
+    metadata.foreach(value => updateDigest(digest, value.getOrElse("")))
+    Using.resource(
+      connection.prepareStatement(
+        """SELECT record_kind, source_id, record_identity
+        |FROM toolycity.schedule_import_record_identity
+        |WHERE attempt_id = ? ORDER BY record_kind COLLATE "C", source_id COLLATE "C" """.stripMargin
+      )
+    ) { statement =>
+      statement.setObject(1, attemptId)
+      Using.resource(statement.executeQuery()) { result =>
+        while result.next() do
+          updateDigest(digest, result.getString(1))
+          updateDigest(digest, result.getString(2))
+          val identity = result.getBytes(3)
+          digest.update(identity)
+      }
+    }
+    digest.digest()
+
+  private def insertAttempt(
+      connection: Connection,
+      attemptId: UUID,
+      owner: ScheduleImportOwner,
+      version: ScheduleVersion
+  ): Unit =
+    execute(
+      connection,
+      """INSERT INTO toolycity.schedule_import_attempt
+        |(attempt_id, provider_id, dataset_id, requested_version_id, feed_id,
+        | admission_purpose, source_version_label, published_at, retrieved_at,
+        | effective_start, effective_end, time_zone_id, state, phase)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'staging', 'staging')""".stripMargin
+    ) { statement =>
+      statement.setObject(1, attemptId)
+      statement.setString(2, owner.providerId.value)
+      statement.setString(3, owner.datasetId.value)
+      statement.setString(4, version.id.value)
+      statement.setString(5, owner.feedId.value)
+      statement.setString(6, encodePurpose(owner.purpose))
+      setOptionalString(statement, 7, version.sourceVersionLabel)
+      setOptionalInstant(statement, 8, version.publishedAt)
+      setOptionalInstant(statement, 9, version.retrievedAt)
+      version.effectivePeriod match
+        case Some(period) =>
+          statement.setObject(10, period.start)
+          statement.setObject(11, period.end)
+        case None =>
+          statement.setNull(10, Types.DATE)
+          statement.setNull(11, Types.DATE)
+      setOptionalString(statement, 12, version.timeZone.map(_.getId))
+    }
+
+  private def findAttempt(
+      connection: Connection,
+      attemptId: UUID
+  ): Option[(String, String, String, String, String, String, String)] =
+    queryOne(
+      connection,
+      """SELECT provider_id, dataset_id, requested_version_id, feed_id,
+        |admission_purpose, phase, state
+        |FROM toolycity.schedule_import_attempt WHERE attempt_id = ?""".stripMargin
+    )(_.setObject(1, attemptId))(result =>
+      (
+        result.getString(1),
+        result.getString(2),
+        result.getString(3),
+        result.getString(4),
+        result.getString(5),
+        result.getString(6),
+        result.getString(7)
+      )
+    )
+
+  private def lockAttempt(
+      connection: Connection,
+      attemptId: UUID,
+      allowedStates: Set[String],
+      allowedPhases: Set[String]
+  ): ScheduleImportOwner =
+    val row = queryOne(
+      connection,
+      """SELECT provider_id, dataset_id, feed_id, admission_purpose, state, phase
+        |FROM toolycity.schedule_import_attempt WHERE attempt_id = ? FOR UPDATE""".stripMargin
+    )(_.setObject(1, attemptId))(result =>
+      (
+        result.getString(1),
+        result.getString(2),
+        result.getString(3),
+        result.getString(4),
+        result.getString(5),
+        result.getString(6)
+      )
+    ).getOrElse(
+      throw ScheduleImportFailure(
+        "interrupted",
+        "schedule import attempt is unavailable"
+      )
+    )
+    if !allowedStates.contains(row._5) || !allowedPhases.contains(row._6) then
+      throw ScheduleImportFailure(
+        "interrupted",
+        "schedule import attempt is not in a writable phase"
+      )
+    ownerFrom(connection, row._1, row._2, attemptId)
+
+  private def ownerFrom(
+      connection: Connection,
+      provider: String,
+      dataset: String,
+      attemptId: UUID
+  ): ScheduleImportOwner =
+    queryOne(
+      connection,
+      """SELECT feed_id, admission_purpose FROM toolycity.schedule_import_attempt
+        |WHERE attempt_id = ?""".stripMargin
+    )(_.setObject(1, attemptId)) { result =>
+      val providerId = ProviderId
+        .from(provider)
+        .fold(
+          _ =>
+            throw ScheduleImportFailure(
+              "invalid_schedule",
+              "stored provider id is invalid"
+            ),
+          identity
+        )
+      val datasetId = DatasetId
+        .from(providerId, dataset)
+        .fold(
+          _ =>
+            throw ScheduleImportFailure(
+              "invalid_schedule",
+              "stored dataset id is invalid"
+            ),
+          identity
+        )
+      val feedId = FeedId
+        .from(providerId, result.getString(1))
+        .fold(
+          _ =>
+            throw ScheduleImportFailure(
+              "invalid_schedule",
+              "stored feed id is invalid"
+            ),
+          identity
+        )
+      val purpose = result.getString(2) match
+        case "production"            => AdmissionPurpose.Production
+        case "controlled_validation" => AdmissionPurpose.ControlledValidation
+        case _                       =>
+          throw ScheduleImportFailure(
+            "invalid_schedule",
+            "stored import purpose is invalid"
+          )
+      ScheduleImportOwner(providerId, datasetId, feedId, purpose)
+    }.getOrElse(
+      throw ScheduleImportFailure(
+        "interrupted",
+        "schedule import attempt is unavailable"
+      )
+    )
+
+  private def ensureControlRow(
+      connection: Connection,
+      owner: ScheduleImportOwner
+  ): Unit =
+    execute(
+      connection,
+      """INSERT INTO toolycity.schedule_dataset_control (provider_id, dataset_id)
+        |VALUES (?, ?) ON CONFLICT DO NOTHING""".stripMargin
+    ) { statement =>
+      statement.setString(1, owner.providerId.value)
+      statement.setString(2, owner.datasetId.value)
+    }
+
+  private def lockControl(
+      connection: Connection,
+      owner: ScheduleImportOwner
+  ): Unit =
+    exists(
+      connection,
+      """SELECT 1 FROM toolycity.schedule_dataset_control
+        |WHERE provider_id = ? AND dataset_id = ? FOR UPDATE""".stripMargin
+    ) { statement =>
+      statement.setString(1, owner.providerId.value)
+      statement.setString(2, owner.datasetId.value)
+    }
+
+  private def requestVersionId(
+      connection: Connection,
+      attemptId: UUID
+  ): ScheduleVersionId =
+    queryOne(
+      connection,
+      "SELECT provider_id, dataset_id, requested_version_id FROM toolycity.schedule_import_attempt WHERE attempt_id = ?"
+    )(_.setObject(1, attemptId))(result =>
+      val provider = ProviderId
+        .from(result.getString(1))
+        .fold(
+          _ =>
+            throw ScheduleImportFailure(
+              "invalid_schedule",
+              "stored provider id is invalid"
+            ),
+          identity
+        )
+      val dataset = DatasetId
+        .from(provider, result.getString(2))
+        .fold(
+          _ =>
+            throw ScheduleImportFailure(
+              "invalid_schedule",
+              "stored dataset id is invalid"
+            ),
+          identity
+        )
+      versionIdFor(dataset, result.getString(3))
+    ).getOrElse(
+      throw ScheduleImportFailure(
+        "interrupted",
+        "schedule import attempt is unavailable"
+      )
+    )
+
+  private def existingIdentity(
+      connection: Connection,
+      attemptId: UUID,
+      record: ScheduleImportRecord
+  ): Option[Array[Byte]] =
+    queryOne(
+      connection,
+      """SELECT record_identity FROM toolycity.schedule_import_record_identity
+        |WHERE attempt_id = ? AND record_kind = ? AND source_id = ?""".stripMargin
+    ) { statement =>
+      statement.setObject(1, attemptId)
+      statement.setString(2, record.kind)
+      statement.setString(3, record.sourceId)
+    }(_.getBytes(1))
+
+  private def distinctRecords(
+      records: Vector[ScheduleImportRecord]
+  ): Vector[ScheduleImportRecord] =
+    val byKey = scala.collection.mutable.LinkedHashMap
+      .empty[(String, String), ScheduleImportRecord]
+    records.foreach { record =>
+      val key = record.kind -> record.sourceId
+      byKey.get(key) match
+        case Some(existing)
+            if !MessageDigest.isEqual(existing.identity, record.identity) =>
+          throw ScheduleImportFailure(
+            "content_conflict",
+            "a source record changed within one batch"
+          )
+        case Some(_) => ()
+        case None    => byKey.put(key, record)
+    }
+    byKey.values.toVector
+
+  private def validateRecordEnvelope(record: ScheduleImportRecord): Unit =
+    if record.kind == null || record.kind.isEmpty || record.sourceId == null ||
+      record.sourceId.isEmpty || record.identity == null ||
+      record.identity.length != 32 || record.approximateBytes < 0L ||
+      record.sqlRows < 0 || record.children < 0 || record.sqlParameters < 0 ||
+      record.entity == null
+    then
+      throw ScheduleImportFailure(
+        "invalid_schedule",
+        "schedule import record metadata is invalid"
+      )
+
+  private def checkedAdd(left: Long, right: Long): Long =
+    try Math.addExact(left, right)
+    catch
+      case _: ArithmeticException =>
+        throw ScheduleImportFailure(
+          "limit_exceeded",
+          "schedule import exceeds its configured total limit"
+        )
+
+  private def validateOwnership(
+      datasetId: DatasetId,
+      versionId: ScheduleVersionId,
+      entity: ScheduleImportEntity
+  ): Unit =
+    val namespace = SourceNamespace.forDataset(datasetId)
+    val owned = entity match
+      case ScheduleImportEntity.AgencyValue(value) =>
+        value.id.namespace == namespace
+      case ScheduleImportEntity.OperatorValue(value) =>
+        value.id.namespace == namespace
+      case ScheduleImportEntity.RouteValue(value) =>
+        value.id.namespace == namespace &&
+        value.directionId.forall(_.namespace == namespace) &&
+        value.agencyId.forall(_.namespace == namespace)
+      case ScheduleImportEntity.StopAreaValue(value) =>
+        value.id.namespace == namespace
+      case ScheduleImportEntity.StopValue(value) =>
+        value.id.namespace == namespace &&
+        value.parentAreaId.forall(_.namespace == namespace)
+      case ScheduleImportEntity.CalendarValue(value) =>
+        value.scheduleVersionId == versionId &&
+        value.serviceId.namespace == namespace
+      case ScheduleImportEntity.ShapeValue(value) =>
+        value.scheduleVersionId == versionId &&
+        value.id.namespace == namespace
+      case ScheduleImportEntity.TripValue(value) =>
+        value.scheduleVersionId == versionId &&
+        value.id.namespace == namespace &&
+        value.routeId.namespace == namespace &&
+        value.serviceId.namespace == namespace &&
+        value.directionId.forall(_.namespace == namespace) &&
+        value.shapeId.forall(_.namespace == namespace) &&
+        value.stopTimes.forall(_.stopId.namespace == namespace)
+    if !owned then
+      throw ScheduleImportFailure(
+        "invalid_schedule",
+        "schedule record belongs to a different dataset or version"
+      )
+
+  private def validateVersionTimezone(
+      connection: Connection,
+      version: ScheduleVersion
+  ): Unit =
+    val catalogTimezone = queryOne(
+      connection,
+      """SELECT time_zone FROM toolycity.catalog_dataset
+        |WHERE provider_id = ? AND dataset_id = ?""".stripMargin
+    ) { statement =>
+      statement.setString(1, version.datasetId.providerId.value)
+      statement.setString(2, version.datasetId.value)
+    }(result => Option(result.getString(1))).flatten
+    if catalogTimezone != version.timeZone.map(_.getId) then
+      throw ScheduleImportFailure(
+        "invalid_schedule",
+        "schedule version timezone does not match its catalog dataset"
+      )
+
+  private def decodePhase(phase: String, state: String): ScheduleImportPhase =
+    (state, phase) match
+      case ("staging", "staging")       => ScheduleImportPhase.Staging
+      case ("staging", "materializing") => ScheduleImportPhase.Materializing
+      case ("ready" | "active" | "superseded", "complete") =>
+        ScheduleImportPhase.Ready
+      case ("failed", _) => ScheduleImportPhase.Failed
+      case _             =>
+        throw ScheduleImportFailure(
+          "invalid_schedule",
+          "stored import lifecycle state is invalid"
+        )
+
+  private def versionIdFor(
+      datasetId: DatasetId,
+      value: String
+  ): ScheduleVersionId =
+    ScheduleVersionId
+      .from(datasetId, value)
+      .fold(
+        _ =>
+          throw ScheduleImportFailure(
+            "invalid_schedule",
+            "stored schedule version id is invalid"
+          ),
+        identity
+      )
+
+  private def stageRows(
+      attemptId: UUID,
+      record: ScheduleImportRecord
+  ): Vector[StageRow] =
+    val attempt = attemptId
+    val identityRow = StageRow(
+      "schedule_import_record_identity",
+      Vector("attempt_id", "record_kind", "source_id", "record_identity"),
+      Vector(attempt, record.kind, record.sourceId, record.identity)
+    )
+    val content = record.entity match
+      case ScheduleImportEntity.AgencyValue(value) =>
+        Vector(
+          StageRow(
+            "schedule_import_staged_agency",
+            Vector("attempt_id", "agency_id", "name", "time_zone_id"),
+            Vector(
+              attempt,
+              value.id.value,
+              value.name,
+              value.timeZone.map(_.getId)
+            )
+          )
+        )
+      case ScheduleImportEntity.OperatorValue(value) =>
+        Vector(
+          StageRow(
+            "schedule_import_staged_operator",
+            Vector("attempt_id", "operator_id", "name"),
+            Vector(attempt, value.id.value, value.name)
+          )
+        )
+      case ScheduleImportEntity.RouteValue(value) =>
+        val (mode, code) = modeValue(value.mode)
+        Vector(
+          StageRow(
+            "schedule_import_staged_route",
+            Vector(
+              "attempt_id",
+              "route_id",
+              "name",
+              "short_name",
+              "mode",
+              "mode_source_code",
+              "direction_id",
+              "agency_id"
+            ),
+            Vector(
+              attempt,
+              value.id.value,
+              value.name,
+              value.shortName,
+              mode,
+              code,
+              value.directionId.map(_.value),
+              value.agencyId.map(_.value)
+            )
+          )
+        )
+      case ScheduleImportEntity.StopAreaValue(value) =>
+        Vector(
+          StageRow(
+            "schedule_import_staged_stop_area",
+            Vector(
+              "attempt_id",
+              "stop_area_id",
+              "name",
+              "latitude",
+              "longitude"
+            ),
+            Vector(
+              attempt,
+              value.id.value,
+              value.name,
+              value.position.map(_.latitude.value),
+              value.position.map(_.longitude.value)
+            )
+          )
+        )
+      case ScheduleImportEntity.StopValue(value) =>
+        val (status, code) = value.wheelchairBoarding
+          .map(accessibilityValue)
+          .getOrElse((None, None))
+        Vector(
+          StageRow(
+            "schedule_import_staged_stop",
+            Vector(
+              "attempt_id",
+              "stop_id",
+              "name",
+              "latitude",
+              "longitude",
+              "parent_area_id",
+              "wheelchair_boarding",
+              "wheelchair_boarding_code"
+            ),
+            Vector(
+              attempt,
+              value.id.value,
+              value.name,
+              value.position.map(_.latitude.value),
+              value.position.map(_.longitude.value),
+              value.parentAreaId.map(_.value),
+              status,
+              code
+            )
+          )
+        )
+      case ScheduleImportEntity.CalendarValue(value) =>
+        val parent = StageRow(
+          "schedule_import_staged_calendar",
+          Vector("attempt_id", "service_id"),
+          Vector(attempt, value.serviceId.value)
+        )
+        val weekly = value.weekly.toVector.map { week =>
+          val days = DayOfWeek.values().toVector.map(week.daysOfWeek.contains)
+          StageRow(
+            "schedule_import_staged_calendar_weekly",
+            Vector(
+              "attempt_id",
+              "service_id",
+              "start_date",
+              "end_date",
+              "monday",
+              "tuesday",
+              "wednesday",
+              "thursday",
+              "friday",
+              "saturday",
+              "sunday"
+            ),
+            Vector(
+              attempt,
+              value.serviceId.value,
+              week.startDate.value,
+              week.endDate.value
+            ) ++ days
+          )
+        }
+        val exceptions = value.exceptions.map { exception =>
+          val kind = exception.exception match
+            case ServiceException.Added   => "added"
+            case ServiceException.Removed => "removed"
+          StageRow(
+            "schedule_import_staged_calendar_exception",
+            Vector(
+              "attempt_id",
+              "service_id",
+              "service_date",
+              "exception_kind"
+            ),
+            Vector(attempt, value.serviceId.value, exception.date.value, kind)
+          )
+        }
+        Vector(parent) ++ weekly ++ exceptions
+      case ScheduleImportEntity.ShapeValue(value) =>
+        val parent = StageRow(
+          "schedule_import_staged_shape",
+          Vector("attempt_id", "shape_id"),
+          Vector(attempt, value.id.value)
+        )
+        val points = value.points.map { point =>
+          val (distance, unit, code) =
+            point.distance.map(distanceValue).getOrElse((None, None, None))
+          StageRow(
+            "schedule_import_staged_shape_point",
+            Vector(
+              "attempt_id",
+              "shape_id",
+              "sequence",
+              "latitude",
+              "longitude",
+              "distance",
+              "distance_unit",
+              "distance_unit_code"
+            ),
+            Vector(
+              attempt,
+              value.id.value,
+              point.sequence.value,
+              point.position.latitude.value,
+              point.position.longitude.value,
+              distance,
+              unit,
+              code
+            )
+          )
+        }
+        Vector(parent) ++ points
+      case ScheduleImportEntity.TripValue(value) =>
+        val parent = StageRow(
+          "schedule_import_staged_trip",
+          Vector(
+            "attempt_id",
+            "trip_id",
+            "route_id",
+            "service_id",
+            "direction_id",
+            "headsign",
+            "shape_id",
+            "schedule_timezone_evidence"
+          ),
+          Vector(
+            attempt,
+            value.id.value,
+            value.routeId.value,
+            value.serviceId.value,
+            value.directionId.map(_.value),
+            value.headsign,
+            value.shapeId.map(_.value),
+            value.scheduleTimezone.map(_.getId)
+          )
+        )
+        val stopTimes = value.stopTimes.map { stopTime =>
+          val (pickup, pickupCode) =
+            stopTime.pickupRule.map(accessRuleValue).getOrElse((None, None))
+          val (dropOff, dropOffCode) =
+            stopTime.dropOffRule.map(accessRuleValue).getOrElse((None, None))
+          StageRow(
+            "schedule_import_staged_stop_time",
+            Vector(
+              "attempt_id",
+              "trip_id",
+              "sequence",
+              "stop_id",
+              "arrival_seconds",
+              "departure_seconds",
+              "timepoint_precision",
+              "pickup_rule",
+              "pickup_rule_code",
+              "drop_off_rule",
+              "drop_off_rule_code"
+            ),
+            Vector(
+              attempt,
+              value.id.value,
+              stopTime.sequence.value,
+              stopTime.stopId.value,
+              stopTime.arrival.map(_.seconds),
+              stopTime.departure.map(_.seconds),
+              stopTime.precision.map(precisionValue),
+              pickup,
+              pickupCode,
+              dropOff,
+              dropOffCode
+            )
+          )
+        }
+        val frequencies = value.frequencyWindows.zipWithIndex.map {
+          (window, index) =>
+            val semantics = window.semantics match
+              case FrequencySemantics.HeadwayBased         => "headway_based"
+              case FrequencySemantics.ExactHeadwaySchedule =>
+                "exact_headway_schedule"
+            StageRow(
+              "schedule_import_staged_frequency",
+              Vector(
+                "attempt_id",
+                "trip_id",
+                "window_sequence",
+                "start_seconds",
+                "end_seconds",
+                "headway_seconds",
+                "semantics"
+              ),
+              Vector(
+                attempt,
+                value.id.value,
+                index.toLong,
+                window.start.seconds,
+                window.end.seconds,
+                window.headwaySeconds,
+                semantics
+              )
+            )
+        }
+        Vector(parent) ++ stopTimes ++ frequencies
+    Vector(identityRow) ++ content
+
+  private def modeValue(value: TransportMode): (String, Option[String]) =
+    value match
+      case TransportMode.Tram        => ("tram", None)
+      case TransportMode.Metro       => ("metro", None)
+      case TransportMode.Rail        => ("rail", None)
+      case TransportMode.Bus         => ("bus", None)
+      case TransportMode.Ferry       => ("ferry", None)
+      case TransportMode.CableCar    => ("cable_car", None)
+      case TransportMode.Gondola     => ("gondola", None)
+      case TransportMode.Funicular   => ("funicular", None)
+      case TransportMode.Trolleybus  => ("trolleybus", None)
+      case TransportMode.Other(code) => ("other", Some(code))
+      case TransportMode.Unknown     => ("unknown", None)
+
+  private def accessibilityValue(
+      value: AccessibilityStatus
+  ): (Option[String], Option[String]) = value match
+    case AccessibilityStatus.Accessible    => (Some("accessible"), None)
+    case AccessibilityStatus.NotAccessible => (Some("not_accessible"), None)
+    case AccessibilityStatus.InheritedFromParent => (Some("inherited"), None)
+    case AccessibilityStatus.Unknown             => (Some("unknown"), None)
+    case AccessibilityStatus.Other(code)         => (Some("other"), Some(code))
+
+  private def accessRuleValue(
+      value: StopTimeAccessRule
+  ): (Option[String], Option[String]) = value match
+    case StopTimeAccessRule.Regular        => (Some("regular"), None)
+    case StopTimeAccessRule.NotAvailable   => (Some("not_available"), None)
+    case StopTimeAccessRule.ArrangeByPhone => (Some("arrange_by_phone"), None)
+    case StopTimeAccessRule.CoordinateWithDriver =>
+      (Some("coordinate_with_driver"), None)
+    case StopTimeAccessRule.Unknown     => (Some("unknown"), None)
+    case StopTimeAccessRule.Other(code) => (Some("other"), Some(code))
+
+  private def precisionValue(value: TimepointPrecision): String = value match
+    case TimepointPrecision.Exact       => "exact"
+    case TimepointPrecision.Approximate => "approximate"
+
+  private def distanceValue(
+      value: ShapeDistance
+  ): (Option[Double], Option[String], Option[String]) =
+    value.unit match
+      case DistanceUnit.Metres     => (Some(value.value), Some("metres"), None)
+      case DistanceUnit.Kilometres =>
+        (Some(value.value), Some("kilometres"), None)
+      case DistanceUnit.Unknown(code) =>
+        (Some(value.value), Some("unknown"), Some(code))
+
+  private def batchInsert(
+      connection: Connection,
+      table: String,
+      columns: Vector[String],
+      rows: Vector[Vector[Any]]
+  ): Unit =
+    if rows.nonEmpty then
+      val sql =
+        s"INSERT INTO toolycity.$table (${columns.mkString(", ")}) VALUES (${columns.map(_ => "?").mkString(", ")}) ON CONFLICT DO NOTHING"
+      Using.resource(connection.prepareStatement(sql)) { statement =>
+        rows.foreach { values =>
+          values.zipWithIndex.foreach { (value, index) =>
+            setAny(statement, index + 1, value)
+          }
+          statement.addBatch()
+        }
+        statement.executeBatch()
+      }
+
+  private def updateDigest(digest: MessageDigest, value: String): Unit =
+    val bytes = value.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.length).array())
+    digest.update(bytes)
+
+  private def execute(connection: Connection, sql: String)(
+      bind: PreparedStatement => Unit
+  ): Unit =
+    Using.resource(connection.prepareStatement(sql)) { statement =>
+      bind(statement)
+      statement.executeUpdate()
+      ()
+    }
+
+  private def exists(connection: Connection, sql: String)(
+      bind: PreparedStatement => Unit
+  ): Boolean =
+    queryOne(connection, sql)(bind)(_ => true).getOrElse(false)
+
+  private def scalarLong(connection: Connection, sql: String)(
+      bind: PreparedStatement => Unit
+  ): Long =
+    queryOne(connection, sql)(bind)(_.getLong(1)).getOrElse(0L)
+
+  private def queryOne[A](connection: Connection, sql: String)(
+      bind: PreparedStatement => Unit
+  )(read: ResultSet => A): Option[A] =
+    Using.Manager { use =>
+      val statement = use(connection.prepareStatement(sql))
+      bind(statement)
+      val result = use(statement.executeQuery())
+      if result.next() then Some(read(result)) else None
+    }.get
+
+  private def setAny(
+      statement: PreparedStatement,
+      index: Int,
+      value: Any
+  ): Unit = value match
+    case None               => statement.setNull(index, Types.NULL)
+    case Some(actual)       => setAny(statement, index, actual)
+    case value: String      => statement.setString(index, value)
+    case value: Int         => statement.setInt(index, value)
+    case value: Long        => statement.setLong(index, value)
+    case value: Double      => statement.setDouble(index, value)
+    case value: Boolean     => statement.setBoolean(index, value)
+    case value: LocalDate   => statement.setObject(index, value)
+    case value: UUID        => statement.setObject(index, value)
+    case value: Array[Byte] => statement.setBytes(index, value)
+    case null               => statement.setNull(index, Types.NULL)
+    case other              =>
+      throw ScheduleImportFailure(
+        "invalid_schedule",
+        s"unsupported staged value ${other.getClass.getSimpleName}"
+      )
+
+  private def setOptionalString(
+      statement: PreparedStatement,
+      index: Int,
+      value: Option[String]
+  ): Unit =
+    value match
+      case Some(actual) => statement.setString(index, actual)
+      case None         => statement.setNull(index, Types.VARCHAR)
+
+  private def setOptionalInstant(
+      statement: PreparedStatement,
+      index: Int,
+      value: Option[java.time.Instant]
+  ): Unit =
+    value match
+      case Some(actual) =>
+        statement.setObject(
+          index,
+          java.time.OffsetDateTime.ofInstant(actual, java.time.ZoneOffset.UTC)
+        )
+      case None => statement.setNull(index, Types.TIMESTAMP_WITH_TIMEZONE)
+
+  private def encodePurpose(value: AdmissionPurpose): String = value match
+    case AdmissionPurpose.Production           => "production"
+    case AdmissionPurpose.ControlledValidation => "controlled_validation"
+
+private final case class StageRow(
+    table: String,
+    columns: Vector[String],
+    values: Vector[Any]
+)
+
+private enum CompleteResult:
+  case Ready(versionId: ScheduleVersionId)
+  case Materialize(versionId: ScheduleVersionId)
+
+private final case class MaterializationStep(
+    name: String,
+    sourceTable: String,
+    targetTable: String,
+    targetColumns: String,
+    sourceColumns: String
+)
+
+private object MaterializationStep:
+  val steps: Vector[MaterializationStep] = Vector(
+    MaterializationStep(
+      "agency",
+      "schedule_import_staged_agency",
+      "schedule_agency",
+      "agency_id, name, time_zone_id",
+      "source.agency_id, source.name, source.time_zone_id"
+    ),
+    MaterializationStep(
+      "operator",
+      "schedule_import_staged_operator",
+      "schedule_operator",
+      "operator_id, name",
+      "source.operator_id, source.name"
+    ),
+    MaterializationStep(
+      "route",
+      "schedule_import_staged_route",
+      "schedule_route",
+      "route_id, name, short_name, mode, mode_source_code, direction_id, agency_id",
+      "source.route_id, source.name, source.short_name, source.mode, source.mode_source_code, source.direction_id, source.agency_id"
+    ),
+    MaterializationStep(
+      "stop_area",
+      "schedule_import_staged_stop_area",
+      "schedule_stop_area",
+      "stop_area_id, name, latitude, longitude",
+      "source.stop_area_id, source.name, source.latitude, source.longitude"
+    ),
+    MaterializationStep(
+      "stop",
+      "schedule_import_staged_stop",
+      "schedule_stop",
+      "stop_id, name, latitude, longitude, parent_area_id, wheelchair_boarding, wheelchair_boarding_code",
+      "source.stop_id, source.name, source.latitude, source.longitude, source.parent_area_id, source.wheelchair_boarding, source.wheelchair_boarding_code"
+    ),
+    MaterializationStep(
+      "calendar",
+      "schedule_import_staged_calendar",
+      "schedule_service_calendar",
+      "service_id",
+      "source.service_id"
+    ),
+    MaterializationStep(
+      "calendar_weekly",
+      "schedule_import_staged_calendar_weekly",
+      "schedule_calendar_weekly",
+      "service_id, start_date, end_date, monday, tuesday, wednesday, thursday, friday, saturday, sunday",
+      "source.service_id, source.start_date, source.end_date, source.monday, source.tuesday, source.wednesday, source.thursday, source.friday, source.saturday, source.sunday"
+    ),
+    MaterializationStep(
+      "calendar_exception",
+      "schedule_import_staged_calendar_exception",
+      "schedule_calendar_exception",
+      "service_id, service_date, exception_kind",
+      "source.service_id, source.service_date, source.exception_kind"
+    ),
+    MaterializationStep(
+      "shape",
+      "schedule_import_staged_shape",
+      "schedule_route_shape",
+      "shape_id, line_geometry",
+      """source.shape_id, (
+        |SELECT CASE WHEN count(*) >= 2 THEN ST_MakeLine(
+        |  ST_SetSRID(ST_MakePoint(point.longitude, point.latitude), 4326)
+        |  ORDER BY point.sequence
+        |) END
+        |FROM toolycity.schedule_import_staged_shape_point AS point
+        |WHERE point.attempt_id = source.attempt_id
+        |  AND point.shape_id = source.shape_id
+        |)""".stripMargin
+    ),
+    MaterializationStep(
+      "shape_point",
+      "schedule_import_staged_shape_point",
+      "schedule_shape_point",
+      "shape_id, sequence, latitude, longitude, distance, distance_unit, distance_unit_code",
+      "source.shape_id, source.sequence, source.latitude, source.longitude, source.distance, source.distance_unit, source.distance_unit_code"
+    ),
+    MaterializationStep(
+      "trip",
+      "schedule_import_staged_trip",
+      "schedule_trip",
+      "trip_id, route_id, service_id, direction_id, headsign, shape_id",
+      "source.trip_id, source.route_id, source.service_id, source.direction_id, source.headsign, source.shape_id"
+    ),
+    MaterializationStep(
+      "stop_time",
+      "schedule_import_staged_stop_time",
+      "schedule_stop_time",
+      "trip_id, sequence, stop_id, arrival_seconds, departure_seconds, timepoint_precision, pickup_rule, pickup_rule_code, drop_off_rule, drop_off_rule_code",
+      "source.trip_id, source.sequence, source.stop_id, source.arrival_seconds, source.departure_seconds, source.timepoint_precision, source.pickup_rule, source.pickup_rule_code, source.drop_off_rule, source.drop_off_rule_code"
+    ),
+    MaterializationStep(
+      "frequency",
+      "schedule_import_staged_frequency",
+      "schedule_frequency_window",
+      "trip_id, window_sequence, start_seconds, end_seconds, headway_seconds, semantics",
+      "source.trip_id, source.window_sequence, source.start_seconds, source.end_seconds, source.headway_seconds, source.semantics"
+    )
+  )
+
+object ScheduleImportRepository:
+  def apply(
+      transactions: JdbcTransactionRunner,
+      schedules: ScheduleRepository
+  ): ScheduleImportRepository =
+    new ScheduleImportRepository(transactions, schedules)

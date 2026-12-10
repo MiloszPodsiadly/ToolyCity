@@ -1,0 +1,882 @@
+package toolycity
+
+import cats.effect.IO
+import cats.syntax.all.*
+import java.sql.{Connection, PreparedStatement}
+import java.time.{DayOfWeek, Instant, LocalDate, ZoneId}
+import munit.CatsEffectSuite
+import scala.concurrent.duration.*
+import scala.util.Using
+import toolycity.domain.*
+import toolycity.persistence.{PersistenceError, PersistenceFailureKind}
+
+class SchedulePersistenceSuite extends CatsEffectSuite:
+  override val munitIOTimeout = 90.seconds
+  override val munitTimeout = 2.minutes
+
+  test("versioned static schedule records round trip with their constraints") {
+    IntegrationServices.postgres.use { fixture =>
+      val providerId = right(ProviderId.from("schedule-store"))
+      val datasetId = right(DatasetId.from(providerId, "gtfs"))
+      val otherDatasetId = right(DatasetId.from(providerId, "other"))
+      val namespace = SourceNamespace.forDataset(datasetId)
+      val warsaw = ZoneId.of("Europe/Warsaw")
+      val descriptor = right(
+        DatasetDescriptor.from(
+          datasetId,
+          Some("Primary schedule"),
+          SourceFormat.GtfsSchedule,
+          Some(warsaw),
+          Set.empty
+        )
+      )
+      val otherDescriptor = right(
+        DatasetDescriptor.from(
+          otherDatasetId,
+          Some("Other schedule"),
+          SourceFormat.GtfsSchedule,
+          None,
+          Set.empty
+        )
+      )
+      val metadata = right(
+        ProviderMetadata.from(
+          providerId,
+          Some("Schedule provider"),
+          right(
+            ProviderCoverage.from(
+              DeclaredCoverage.ProviderWide,
+              DeclaredCoverage.ProviderWide
+            )
+          ),
+          Vector(descriptor, otherDescriptor),
+          Vector.empty,
+          ProviderCertification.Proposed,
+          ProviderOperationalState.Healthy
+        )
+      )
+      val v1 = right(ScheduleVersionId.from(datasetId, "schedule-v1"))
+      val v2 = right(ScheduleVersionId.from(datasetId, "schedule-v2"))
+      val otherVersionId =
+        right(ScheduleVersionId.from(otherDatasetId, "other-v1"))
+      val validInstant = Instant.parse("2026-12-07T10:15:30.123456Z")
+      val version1 = right(
+        ScheduleVersion.from(
+          v1,
+          Some("source-v1"),
+          Some(validInstant),
+          Some(validInstant),
+          Some(
+            right(
+              EffectivePeriod.from(
+                LocalDate.parse("2026-01-01"),
+                LocalDate.parse("2026-12-31")
+              )
+            )
+          ),
+          Some(warsaw)
+        )
+      )
+      val version2 = right(
+        ScheduleVersion.from(
+          v2,
+          Some("source-v2"),
+          None,
+          None,
+          None,
+          Some(warsaw)
+        )
+      )
+      val otherVersion = right(
+        ScheduleVersion.from(otherVersionId, None, None, None, None)
+      )
+      val agencyId = right(AgencyId.from(namespace, "agency-v1-only"))
+      val corruptAgencyId = right(AgencyId.from(namespace, "corrupt-timezone"))
+      val agency =
+        right(Agency.from(agencyId, Some("City Transit"), Some(warsaw)))
+      val operatorId = right(OperatorId.from(namespace, "operator-01"))
+      val operator = right(Operator.from(operatorId, Some("Transit Operator")))
+      val routeId = right(RouteId.from(namespace, "route-v1-only"))
+      val route = right(
+        Route.from(
+          routeId,
+          Some("Central route"),
+          None,
+          TransportMode.Other("CITY-TRAM"),
+          Some(right(DirectionId.from(namespace, "eastbound"))),
+          Some(agencyId)
+        )
+      )
+      val v2RouteId = right(RouteId.from(namespace, "route-v2"))
+      val v2Route = right(
+        Route.from(v2RouteId, None, Some("R2"), TransportMode.Unknown, None)
+      )
+      val areaId = right(StopAreaId.from(namespace, "area-01"))
+      val position =
+        right(
+          GeoPosition
+            .from(52.2297, 21.0122)
+            .toEither
+            .fold(errors => Left(errors.head), Right(_))
+        )
+      val area =
+        right(StopArea.from(areaId, Some("Central area"), Some(position)))
+      val stopId = right(StopId.from(namespace, "stop-v1-only"))
+      val secondStopId = right(StopId.from(namespace, "stop-02"))
+      val nearStopId = right(StopId.from(namespace, "stop-near"))
+      val edgeStopId = right(StopId.from(namespace, "stop-edge"))
+      val outsideStopId = right(StopId.from(namespace, "stop-outside"))
+      val nearPosition = right(
+        GeoPosition.from(52.2300, 21.0122).toEither.left.map(_.head)
+      )
+      val edgePosition = right(
+        GeoPosition.from(52.2298, 21.0123).toEither.left.map(_.head)
+      )
+      val outsidePosition = right(
+        GeoPosition.from(52.2301, 21.0122).toEither.left.map(_.head)
+      )
+      val stop = right(
+        Stop.from(
+          stopId,
+          Some("Central station"),
+          Some(position),
+          Some(areaId),
+          Some(AccessibilityStatus.Other("future-access-code"))
+        )
+      )
+      val secondStop = right(
+        Stop.from(
+          secondStopId,
+          None,
+          None,
+          None,
+          Some(AccessibilityStatus.Unknown)
+        )
+      )
+      val nearStop = right(
+        Stop.from(
+          nearStopId,
+          Some("Nearby station"),
+          Some(nearPosition),
+          Some(areaId),
+          Some(AccessibilityStatus.Accessible)
+        )
+      )
+      val edgeStop = right(
+        Stop.from(
+          edgeStopId,
+          Some("Viewport edge"),
+          Some(edgePosition),
+          Some(areaId),
+          None
+        )
+      )
+      val outsideStop = right(
+        Stop.from(
+          outsideStopId,
+          Some("Outside viewport"),
+          Some(outsidePosition),
+          Some(areaId),
+          None
+        )
+      )
+      val serviceId = right(ServiceId.from(namespace, "weekday"))
+      val legacyServiceId = right(ServiceId.from(namespace, "legacy-v1-only"))
+      val christmas = right(ServiceDate.from(LocalDate.parse("2026-12-25")))
+      val boxingDay = right(ServiceDate.from(LocalDate.parse("2026-12-26")))
+      val weekly = right(
+        WeeklyService.from(
+          right(ServiceDate.from(LocalDate.parse("2026-01-01"))),
+          right(ServiceDate.from(LocalDate.parse("2026-12-31"))),
+          DayOfWeek.values().toSet
+        )
+      )
+      val calendar1 = right(
+        ServiceCalendar.from(
+          v1,
+          serviceId,
+          Some(weekly),
+          Vector(
+            right(
+              ServiceExceptionDate.from(christmas, ServiceException.Removed)
+            ),
+            right(ServiceExceptionDate.from(boxingDay, ServiceException.Added))
+          )
+        )
+      )
+      val calendar2 = right(
+        ServiceCalendar.from(
+          v2,
+          serviceId,
+          None,
+          Vector(
+            right(ServiceExceptionDate.from(christmas, ServiceException.Added))
+          )
+        )
+      )
+      val shapeId = right(ShapeId.from(namespace, "shape-01"))
+      val secondShapeId = right(ShapeId.from(namespace, "shape-02"))
+      val secondShapePosition = right(
+        GeoPosition.from(52.2307, 21.0222).toEither.left.map(_.head)
+      )
+      val shape1 = right(
+        RouteShape.from(
+          shapeId,
+          v1,
+          Vector(
+            right(
+              ShapePoint.from(
+                right(ShapeSequence.from(1)),
+                position,
+                Some(
+                  right(
+                    ShapeDistance.from(
+                      0.0,
+                      DistanceUnit.Unknown("source-unit-x")
+                    )
+                  )
+                )
+              )
+            ),
+            right(
+              ShapePoint.from(
+                right(ShapeSequence.from(2)),
+                secondShapePosition,
+                None
+              )
+            )
+          )
+        )
+      )
+      val shape2 = right(
+        RouteShape.from(
+          secondShapeId,
+          v1,
+          Vector(
+            right(ShapePoint.from(right(ShapeSequence.from(1)), position, None))
+          )
+        )
+      )
+      val tripId = right(TripId.from(namespace, "trip-v1"))
+      val serviceTime1 = right(ServiceTime.parse("24:10:00"))
+      val serviceTime2 = right(ServiceTime.parse("24:20:00"))
+      val serviceTime3 = right(ServiceTime.parse("25:10:00"))
+      val stopTimes = Vector(
+        right(
+          StopTime.from(
+            right(StopSequence.from(10)),
+            stopId,
+            Some(serviceTime1),
+            Some(serviceTime1),
+            Some(TimepointPrecision.Approximate),
+            Some(StopTimeAccessRule.Other("pickup-x")),
+            Some(StopTimeAccessRule.Unknown)
+          )
+        ),
+        right(
+          StopTime.from(
+            right(StopSequence.from(20)),
+            stopId,
+            Some(serviceTime2),
+            Some(serviceTime2),
+            Some(TimepointPrecision.Exact),
+            Some(StopTimeAccessRule.Regular),
+            None
+          )
+        ),
+        right(
+          StopTime.from(
+            right(StopSequence.from(30)),
+            secondStopId,
+            Some(serviceTime3),
+            Some(serviceTime3),
+            None
+          )
+        )
+      )
+      val frequency = right(
+        FrequencyWindow.from(
+          right(ServiceTime.parse("24:00:00")),
+          right(ServiceTime.parse("26:00:00")),
+          900,
+          FrequencySemantics.ExactHeadwaySchedule
+        )
+      )
+      val trip = right(
+        Trip.from(
+          tripId,
+          v1,
+          routeId,
+          serviceId,
+          None,
+          Some("Central - East"),
+          Some(shapeId),
+          stopTimes,
+          Vector(frequency),
+          Some(warsaw)
+        )
+      )
+      val wrongTimezoneTrip = right(
+        Trip.from(
+          right(TripId.from(namespace, "trip-wrong-timezone")),
+          v1,
+          routeId,
+          serviceId,
+          None,
+          None,
+          Some(shapeId),
+          stopTimes,
+          Vector(frequency),
+          Some(ZoneId.of("Europe/Paris"))
+        )
+      )
+
+      val database = fixture.database
+      val migrator = fixture.migrator
+      val migrations = Database.migrate(database.target, migrator)
+      for
+        _ <- migrations
+        _ <- Database.resource(database).use { db =>
+          for
+            _ <- db.transaction { connection =>
+              db.catalog.registerProviderMetadata(connection, metadata)
+              db.schedules.putVersion(connection, version1)
+              db.schedules.putVersion(connection, version2)
+              db.schedules.putVersion(connection, otherVersion)
+              db.schedules.putAgency(connection, v1, agency)
+              db.schedules.putOperator(connection, v1, operator)
+              db.schedules.putRoute(connection, v1, route)
+              db.schedules.putRoute(connection, v2, v2Route)
+              db.schedules.putStopArea(connection, v1, area)
+              db.schedules.putStop(connection, v1, stop)
+              db.schedules.putStop(connection, v1, secondStop)
+              db.schedules.putStop(connection, v1, nearStop)
+              db.schedules.putStop(connection, v1, edgeStop)
+              db.schedules.putStop(connection, v1, outsideStop)
+              db.schedules.putCalendar(connection, calendar1)
+              db.schedules.putCalendar(connection, calendar2)
+              db.schedules.putShape(connection, shape1)
+              db.schedules.putShape(connection, shape2)
+              db.schedules.putTrip(connection, trip)
+            }
+            _ <- assertForeignKeyNegatives(
+              database,
+              providerId.value,
+              datasetId.value,
+              v1.value,
+              v2.value,
+              otherDatasetId.value,
+              otherVersionId.value
+            )
+            wrongAgencyZone <- db.schedules
+              .putAgency(
+                v1,
+                right(
+                  Agency.from(
+                    corruptAgencyId,
+                    None,
+                    Some(ZoneId.of("Europe/Paris"))
+                  )
+                )
+              )
+              .attempt
+            _ = assert(wrongAgencyZone.isLeft)
+            timezoneMismatch <- db.schedules.putTrip(wrongTimezoneTrip).attempt
+            _ = assert(timezoneMismatch.isLeft)
+            _ <- db.transaction { connection =>
+              execute(
+                connection,
+                """UPDATE toolycity.schedule_version
+                  |SET content_identity = decode(md5(version_id) || md5(version_id), 'hex'),
+                  |    visibility_state = 'ready'
+                  |WHERE provider_id = ?""".stripMargin
+              )(_.setString(1, providerId.value))
+            }
+            storedVersion <- db.schedules.findVersion(v1)
+            _ = assertEquals(storedVersion.flatMap(_.timeZone), Some(warsaw))
+            _ = assertEquals(
+              storedVersion.flatMap(_.publishedAt),
+              Some(validInstant)
+            )
+            storedAgency <- db.schedules.findAgency(v1, agencyId)
+            _ = assertEquals(storedAgency.map(_.timeZone), Some(Some(warsaw)))
+            storedOperator <- db.schedules.findOperator(v1, operatorId)
+            _ = assertEquals(
+              storedOperator.map(_.name),
+              Some(Some("Transit Operator"))
+            )
+            storedRoute <- db.schedules.findRoute(v1, routeId)
+            _ = assert(
+              storedRoute.exists(_.mode == TransportMode.Other("CITY-TRAM"))
+            )
+            storedArea <- db.schedules.findStopArea(v1, areaId)
+            _ = assertEquals(storedArea.flatMap(_.position), Some(position))
+            storedStop <- db.schedules.findStop(v1, stopId)
+            _ = assertEquals(storedStop.flatMap(_.parentAreaId), Some(areaId))
+            _ = assertEquals(
+              storedStop.flatMap(_.wheelchairBoarding),
+              Some(AccessibilityStatus.Other("future-access-code"))
+            )
+            viewport = right(
+              BoundingBox.from(
+                right(Latitude.from(52.2297)),
+                right(Longitude.from(21.0122)),
+                right(Latitude.from(52.2300)),
+                right(Longitude.from(21.0123))
+              )
+            )
+            firstViewportPage <- db.schedules.stopsInViewport(
+              v1,
+              viewport,
+              None,
+              2
+            )
+            _ = assertEquals(
+              firstViewportPage.stops.map(_.id),
+              Vector(edgeStopId, nearStopId)
+            )
+            _ = assertEquals(firstViewportPage.nextAfter, Some(nearStopId))
+            secondViewportPage <- db.schedules.stopsInViewport(
+              v1,
+              viewport,
+              firstViewportPage.nextAfter,
+              2
+            )
+            _ = assertEquals(secondViewportPage.stops.map(_.id), Vector(stopId))
+            _ = assertEquals(secondViewportPage.nextAfter, None)
+            invalidLimit <- db.schedules
+              .stopsInViewport(v1, viewport, None, 0)
+              .attempt
+            excessiveLimit <- db.schedules
+              .stopsInViewport(
+                v1,
+                viewport,
+                None,
+                toolycity.persistence.ScheduleRepository.MaxSpatialResults + 1
+              )
+              .attempt
+            _ = assert(invalidLimit.isLeft && excessiveLimit.isLeft)
+            nearby <- db.schedules.nearbyStops(
+              v1,
+              position,
+              right(NearbyRadius.fromMetres(40.0)),
+              None,
+              10
+            )
+            _ = assertEquals(
+              nearby.stops.map(_.id),
+              Vector(edgeStopId, nearStopId, stopId)
+            )
+            zeroRadius <- db.schedules.nearbyStops(
+              v1,
+              position,
+              right(NearbyRadius.fromMetres(0.0)),
+              None,
+              10
+            )
+            _ = assertEquals(zeroRadius.stops.map(_.id), Vector(stopId))
+            maximumRadius <- db.schedules.nearbyStops(
+              v1,
+              position,
+              right(NearbyRadius.fromMetres(NearbyRadius.maximumMetres)),
+              None,
+              10
+            )
+            _ = assert(maximumRadius.stops.exists(_.id == outsideStopId))
+            isolatedVersion <- db.schedules.stopsInViewport(
+              v2,
+              viewport,
+              None,
+              10
+            )
+            _ = assertEquals(isolatedVersion.stops, Vector.empty)
+            _ <- db.transaction { connection =>
+              val stopGeometry = pointGeometry(
+                connection,
+                providerId.value,
+                datasetId.value,
+                v1.value,
+                stopId.value
+              ).getOrElse(fail("stored stop geometry is missing"))
+              assertEquals(stopGeometry, (4326, 21.0122, 52.2297))
+              val areaGeometry = areaPointGeometry(
+                connection,
+                providerId.value,
+                datasetId.value,
+                v1.value,
+                areaId.value
+              ).getOrElse(fail("stored stop area geometry is missing"))
+              assertEquals(areaGeometry, (4326, 21.0122, 52.2297))
+              val shapeGeometry = lineGeometry(
+                connection,
+                providerId.value,
+                datasetId.value,
+                v1.value,
+                shapeId.value
+              ).getOrElse(fail("stored route geometry is missing"))
+              assertEquals(
+                shapeGeometry,
+                (4326, 2, 2, 21.0122, 52.2297, 21.0222, 52.2307)
+              )
+              assert(
+                !hasLineGeometry(
+                  connection,
+                  providerId.value,
+                  datasetId.value,
+                  v1.value,
+                  secondShapeId.value
+                )
+              )
+            }
+            storedCalendar1 <- db.schedules.findCalendar(v1, serviceId)
+            storedCalendar2 <- db.schedules.findCalendar(v2, serviceId)
+            _ = assert(storedCalendar1.exists(_.runsOn(boxingDay)))
+            _ = assert(!storedCalendar1.exists(_.runsOn(christmas)))
+            _ = assert(storedCalendar2.exists(_.runsOn(christmas)))
+            _ = assertEquals(storedCalendar2.flatMap(_.weekly), None)
+            storedShape1 <- db.schedules.findShape(v1, shapeId)
+            storedShape2 <- db.schedules.findShape(v1, secondShapeId)
+            _ = assert(storedShape1.nonEmpty && storedShape2.nonEmpty)
+            _ = assertEquals(
+              storedShape1.flatMap(_.points.head.distance).map(_.unit),
+              Some(DistanceUnit.Unknown("source-unit-x"))
+            )
+            storedTrip <- db.schedules.findTrip(v1, tripId)
+            actualTrip = storedTrip.getOrElse(fail("persisted trip is missing"))
+            _ = assertEquals(
+              actualTrip.stopTimes.map(_.stopId),
+              Vector(stopId, stopId, secondStopId)
+            )
+            _ = assertEquals(
+              actualTrip.stopTimes.map(_.sequence.value),
+              Vector(10L, 20L, 30L)
+            )
+            _ = assertEquals(
+              actualTrip.stopTimes.head.arrival,
+              Some(serviceTime1)
+            )
+            _ = assertEquals(
+              actualTrip.stopTimes.head.pickupRule,
+              Some(StopTimeAccessRule.Other("pickup-x"))
+            )
+            _ = assertEquals(
+              actualTrip.frequencyWindows.map(_.semantics),
+              Vector(FrequencySemantics.ExactHeadwaySchedule)
+            )
+            _ = assertEquals(actualTrip.scheduleTimezone, Some(warsaw))
+            springDate = right(ServiceDate.from(LocalDate.parse("2026-03-29")))
+            autumnDate = right(ServiceDate.from(LocalDate.parse("2026-10-25")))
+            startTime = right(ServiceTime.parse("24:00:00"))
+            occurrenceAt = (date: ServiceDate) =>
+              val source = right(
+                SourceTripReference.from(
+                  namespace,
+                  Some(actualTrip.id),
+                  Some(actualTrip.routeId),
+                  None,
+                  Some(date),
+                  Some(startTime),
+                  None,
+                  None,
+                  SourceTripRelationship.Scheduled
+                )
+              )
+              val reference = right(
+                TripReference.resolved(
+                  source,
+                  actualTrip,
+                  storedVersion,
+                  storedCalendar1
+                )
+              )
+              right(
+                ScheduledStopOccurrence.from(
+                  reference,
+                  actualTrip,
+                  right(
+                    SourceStopReference
+                      .from(Some(stopId), Some(right(StopSequence.from(20))))
+                  ),
+                  ScheduledEventKind.Arrival
+                )
+              )
+            springOccurrence = occurrenceAt(springDate)
+            autumnOccurrence = occurrenceAt(autumnDate)
+            resolvedStopTime = right(ServiceTime.parse("24:10:00"))
+            _ = assertEquals(springOccurrence.scheduleTimezone, warsaw)
+            _ = assertEquals(autumnOccurrence.scheduleTimezone, warsaw)
+            _ = assertEquals(
+              springOccurrence.scheduledAt,
+              right(ServiceDay.from(springDate, warsaw))
+                .instantFor(resolvedStopTime)
+                .fold(error => fail(error.message), identity)
+            )
+            _ = assertEquals(
+              autumnOccurrence.scheduledAt,
+              right(ServiceDay.from(autumnDate, warsaw))
+                .instantFor(resolvedStopTime)
+                .fold(error => fail(error.message), identity)
+            )
+          yield ()
+        }
+        _ <- Database.resource(database).use { db =>
+          val invalid = right(
+            ScheduleVersion.from(
+              right(ScheduleVersionId.from(datasetId, "submicrosecond")),
+              None,
+              Some(Instant.ofEpochSecond(1L, 123456789L)),
+              None,
+              None,
+              Some(warsaw)
+            )
+          )
+          db.schedules
+            .putVersion(invalid)
+            .attempt
+            .map(result => assert(result.isLeft))
+        }
+      yield ()
+    }
+  }
+
+  private def assertForeignKeyNegatives(
+      database: DatabaseConfig,
+      provider: String,
+      dataset: String,
+      v1: String,
+      v2: String,
+      otherDataset: String,
+      otherVersion: String
+  ): IO[Unit] =
+    def rejected(sql: String)(bind: PreparedStatement => Unit): IO[Unit] =
+      Database.resource(database).use { db =>
+        db.transaction(connection => execute(connection, sql)(bind))
+          .attempt
+          .map { result =>
+            assertEquals(
+              result.fold(error => Some(error), _ => None).collect {
+                case error: PersistenceError =>
+                  error.kind
+              },
+              Some(PersistenceFailureKind.ConstraintViolation)
+            )
+          }
+      }
+
+    val routeWithOldAgency = rejected(
+      """INSERT INTO toolycity.schedule_route
+        |(provider_id, dataset_id, version_id, route_id, mode, agency_id)
+        |VALUES (?, ?, ?, 'invalid-agency-route', 'bus', 'agency-v1-only')""".stripMargin
+    ) { statement =>
+      statement.setString(1, provider)
+      statement.setString(2, dataset)
+      statement.setString(3, v2)
+    }
+    val tripWithOldRoute = rejected(
+      """INSERT INTO toolycity.schedule_trip
+        |(provider_id, dataset_id, version_id, trip_id, route_id, service_id)
+        |VALUES (?, ?, ?, 'invalid-route-trip', 'route-v1-only', 'weekday')""".stripMargin
+    ) { statement =>
+      statement.setString(1, provider)
+      statement.setString(2, dataset)
+      statement.setString(3, v2)
+    }
+    val tripWithOldCalendar = rejected(
+      """INSERT INTO toolycity.schedule_trip
+        |(provider_id, dataset_id, version_id, trip_id, route_id, service_id)
+        |VALUES (?, ?, ?, 'invalid-calendar-trip', 'route-v2', 'legacy-v1-only')""".stripMargin
+    ) { statement =>
+      statement.setString(1, provider)
+      statement.setString(2, dataset)
+      statement.setString(3, v2)
+    }
+    val exceptionWithOldCalendar = rejected(
+      """INSERT INTO toolycity.schedule_calendar_exception
+        |(provider_id, dataset_id, version_id, service_id, service_date, exception_kind)
+        |VALUES (?, ?, ?, 'legacy-v1-only', DATE '2026-12-25', 'added')""".stripMargin
+    ) { statement =>
+      statement.setString(1, provider)
+      statement.setString(2, dataset)
+      statement.setString(3, v2)
+    }
+    val tripWithOldShape = rejected(
+      """INSERT INTO toolycity.schedule_trip
+        |(provider_id, dataset_id, version_id, trip_id, route_id, service_id, shape_id)
+        |VALUES (?, ?, ?, 'invalid-shape-trip', 'route-v2', 'weekday', 'shape-01')""".stripMargin
+    ) { statement =>
+      statement.setString(1, provider)
+      statement.setString(2, dataset)
+      statement.setString(3, v2)
+    }
+    val tripWithOtherDatasetRoute = rejected(
+      """INSERT INTO toolycity.schedule_trip
+        |(provider_id, dataset_id, version_id, trip_id, route_id, service_id)
+        |VALUES (?, ?, ?, 'invalid-other-dataset-trip', 'route-v1-only', 'weekday')""".stripMargin
+    ) { statement =>
+      statement.setString(1, provider)
+      statement.setString(2, otherDataset)
+      statement.setString(3, otherVersion)
+    }
+    val invalidShapeGeometry = rejected(
+      """INSERT INTO toolycity.schedule_route_shape
+        |(provider_id, dataset_id, version_id, shape_id, line_geometry)
+        |VALUES (?, ?, ?, 'invalid-shape-geometry',
+        |  ST_GeomFromText('LINESTRING(181 0,182 0)', 4326))""".stripMargin
+    ) { statement =>
+      statement.setString(1, provider)
+      statement.setString(2, dataset)
+      statement.setString(3, v1)
+    }
+    val stopTimeWithOldStop = for
+      _ <- Database.resource(database).use { db =>
+        db.transaction { connection =>
+          execute(
+            connection,
+            """INSERT INTO toolycity.schedule_trip
+              |(provider_id, dataset_id, version_id, trip_id, route_id, service_id)
+              |VALUES (?, ?, ?, 'v2-trip-for-stop-check', 'route-v2', 'weekday')""".stripMargin
+          ) { statement =>
+            statement.setString(1, provider)
+            statement.setString(2, dataset)
+            statement.setString(3, v2)
+          }
+        }
+      }
+      result <- rejected(
+        """INSERT INTO toolycity.schedule_stop_time
+          |(provider_id, dataset_id, version_id, trip_id, sequence, stop_id)
+          |VALUES (?, ?, ?, 'v2-trip-for-stop-check', 1, 'stop-v1-only')""".stripMargin
+      ) { statement =>
+        statement.setString(1, provider)
+        statement.setString(2, dataset)
+        statement.setString(3, v2)
+      }
+    yield result
+
+    (routeWithOldAgency *> tripWithOldRoute *> tripWithOldCalendar *>
+      exceptionWithOldCalendar *> tripWithOldShape *> tripWithOtherDatasetRoute *>
+      invalidShapeGeometry *> stopTimeWithOldStop)
+
+  private def pointGeometry(
+      connection: Connection,
+      provider: String,
+      dataset: String,
+      version: String,
+      stop: String
+  ): Option[(Int, Double, Double)] =
+    Using.resource(
+      connection.prepareStatement(
+        """SELECT ST_SRID(position), ST_X(position), ST_Y(position)
+          |FROM toolycity.schedule_stop_readable
+          |WHERE provider_id = ? AND dataset_id = ? AND version_id = ? AND stop_id = ?""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, provider)
+      statement.setString(2, dataset)
+      statement.setString(3, version)
+      statement.setString(4, stop)
+      Using.resource(statement.executeQuery()) { result =>
+        Option.when(result.next())(
+          (result.getInt(1), result.getDouble(2), result.getDouble(3))
+        )
+      }
+    }
+
+  private def lineGeometry(
+      connection: Connection,
+      provider: String,
+      dataset: String,
+      version: String,
+      shape: String
+  ): Option[(Int, Int, Int, Double, Double, Double, Double)] =
+    Using.resource(
+      connection.prepareStatement(
+        """SELECT ST_SRID(line_geometry), ST_NDims(line_geometry),
+          |  ST_NPoints(line_geometry),
+          |  ST_X(ST_PointN(line_geometry, 1)), ST_Y(ST_PointN(line_geometry, 1)),
+          |  ST_X(ST_PointN(line_geometry, 2)), ST_Y(ST_PointN(line_geometry, 2))
+          |FROM toolycity.schedule_route_shape_readable
+          |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?
+          |  AND shape_id = ? AND line_geometry IS NOT NULL""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, provider)
+      statement.setString(2, dataset)
+      statement.setString(3, version)
+      statement.setString(4, shape)
+      Using.resource(statement.executeQuery()) { result =>
+        Option.when(result.next())(
+          (
+            result.getInt(1),
+            result.getInt(2),
+            result.getInt(3),
+            result.getDouble(4),
+            result.getDouble(5),
+            result.getDouble(6),
+            result.getDouble(7)
+          )
+        )
+      }
+    }
+
+  private def areaPointGeometry(
+      connection: Connection,
+      provider: String,
+      dataset: String,
+      version: String,
+      area: String
+  ): Option[(Int, Double, Double)] =
+    Using.resource(
+      connection.prepareStatement(
+        """SELECT ST_SRID(position), ST_X(position), ST_Y(position)
+          |FROM toolycity.schedule_stop_area_readable
+          |WHERE provider_id = ? AND dataset_id = ? AND version_id = ? AND stop_area_id = ?""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, provider)
+      statement.setString(2, dataset)
+      statement.setString(3, version)
+      statement.setString(4, area)
+      Using.resource(statement.executeQuery()) { result =>
+        Option.when(result.next())(
+          (result.getInt(1), result.getDouble(2), result.getDouble(3))
+        )
+      }
+    }
+
+  private def hasLineGeometry(
+      connection: Connection,
+      provider: String,
+      dataset: String,
+      version: String,
+      shape: String
+  ): Boolean =
+    Using.resource(
+      connection.prepareStatement(
+        """SELECT line_geometry IS NOT NULL
+          |FROM toolycity.schedule_route_shape_readable
+          |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?
+          |  AND shape_id = ?""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, provider)
+      statement.setString(2, dataset)
+      statement.setString(3, version)
+      statement.setString(4, shape)
+      Using.resource(statement.executeQuery()) { result =>
+        result.next() && result.getBoolean(1)
+      }
+    }
+
+  private def right[A](value: Either[DomainError, A]): A =
+    value.fold(error => fail(error.message), identity)
+
+  private def execute(
+      connection: Connection,
+      sql: String
+  )(bind: PreparedStatement => Unit): Unit =
+    Using.resource(connection.prepareStatement(sql)) { statement =>
+      bind(statement)
+      statement.executeUpdate()
+      ()
+    }

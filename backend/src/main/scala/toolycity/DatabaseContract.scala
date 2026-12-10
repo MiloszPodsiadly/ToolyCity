@@ -3,7 +3,7 @@ package toolycity
 private[toolycity] object DatabaseContract:
   val schemaName = "toolycity"
   val migrationRole = "toolycity_migrator"
-  val requiredSchemaVersion = "1"
+  val requiredSchemaVersion = "8"
   val requiredPostgresMajor = 19
 
   private val compatiblePostgisVersion = """3\.7\.\d+""".r

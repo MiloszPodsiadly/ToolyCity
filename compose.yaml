@@ -143,6 +143,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    volumes:
+      - ./.local/storage:/run/toolycity/storage:ro
     environment:
       TOOLYCITY_HTTP_HOST: 0.0.0.0
       TOOLYCITY_HTTP_PORT: "8080"
@@ -155,6 +157,8 @@ services:
       TOOLYCITY_DB_TIMEOUT_SECONDS: "2"
       TOOLYCITY_DB_POOL_SIZE: "4"
       TOOLYCITY_DB_PASSWORD: ${TOOLYCITY_DB_PASSWORD:?Set a local PostgreSQL application password}
+      TOOLYCITY_STORAGE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-toolycity}
+      TOOLYCITY_STORAGE_MEASUREMENT_PATH: /run/toolycity/storage/measurement.json
       TOOLYCITY_KAFKA_HOST: kafka
       TOOLYCITY_KAFKA_PORT: "29092"
       TOOLYCITY_REDIS_HOST: redis

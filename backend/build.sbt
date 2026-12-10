@@ -44,9 +44,19 @@ lazy val providerSpi = (project in file("modules/provider-spi"))
     ) ++ effectTestLibraries ++ domainTestLibraries
   )
 
+lazy val persistence = (project in file("modules/persistence"))
+  .dependsOn(domain)
+  .settings(
+    name := "toolycity-persistence",
+    libraryDependencies ++= Seq(
+      "org.typelevel" %% "cats-effect" % catsEffectVersion,
+      "com.zaxxer" % "HikariCP" % "7.1.0"
+    )
+  )
+
 lazy val root = (project in file("."))
-  .aggregate(domain, providerSpi)
-  .dependsOn(providerSpi, domain)
+  .aggregate(domain, providerSpi, persistence)
+  .dependsOn(providerSpi, persistence, domain)
   .settings(
     name := "toolycity-backend",
     Compile / run / fork := true,
@@ -59,10 +69,13 @@ lazy val root = (project in file("."))
         converter.toPath((domain / Compile / packageBin).value).toFile
       val providerSpiJar =
         converter.toPath((providerSpi / Compile / packageBin).value).toFile
+      val persistenceJar =
+        converter.toPath((persistence / Compile / packageBin).value).toFile
       val projectJars = Vector(
         applicationJar,
         domainJar,
-        providerSpiJar
+        providerSpiJar,
+        persistenceJar
       ).map { jar =>
         require(
           jar.isFile,
@@ -76,7 +89,8 @@ lazy val root = (project in file("."))
       val packagedClassDirectories = Vector(
         (Compile / classDirectory).value,
         (domain / Compile / classDirectory).value,
-        (providerSpi / Compile / classDirectory).value
+        (providerSpi / Compile / classDirectory).value,
+        (persistence / Compile / classDirectory).value
       ).map(_.getCanonicalFile)
       val unhandledDirectories =
         classpath.filter(_.isDirectory).filterNot { entry =>
@@ -128,13 +142,18 @@ lazy val root = (project in file("."))
         Set(
           "toolycity/Main.class",
           "toolycity/HealthProbe.class",
-          "db/migration/V1__grant_foundation_access.sql"
+          "db/migration/V1__grant_foundation_access.sql",
+          "db/migration/V8__storage_admission_reservations.sql"
         )
       )
       requireEntries(domainJar, Set("toolycity/domain/ProviderMetadata.class"))
       requireEntries(
         providerSpiJar,
         Set("toolycity/provider/TransitProvider.class")
+      )
+      requireEntries(
+        persistenceJar,
+        Set("toolycity/persistence/JdbcTransactionRunner.class")
       )
       val runtimeLibraries = output / "lib"
 

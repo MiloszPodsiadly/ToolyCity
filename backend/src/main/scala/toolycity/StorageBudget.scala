@@ -18,15 +18,40 @@ enum StorageAssessment:
   case LowerBound(status: Option[StorageStatus], observedBytes: Long)
   case Unavailable, Invalid
 
-final class StorageBudget private (val allocation: StorageAllocation):
+enum StorageGrowthKind:
+  case ScheduleImport, RealtimeHistory
+
+final case class StorageGrowthRequest(
+    kind: StorageGrowthKind,
+    rows: Long,
+    estimatedBytes: Long,
+    maximumRows: Long,
+    maximumBytes: Long
+)
+
+final case class StorageGrowthProjection(
+    totalBytes: Long,
+    postgresBytes: Long,
+    availableAfterBytes: Long,
+    status: StorageStatus
+)
+
+final class StorageBudget private (
+    val allocation: StorageAllocation,
+    val ceiling: Long,
+    val normalTarget: Long,
+    warningBoundary: Long,
+    elevatedBoundary: Long,
+    criticalBoundary: Long
+):
   def status(totalBytes: Option[Long]): StorageStatus = totalBytes match
-    case None                                          => StorageStatus.Unknown
-    case Some(bytes) if bytes < 0                      => StorageStatus.Invalid
-    case Some(bytes) if bytes >= StorageBudget.ceiling => StorageStatus.Ceiling
-    case Some(bytes) if bytes > 45_000_000_000L => StorageStatus.Emergency
-    case Some(bytes) if bytes > 40_000_000_000L => StorageStatus.Critical
-    case Some(bytes) if bytes > 35_000_000_000L => StorageStatus.Elevated
-    case Some(bytes) if bytes > StorageBudget.normalTarget =>
+    case None                                    => StorageStatus.Unknown
+    case Some(bytes) if bytes < 0                => StorageStatus.Invalid
+    case Some(bytes) if bytes >= ceiling         => StorageStatus.Ceiling
+    case Some(bytes) if bytes > criticalBoundary => StorageStatus.Emergency
+    case Some(bytes) if bytes > elevatedBoundary => StorageStatus.Critical
+    case Some(bytes) if bytes > warningBoundary  => StorageStatus.Elevated
+    case Some(bytes) if bytes > normalTarget     =>
       StorageStatus.Warning
     case Some(_) => StorageStatus.Normal
 
@@ -41,7 +66,7 @@ final class StorageBudget private (val allocation: StorageAllocation):
         measurement.observedAllocatedBytes match
           case Some(bytes) =>
             StorageAssessment.LowerBound(
-              Option.when(bytes > StorageBudget.normalTarget)(
+              Option.when(bytes > normalTarget)(
                 status(Some(bytes))
               ),
               bytes
@@ -50,6 +75,104 @@ final class StorageBudget private (val allocation: StorageAllocation):
       case MeasurementCompleteness.Unavailable =>
         StorageAssessment.Unavailable
       case MeasurementCompleteness.Invalid => StorageAssessment.Invalid
+
+  def projectGrowth(
+      measurement: StorageMeasurement,
+      expectedProjectName: String,
+      request: StorageGrowthRequest,
+      consumedSinceSample: Long,
+      outstandingReservations: Long
+  ): Either[String, StorageGrowthProjection] =
+    if measurement == null || request == null then
+      Left("storage evidence is unavailable")
+    else if measurement.projectName != expectedProjectName then
+      Left("storage measurement belongs to a different Compose project")
+    else if measurement.completeness != MeasurementCompleteness.Complete ||
+      measurement.inventoryStatus != "complete"
+    then Left("complete storage evidence is required for growth")
+    else if measurement.spaceAvailability.status != "available" ||
+      measurement.spaceAvailability.availableBytes.isEmpty ||
+      measurement.spaceAvailability.coveredVolumes !=
+        measurement.spaceAvailability.expectedVolumes
+    then Left("filesystem free-space evidence is incomplete")
+    else if request.rows < 0L || request.estimatedBytes < 0L ||
+      request.maximumRows <= 0L || request.maximumBytes <= 0L ||
+      request.rows > request.maximumRows ||
+      request.estimatedBytes > request.maximumBytes ||
+      ((request.rows == 0L) != (request.estimatedBytes == 0L))
+    then Left("operation growth estimate exceeds its finite limit")
+    else if consumedSinceSample < 0L || outstandingReservations < 0L then
+      Left("stored storage reservations are invalid")
+    else
+      val postgresBytes = measurement.allocatedBytesByService.get("postgres")
+      val availableBytes = measurement.spaceAvailability.availableBytes
+      val projected = for
+        current <- measurement.observedAllocatedBytes.toRight(
+          "complete allocated storage total is unavailable"
+        )
+        postgres <- postgresBytes.toRight(
+          "PostgreSQL storage allocation is unavailable"
+        )
+        available <- availableBytes.toRight(
+          "filesystem free-space evidence is unavailable"
+        )
+        total <- checkedSum(
+          current,
+          consumedSinceSample,
+          outstandingReservations,
+          request.estimatedBytes
+        )
+        postgresTotal <- checkedSum(
+          postgres,
+          consumedSinceSample,
+          outstandingReservations,
+          request.estimatedBytes
+        )
+        pendingAndGrowth <- checkedSum(
+          consumedSinceSample,
+          outstandingReservations,
+          request.estimatedBytes,
+          allocation.reserve
+        )
+        freeAfter = available - pendingAndGrowth
+        status = this.status(Some(total))
+        _ <- Either.cond(
+          freeAfter >= 0L,
+          (),
+          "filesystem free-space reserve would be breached"
+        )
+        _ <- Either.cond(
+          postgresTotal <= allocation.postgres,
+          (),
+          "PostgreSQL storage allocation would be exceeded"
+        )
+        _ <- Either.cond(
+          allowedStatus(request.kind, status),
+          (),
+          "projected storage pressure denies this operation"
+        )
+      yield StorageGrowthProjection(total, postgresTotal, freeAfter, status)
+      projected
+
+  private def allowedStatus(
+      kind: StorageGrowthKind,
+      status: StorageStatus
+  ): Boolean =
+    kind match
+      case StorageGrowthKind.ScheduleImport =>
+        status == StorageStatus.Normal || status == StorageStatus.Warning
+      case StorageGrowthKind.RealtimeHistory =>
+        status == StorageStatus.Normal || status == StorageStatus.Warning ||
+        status == StorageStatus.Elevated
+
+  private def checkedSum(values: Long*): Either[String, Long] =
+    if values.exists(_ < 0L) then Left("storage byte counts are invalid")
+    else
+      scala.util
+        .Try(values.foldLeft(0L)(Math.addExact))
+        .toEither
+        .left
+        .map(_ => "storage byte count overflowed")
 
 object StorageBudget:
   val ceiling = 50_000_000_000L
@@ -63,6 +186,12 @@ object StorageBudget:
       )
 
   def validate(allocation: StorageAllocation): Either[String, StorageBudget] =
+    configured(allocation, ceiling)
+
+  def configured(
+      allocation: StorageAllocation,
+      ceiling: Long
+  ): Either[String, StorageBudget] =
     val parts = List(
       allocation.postgres,
       allocation.kafka,
@@ -70,19 +199,34 @@ object StorageBudget:
       allocation.logs,
       allocation.reserve
     )
-    if parts.exists(_ < 0) then Left("Storage allocations must be non-negative")
+    if ceiling <= 0L then Left("Storage ceiling must be positive")
+    else if parts.exists(_ < 0) then
+      Left("Storage allocations must be non-negative")
     else
       Try(parts.foldLeft(0L)(Math.addExact)).toEither.left
         .map(_ => "Storage allocations overflow a byte count")
         .flatMap { allocated =>
           Either.cond(
             allocated == ceiling,
-            new StorageBudget(allocation),
+            new StorageBudget(
+              allocation,
+              ceiling,
+              percentage(ceiling, 6),
+              percentage(ceiling, 7),
+              percentage(ceiling, 8),
+              percentage(ceiling, 9)
+            ),
             s"Storage allocations must total $ceiling bytes"
           )
         }
 
-  val initial: StorageBudget = validate(
-    StorageAllocation(16_000_000_000L, 8_000_000_000L, 2_000_000_000L,
-      4_000_000_000L, 20_000_000_000L)
+  private def percentage(total: Long, tenths: Int): Long =
+    ((BigInt(total) * tenths) / 10).longValue
+
+  val initial: StorageBudget = configured(
+    StorageAllocation(
+      16_000_000_000L, 8_000_000_000L, 2_000_000_000L, 4_000_000_000L,
+      20_000_000_000L
+    ),
+    ceiling
   ).fold(message => throw new IllegalStateException(message), identity)
