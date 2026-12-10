@@ -535,6 +535,10 @@ object FeedSnapshot:
                   occurrence.tripInstance.trip.datasetId
                 ),
                 SourceReferenceRole.Trip
+              ) && authorized(
+                scope,
+                occurrence.stopId.namespace,
+                SourceReferenceRole.Stop
               )
             case _ => true
           }

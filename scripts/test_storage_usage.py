@@ -1,4 +1,5 @@
 import importlib.util
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,45 +17,71 @@ SPEC.loader.exec_module(storage_usage)
 
 class StorageMeasurementTests(unittest.TestCase):
     def test_complete_partial_unavailable_and_invalid_sources(self):
-        complete = storage_usage.measurement({
-            name: (lambda: 10) for name in storage_usage.EXPECTED_SOURCES
-        })
+        expected = ("postgres_volume", "backend_logs")
+        complete = storage_usage.measurement(
+            {name: (lambda: 10) for name in expected}, expected,
+            "custom-project", "0" * 64, [],
+        )
         self.assertEqual(complete["completeness"], "complete")
-        self.assertEqual(complete["observed_allocated_bytes"], 70)
+        self.assertEqual(complete["observed_allocated_bytes"], 20)
+        self.assertEqual(complete["coverage"]["measured_sources"], 2)
+        self.assertEqual(complete["project_name"], "custom-project")
 
-        partial = storage_usage.measurement({
-            storage_usage.EXPECTED_SOURCES[0]: lambda: 10,
-            **{
-                name: self.unavailable
-                for name in storage_usage.EXPECTED_SOURCES[1:]
-            },
-        })
+        partial = storage_usage.measurement(
+            {expected[0]: lambda: 10, expected[1]: self.unavailable},
+            expected, "custom-project", "0" * 64, [],
+        )
         self.assertEqual(partial["completeness"], "partial")
         self.assertEqual(partial["observed_allocated_bytes"], 10)
 
-        unavailable = storage_usage.measurement({
-            name: self.unavailable for name in storage_usage.EXPECTED_SOURCES
-        })
+        unavailable = storage_usage.measurement(
+            {name: self.unavailable for name in expected},
+            expected, "custom-project", "0" * 64, [],
+        )
         self.assertEqual(unavailable["completeness"], "unavailable")
         self.assertIsNone(unavailable["observed_allocated_bytes"])
 
-        invalid = storage_usage.measurement({
-            storage_usage.EXPECTED_SOURCES[0]: lambda: -1,
-            **{
-                name: self.unavailable
-                for name in storage_usage.EXPECTED_SOURCES[1:]
-            },
-        })
+        invalid = storage_usage.measurement(
+            {expected[0]: lambda: -1, expected[1]: self.unavailable},
+            expected, "custom-project", "0" * 64, [],
+        )
         self.assertEqual(invalid["completeness"], "invalid")
         self.assertIsNone(invalid["observed_allocated_bytes"])
 
+    def test_unavailable_inventory_downgrades_complete_physical_sources(self):
+        expected = ("postgres_volume",)
+        result = storage_usage.measurement(
+            {expected[0]: lambda: 10}, expected,
+            "toolycity", "0" * 64, ["orphan volume inventory inaccessible"],
+        )
+        self.assertEqual(result["completeness"], "partial")
+        self.assertEqual(result["coverage"]["inventory_status"], "partial")
+        self.assertIn("compose_inventory", result["unavailable_sources"])
+
     def test_total_overflow_is_invalid(self):
-        readers = {name: (lambda: storage_usage.LONG_MAX)
-                   for name in storage_usage.EXPECTED_SOURCES}
-        result = storage_usage.measurement(readers)
+        expected = ("postgres_volume", "kafka_volume")
+        readers = {name: (lambda: storage_usage.LONG_MAX) for name in expected}
+        result = storage_usage.measurement(
+            readers, expected, "toolycity", "0" * 64, [],
+        )
         self.assertEqual(result["completeness"], "invalid")
         self.assertIsNone(result["observed_allocated_bytes"])
         self.assertIn("observed_allocated_bytes", result["invalid_sources"])
+
+    def test_service_allocations_conservatively_count_shared_mounts(self):
+        result = storage_usage.measurement(
+            {"postgres_volume": lambda: 10, "kafka_volume": lambda: 7},
+            ("postgres_volume", "kafka_volume"),
+            "toolycity",
+            "0" * 64,
+            [],
+            {
+                "postgres_volume": ["postgres"],
+                "kafka_volume": ["postgres", "kafka"],
+            },
+        )
+        self.assertEqual(result["allocated_bytes_by_service"]["postgres"], 17)
+        self.assertEqual(result["allocated_bytes_by_service"]["kafka"], 7)
 
     def test_rotated_logs_are_counted_once_by_allocated_blocks(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -81,7 +108,7 @@ class StorageMeasurementTests(unittest.TestCase):
                 observed = storage_usage.allocated_log_path(main, set())
             self.assertEqual(observed, 5 * 512)
 
-    def test_stopped_one_shot_container_logs_are_inspected(self):
+    def test_stopped_container_log_path_is_measured_from_inspect_data(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "migrate-json.log"
             log.write_text("x")
@@ -96,27 +123,157 @@ class StorageMeasurementTests(unittest.TestCase):
                     st_mode=actual.st_mode,
                 )
 
-            def fake_command(*args, **kwargs):
-                if args[-3:] == ("ps", "-aq", "migrate"):
-                    return "stopped-container-id"
-                if args[:2] == ("docker", "inspect"):
-                    return str(log)
-                raise AssertionError(args)
-
-            with (
-                patch.object(storage_usage, "command", fake_command),
-                patch.object(Path, "stat", fake_stat),
-            ):
+            with patch.object(Path, "stat", fake_stat):
                 observed = storage_usage.allocated_logs(
-                    ["docker", "compose"], "migrate"
+                    [{"LogPath": str(log)}], set()
                 )
             self.assertEqual(observed, 4 * 512)
 
     def test_inaccessible_log_path_is_unavailable(self):
-        path = Path("inaccessible-engine-log")
         with patch.object(Path, "is_file", return_value=False):
             with self.assertRaises(storage_usage.SourceUnavailable):
-                storage_usage.allocated_log_path(path, set())
+                storage_usage.allocated_log_path(Path("inaccessible-log"), set())
+
+    def test_bind_mount_counts_allocated_blocks_without_following_symlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "snapshot.json"
+            path.write_text("data")
+            fake = SimpleNamespace(st_dev=1, st_ino=4, st_blocks=3, st_mode=stat.S_IFREG)
+            with (
+                patch.object(storage_usage.os, "lstat", return_value=fake),
+                patch.object(storage_usage.os.path, "isdir", return_value=False),
+            ):
+                self.assertEqual(storage_usage.allocated_bind_path(path, set()), 1536)
+
+    def test_compose_tmpfs_size_is_recorded_as_ram(self):
+        parsed = storage_usage.parse_tmpfs_entry(
+            "backend", "/tmp:size=16m,mode=1777,noexec"
+        )
+        self.assertEqual(parsed["target"], "/tmp")
+        self.assertEqual(parsed["limit_bytes"], 16 * 1024 * 1024)
+        self.assertIsNone(storage_usage.parse_size("unbounded"))
+
+    def test_image_declared_persistent_volume_is_included_and_reported(self):
+        container = {
+            "Id": "container-id",
+            "Config": {"Labels": {
+                "com.docker.compose.project": "custom-project",
+                "com.docker.compose.service": "kafka",
+            }},
+            "State": {"Running": True},
+            "Mounts": [{
+                "Type": "volume",
+                "Name": "anonymous-volume",
+                "Destination": "/mnt/shared/config",
+            }],
+        }
+        responses = {
+            ("docker", "volume", "ls", "-q", "--filter",
+             "label=com.docker.compose.project=custom-project"): "",
+            ("docker", "volume", "inspect", "anonymous-volume"): '[{"Name":"anonymous-volume","Labels":{}}]',
+        }
+
+        def fake_command(*args, **_kwargs):
+            return responses[args]
+
+        with patch.object(storage_usage, "command", fake_command):
+            expected, _readers, inventory, issues, *_ = storage_usage.build_plan(
+                ["docker", "compose"],
+                {"services": {"kafka": {"volumes": [], "tmpfs": []}}},
+                "custom-project",
+                [container],
+            )
+
+        source = storage_usage.mount_source_id("volume", "anonymous-volume")
+        self.assertIn(source, expected)
+        self.assertEqual(issues, [])
+        self.assertIn(
+            source,
+            {item["source"] for item in inventory["persistent"]},
+        )
+        self.assertFalse(
+            any(item["kind"] == "orphan_volume" for item in inventory["persistent"])
+        )
+        self.assertIn(
+            {"source": source, "kind": "image_declared_volume", "service": "kafka", "target": "/mnt/shared/config"},
+            inventory["unexpected_persistent"],
+        )
+
+    def test_storage_identity_tracks_project_container_and_source_inventory(self):
+        with patch.object(storage_usage, "command", return_value="docker-engine"):
+            first = storage_usage.docker_storage_identity(
+                "custom-project", ["project_data"], [{"Id": "container-one"}],
+                ("volume_123", "writable_backend"),
+            )
+            changed = storage_usage.docker_storage_identity(
+                "custom-project", ["project_data"], [{"Id": "container-two"}],
+                ("volume_123", "writable_backend"),
+            )
+        self.assertEqual(len(first), 64)
+        self.assertNotEqual(first, changed)
+
+    def test_backend_classification_uses_verified_custom_project_image_id(self):
+        image_id = "sha256:" + ("a" * 64)
+        config = {"services": {"backend": {"image": "custom-project-app:local"}}}
+        container = {
+            "Image": image_id,
+            "Config": {
+                "Image": "custom-project-app:local",
+                "Labels": {
+                    "com.docker.compose.project": "custom-project",
+                    "com.docker.compose.service": "backend",
+                },
+            },
+        }
+        with patch.object(storage_usage, "command", return_value=image_id) as run:
+            observed = storage_usage.resolve_backend_image(
+                [], config, "custom-project", {"backend": [container]}
+            )
+        self.assertEqual(observed, image_id)
+        run.assert_called_once_with(
+            "docker", "image", "inspect", "--format", "{{.Id}}",
+            "custom-project-app:local",
+        )
+
+    def test_backend_classification_rejects_stale_and_missing_images(self):
+        config = {"services": {"backend": {"image": "project-app:local"}}}
+        container = {
+            "Image": "sha256:" + ("b" * 64),
+            "Config": {
+                "Image": "project-app:local",
+                "Labels": {
+                    "com.docker.compose.project": "project",
+                    "com.docker.compose.service": "backend",
+                },
+            },
+        }
+        with patch.object(
+            storage_usage, "command", return_value="sha256:" + ("a" * 64)
+        ):
+            with self.assertRaises(storage_usage.InvalidMeasurement):
+                storage_usage.resolve_backend_image([], config, "project", {"backend": [container]})
+        with self.assertRaises(storage_usage.SourceUnavailable):
+            storage_usage.resolve_backend_image([], config, "project", {"backend": []})
+
+    def test_classification_failure_does_not_expose_command_output(self):
+        failure = SimpleNamespace(returncode=1, stdout="", stderr="private-value")
+        with patch.object(storage_usage.subprocess, "run", return_value=failure):
+            with self.assertRaises(storage_usage.SourceUnavailable) as error:
+                storage_usage.classify_with_image(
+                    "sha256:" + ("a" * 64), {"schema": storage_usage.SCHEMA}
+                )
+        self.assertNotIn("private-value", str(error.exception))
+
+    def test_snapshot_is_bounded_and_atomically_replaced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "measurement.json"
+            storage_usage.publish_snapshot(output, {"schema": storage_usage.SCHEMA})
+            self.assertIn(storage_usage.SCHEMA, output.read_text())
+            self.assertEqual(list(Path(directory).glob(".measurement-*.tmp")), [])
+            with self.assertRaises(storage_usage.InvalidMeasurement):
+                storage_usage.publish_snapshot(
+                    output, {"payload": "x" * storage_usage.MAX_SNAPSHOT_BYTES}
+                )
 
     def test_missing_volume_and_command_failure_remain_unavailable(self):
         with patch.object(
@@ -124,15 +281,12 @@ class StorageMeasurementTests(unittest.TestCase):
             "command",
             side_effect=subprocess.CalledProcessError(1, "du"),
         ):
-            result = storage_usage.measurement({
-                storage_usage.EXPECTED_SOURCES[0]: lambda: storage_usage.allocated_directory(
-                    ["docker", "compose"], "postgres", "/var/lib/postgresql"
-                ),
-                **{
-                    name: self.unavailable
-                    for name in storage_usage.EXPECTED_SOURCES[1:]
-                },
-            })
+            result = storage_usage.measurement(
+                {"postgres_volume": lambda: storage_usage.allocated_directory(
+                    "container-id", "/var/lib/postgresql"
+                )},
+                ("postgres_volume",), "toolycity", "0" * 64, [],
+            )
         self.assertEqual(result["completeness"], "unavailable")
         self.assertIsNone(result["observed_allocated_bytes"])
 

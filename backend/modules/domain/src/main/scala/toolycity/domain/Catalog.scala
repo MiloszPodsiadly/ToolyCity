@@ -2,6 +2,7 @@ package toolycity.domain
 
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 
 final class Region private (val id: RegionId, val name: Option[String]):
   override def equals(other: Any): Boolean = other match
@@ -131,19 +132,32 @@ object ProviderNetwork:
     then Left(InvalidCatalog("provider-network relationship"))
     else Right(new ProviderNetwork(providerId, networkId))
 
-final class Agency private (val id: AgencyId, val name: Option[String]):
+final class Agency private (
+    val id: AgencyId,
+    val name: Option[String],
+    val timeZone: Option[ZoneId]
+):
   override def equals(other: Any): Boolean = other match
     case that: Agency => id == that.id
     case _            => false
   override def hashCode(): Int = id.hashCode
 
 object Agency:
-  def from(id: AgencyId, name: Option[String]): Either[DomainError, Agency] =
-    if IdentifierValidation.isNull(id) then Left(InvalidCatalog("agency id"))
+  def from(
+      id: AgencyId,
+      name: Option[String],
+      timeZone: Option[ZoneId] = None
+  ): Either[DomainError, Agency] =
+    if IdentifierValidation.isNull(id) || timeZone == null then
+      Left(InvalidCatalog("agency fields"))
     else
       CatalogValidation
         .optionalName(name, "agency name")
-        .map(_ => new Agency(id, name))
+        .flatMap { _ =>
+          if timeZone.exists(IdentifierValidation.isNull) then
+            Left(InvalidCatalog("agency timezone"))
+          else Right(new Agency(id, name, timeZone))
+        }
 
 final class Operator private (val id: OperatorId, val name: Option[String]):
   override def equals(other: Any): Boolean = other match
@@ -317,7 +331,8 @@ final class ScheduleVersion private (
     val sourceVersionLabel: Option[String],
     val publishedAt: Option[Instant],
     val retrievedAt: Option[Instant],
-    val effectivePeriod: Option[EffectivePeriod]
+    val effectivePeriod: Option[EffectivePeriod],
+    val timeZone: Option[ZoneId]
 ):
   def datasetId: DatasetId = id.datasetId
 
@@ -327,16 +342,17 @@ object ScheduleVersion:
       sourceVersionLabel: Option[String],
       publishedAt: Option[Instant],
       retrievedAt: Option[Instant],
-      effectivePeriod: Option[EffectivePeriod]
+      effectivePeriod: Option[EffectivePeriod],
+      timeZone: Option[ZoneId] = None
   ): Either[DomainError, ScheduleVersion] =
-    if id == null || sourceVersionLabel == null || publishedAt == null || retrievedAt == null || effectivePeriod == null
+    if id == null || sourceVersionLabel == null || publishedAt == null || retrievedAt == null || effectivePeriod == null || timeZone == null
     then Left(InvalidSchedule("schedule version fields must be present"))
     else if sourceVersionLabel.exists(
         IdentifierValidation.isNull
       ) || publishedAt.exists(IdentifierValidation.isNull) || retrievedAt
         .exists(IdentifierValidation.isNull) || effectivePeriod.exists(
         IdentifierValidation.isNull
-      )
+      ) || timeZone.exists(IdentifierValidation.isNull)
     then
       Left(InvalidSchedule("schedule version optional values must not be null"))
     else
@@ -346,6 +362,7 @@ object ScheduleVersion:
           sourceVersionLabel,
           publishedAt,
           retrievedAt,
-          effectivePeriod
+          effectivePeriod,
+          timeZone
         )
       )

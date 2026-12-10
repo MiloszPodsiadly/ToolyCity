@@ -1,66 +1,235 @@
 package toolycity
 
-import io.circe.{HCursor, Json}
+import io.circe.{ACursor, HCursor, Json}
 import io.circe.jawn.{parse as parseJson}
+import java.nio.charset.StandardCharsets
+import java.time.{DateTimeException, Duration, Instant}
+import java.time.temporal.ChronoUnit
 
 enum MeasurementCompleteness:
   case Complete, Partial, Unavailable, Invalid
+
+final case class StorageSpaceAvailability(
+    status: String,
+    availableBytes: Option[Long],
+    coveredVolumes: Int,
+    expectedVolumes: Int,
+    unavailableSources: Map[String, String]
+)
+
+final case class HostStorageMeasurement(
+    status: String,
+    allocatedBytes: Option[Long],
+    reason: String
+)
 
 final case class StorageMeasurement(
     completeness: MeasurementCompleteness,
     observedAllocatedBytes: Option[Long],
     allocatedBytes: Map[String, Long],
     unavailableSources: Map[String, String],
-    invalidSources: Map[String, String]
+    invalidSources: Map[String, String],
+    sampledAt: Instant,
+    projectName: String,
+    storageIdentity: String,
+    expectedSources: Set[String],
+    allocatedBytesByService: Map[String, Long] = Map.empty,
+    coverageStatus: String,
+    inventoryStatus: String,
+    spaceAvailability: StorageSpaceAvailability,
+    hostStorage: HostStorageMeasurement
 )
 
 object StorageMeasurement:
-  private val schema = "toolycity.storage-usage.v1"
-  private val expectedSources = Set(
-    "postgres_volume",
-    "kafka_volume",
-    "postgres_logs",
-    "kafka_logs",
-    "redis_logs",
-    "backend_logs",
-    "migrate_logs"
-  )
+  private val schema = "toolycity.storage-usage.v2"
+  private val schemaVersion = 2
+  private val maxInputBytes = 64 * 1024
+  private val maxSources = 128
+  private val maxAge = Duration.ofMinutes(5)
+  private val sourcePattern = "[a-z][a-z0-9_]{0,63}"
+  private val projectPattern = "[a-z0-9][a-z0-9_-]{0,62}"
+  private val identityPattern = "[0-9a-f]{64}"
+  private val reservedSources = Set("compose_inventory")
 
-  def parse(input: String): Either[String, StorageMeasurement] =
-    parseJson(input).left.map(_.toString).flatMap(decode)
+  def parse(
+      input: String,
+      now: Instant = Instant.now()
+  ): Either[String, StorageMeasurement] =
+    if input.getBytes(StandardCharsets.UTF_8).length > maxInputBytes then
+      Left("storage measurement exceeds the supported size")
+    else
+      parseJson(input).left
+        .map(_ => "storage measurement is not valid JSON")
+        .flatMap(json => decode(json, now))
 
-  private def decode(json: Json): Either[String, StorageMeasurement] =
+  private def decode(
+      json: Json,
+      now: Instant
+  ): Either[String, StorageMeasurement] =
     val cursor = json.hcursor
+    val coverage = cursor.downField("coverage")
+    val space = cursor.downField("available_space")
+    val hostStorage = cursor.downField("host_wide_vhdx")
     for
-      actualSchema <- cursor.get[String]("schema").left.map(_.getMessage)
+      actualSchema <- cursor
+        .get[String]("schema")
+        .left
+        .map(_ => "storage schema is missing")
       _ <- Either.cond(actualSchema == schema, (), "unsupported storage schema")
+      actualVersion <- cursor
+        .get[Int]("schema_version")
+        .left
+        .map(_ => "storage schema version is missing")
+      _ <- Either.cond(
+        actualVersion == schemaVersion,
+        (),
+        "unsupported storage schema version"
+      )
+      sampledAtText <- cursor
+        .get[String]("sampled_at_utc")
+        .left
+        .map(_ => "storage sample timestamp is missing")
+      sampledAt <- parseTimestamp(sampledAtText)
+      _ <- validateFreshness(sampledAt, now)
+      projectName <- cursor
+        .get[String]("project_name")
+        .left
+        .map(_ => "Compose project identity is missing")
+      _ <- Either.cond(
+        projectName.matches(projectPattern),
+        (),
+        "Compose project identity is invalid"
+      )
+      storageIdentity <- cursor
+        .get[String]("storage_identity")
+        .left
+        .map(_ => "storage identity is missing")
+      _ <- Either.cond(
+        storageIdentity.matches(identityPattern),
+        (),
+        "storage identity is invalid"
+      )
       completenessName <- cursor
         .get[String]("completeness")
         .left
-        .map(_.getMessage)
+        .map(_ => "storage completeness is missing")
       completeness <- decodeCompleteness(completenessName)
       observed <- requiredOptionalLong(cursor, "observed_allocated_bytes")
+      expectedList <- cursor
+        .get[List[String]]("expected_sources")
+        .left
+        .map(_ => "expected storage sources are missing")
+      expected = expectedList.toSet
+      _ <- Either.cond(
+        expectedList.nonEmpty && expectedList.size == expected.size &&
+          expectedList.size <= maxSources && expected.forall(
+            _.matches(sourcePattern)
+          ),
+        (),
+        "expected storage source inventory is invalid"
+      )
+      allocatedByService <- cursor
+        .get[Option[Map[String, Long]]]("allocated_bytes_by_service")
+        .left
+        .map(_ => "service storage allocations are invalid")
+        .map(_.getOrElse(Map.empty))
       allocated <- cursor
         .get[Map[String, Long]]("allocated_bytes")
         .left
-        .map(_.getMessage)
+        .map(_ => "allocated storage sources are invalid")
       unavailable <- cursor
         .get[Map[String, String]]("unavailable_sources")
         .left
-        .map(_.getMessage)
+        .map(_ => "unavailable storage sources are invalid")
       invalid <- cursor
         .get[Map[String, String]]("invalid_sources")
         .left
-        .map(_.getMessage)
+        .map(_ => "invalid storage sources are invalid")
+      coverageStatus <- coverage
+        .get[String]("status")
+        .left
+        .map(_ => "storage coverage status is missing")
+      measuredCount <- coverage
+        .get[Int]("measured_sources")
+        .left
+        .map(_ => "storage coverage count is invalid")
+      expectedCount <- coverage
+        .get[Int]("expected_sources")
+        .left
+        .map(_ => "storage coverage count is invalid")
+      inventoryStatus <- coverage
+        .get[String]("inventory_status")
+        .left
+        .map(_ => "storage inventory status is missing")
+      availabilityStatus <- space
+        .get[String]("status")
+        .left
+        .map(_ => "filesystem availability status is missing")
+      availableBytes <- requiredOptionalLong(space, "bytes")
+      coveredVolumes <- space
+        .get[Int]("covered_volumes")
+        .left
+        .map(_ => "filesystem availability coverage is invalid")
+      expectedVolumes <- space
+        .get[Int]("expected_volumes")
+        .left
+        .map(_ => "filesystem availability coverage is invalid")
+      unavailableSpaceSources <- space
+        .get[Map[String, String]]("unavailable_sources")
+        .left
+        .map(_ => "filesystem availability sources are invalid")
+      hostStorageStatus <- hostStorage
+        .get[String]("status")
+        .left
+        .map(_ => "host storage status is missing")
+      hostStorageBytes <- requiredOptionalLong(hostStorage, "bytes")
+      hostStorageReason <- hostStorage
+        .get[String]("reason")
+        .left
+        .map(_ => "host storage scope is missing")
       measurement = StorageMeasurement(
         completeness,
         observed,
         allocated,
         unavailable,
-        invalid
+        invalid,
+        sampledAt,
+        projectName,
+        storageIdentity,
+        expected,
+        allocatedByService,
+        coverageStatus,
+        inventoryStatus,
+        StorageSpaceAvailability(
+          availabilityStatus,
+          availableBytes,
+          coveredVolumes,
+          expectedVolumes,
+          unavailableSpaceSources
+        ),
+        HostStorageMeasurement(
+          hostStorageStatus,
+          hostStorageBytes,
+          hostStorageReason
+        )
       )
-      _ <- validate(measurement)
+      _ <- validate(measurement, measuredCount, expectedCount)
     yield measurement
+
+  private def parseTimestamp(value: String): Either[String, Instant] =
+    try Right(Instant.parse(value).truncatedTo(ChronoUnit.MICROS))
+    catch
+      case _: DateTimeException => Left("storage sample timestamp is invalid")
+
+  private def validateFreshness(
+      sampledAt: Instant,
+      now: Instant
+  ): Either[String, Unit] =
+    if sampledAt.isAfter(now) then
+      Left("storage sample timestamp is in the future")
+    else if Duration.between(sampledAt, now).compareTo(maxAge) > 0 then
+      Left("storage measurement is stale")
+    else Right(())
 
   private def decodeCompleteness(
       value: String
@@ -73,13 +242,13 @@ object StorageMeasurement:
       case _             => Left("invalid storage completeness")
 
   private def requiredOptionalLong(
-      cursor: HCursor,
+      cursor: ACursor,
       key: String
   ): Either[String, Option[Long]] =
     cursor
       .get[Json](key)
       .left
-      .map(_.getMessage)
+      .map(_ => s"$key is missing")
       .flatMap { json =>
         if json.isNull then Right(None)
         else
@@ -89,22 +258,66 @@ object StorageMeasurement:
       }
 
   private def validate(
-      measurement: StorageMeasurement
+      measurement: StorageMeasurement,
+      measuredCount: Int,
+      expectedCount: Int
   ): Either[String, Unit] =
     val measured = measurement.allocatedBytes.keySet
     val unavailable = measurement.unavailableSources.keySet
-    val invalid = measurement.invalidSources.keySet -- Set(
-      "observed_allocated_bytes"
-    )
-    val known = measured ++ unavailable ++ invalid
+    val invalid = measurement.invalidSources.keySet
+    val reserved = reservedSources ++ Set("observed_allocated_bytes")
+    val classifiedExpected = (measured ++ unavailable ++ invalid) -- reserved
     val overlaps =
       measured.intersect(unavailable) ++ measured.intersect(invalid) ++
         unavailable.intersect(invalid)
 
     if measurement.allocatedBytes.values.exists(_ < 0) then
       Left("allocated byte counts must be non-negative")
-    else if (known -- expectedSources).nonEmpty || overlaps.nonEmpty then
-      Left("measurement sources are unknown or contradictory")
+    else if measurement.allocatedBytesByService.values.exists(_ < 0) ||
+      measurement.allocatedBytesByService.keys.exists(name =>
+        !Set("postgres", "kafka", "redis", "logs").contains(name)
+      )
+    then Left("service storage allocations are invalid")
+    else if measurement.observedAllocatedBytes.exists(total =>
+        measurement.allocatedBytesByService.values.exists(_ > total)
+      )
+    then Left("service storage allocation exceeds the project total")
+    else if measurement.unavailableSources.values.exists(_.isEmpty) ||
+      measurement.invalidSources.values.exists(_.isEmpty)
+    then Left("storage source status must include a reason")
+    else if (measured ++ unavailable ++ invalid).exists(source =>
+        !source.matches(sourcePattern) && !reserved.contains(source)
+      ) || overlaps.nonEmpty || classifiedExpected != measurement.expectedSources
+    then Left("measurement sources are unknown or contradictory")
+    else if measuredCount != measured.size || expectedCount != measurement.expectedSources.size
+    then Left("storage coverage does not match the source inventory")
+    else if measurement.coverageStatus != completenessName(
+        measurement.completeness
+      )
+    then Left("storage coverage status contradicts completeness")
+    else if measurement.inventoryStatus != "complete" &&
+      measurement.inventoryStatus != "partial"
+    then Left("storage inventory status is invalid")
+    else if measurement.completeness == MeasurementCompleteness.Complete &&
+      measurement.inventoryStatus != "complete"
+    then Left("complete measurements require a complete mount inventory")
+    else if measurement.spaceAvailability.availableBytes.exists(_ < 0) then
+      Left("available filesystem bytes must be non-negative")
+    else if measurement.spaceAvailability.expectedVolumes <= 0 ||
+      measurement.spaceAvailability.coveredVolumes < 0 ||
+      measurement.spaceAvailability.coveredVolumes >
+        measurement.spaceAvailability.expectedVolumes
+    then Left("filesystem availability coverage is invalid")
+    else if !validAvailability(measurement.spaceAvailability) then
+      Left("filesystem availability status contradicts coverage")
+    else if measurement.hostStorage.status != "available" &&
+      measurement.hostStorage.status != "unavailable"
+    then Left("host storage status is invalid")
+    else if measurement.hostStorage.allocatedBytes.exists(_ < 0) ||
+      measurement.hostStorage.reason.isEmpty ||
+      (measurement.hostStorage.status == "available") !=
+        measurement.hostStorage.allocatedBytes.nonEmpty
+    then Left("host storage scope is inconsistent")
     else
       val total =
         try
@@ -115,14 +328,14 @@ object StorageMeasurement:
 
       measurement.completeness match
         case MeasurementCompleteness.Complete =>
-          if measured != expectedSources ||
+          if measured != measurement.expectedSources ||
             measurement.unavailableSources.nonEmpty ||
             measurement.invalidSources.nonEmpty
-          then Left("complete measurements require all sources")
+          then Left("complete measurements require every physical source")
           else validateTotal(measurement.observedAllocatedBytes, total)
         case MeasurementCompleteness.Partial =>
-          if measured.isEmpty || unavailable.isEmpty ||
-            measurement.invalidSources.nonEmpty || known != expectedSources
+          if measured.isEmpty || invalid.nonEmpty ||
+            unavailable.isEmpty
           then
             Left(
               "partial measurements require measured and unavailable sources"
@@ -132,14 +345,16 @@ object StorageMeasurement:
           Either.cond(
             measured.isEmpty &&
               measurement.observedAllocatedBytes.isEmpty &&
-              unavailable == expectedSources &&
-              measurement.invalidSources.isEmpty,
+              invalid.isEmpty &&
+              (unavailable intersect measurement.expectedSources) ==
+              measurement.expectedSources &&
+              (invalid intersect measurement.expectedSources).isEmpty,
             (),
-            "unavailable measurements cannot contain observed bytes"
+            "unavailable measurements cannot contain physical bytes"
           )
         case MeasurementCompleteness.Invalid =>
-          if measurement.invalidSources.isEmpty || known != expectedSources then
-            Left("invalid measurements require a reason for every source")
+          if invalid.isEmpty then
+            Left("invalid measurements require an invalid source")
           else if measurement.allocatedBytes.isEmpty then
             Either.cond(
               measurement.observedAllocatedBytes.isEmpty,
@@ -149,11 +364,31 @@ object StorageMeasurement:
           else if total.isEmpty then
             Either.cond(
               measurement.observedAllocatedBytes.isEmpty &&
-                measurement.invalidSources.contains("observed_allocated_bytes"),
+                invalid.contains("observed_allocated_bytes"),
               (),
               "overflowed totals must be marked invalid"
             )
           else validateTotal(measurement.observedAllocatedBytes, total)
+
+  private def completenessName(value: MeasurementCompleteness): String =
+    value.toString.toLowerCase(java.util.Locale.ROOT)
+
+  private def validAvailability(value: StorageSpaceAvailability): Boolean =
+    val failedCount = value.expectedVolumes - value.coveredVolumes
+    val errorsValid = value.unavailableSources.size == failedCount &&
+      value.unavailableSources.keys.forall(_.matches(sourcePattern)) &&
+      value.unavailableSources.values.forall(_.nonEmpty)
+    value.status match
+      case "available" =>
+        value.availableBytes.nonEmpty &&
+        value.coveredVolumes == value.expectedVolumes && errorsValid
+      case "partial" =>
+        value.availableBytes.nonEmpty &&
+        value.coveredVolumes > 0 && value.coveredVolumes < value.expectedVolumes &&
+        errorsValid
+      case "unavailable" =>
+        value.availableBytes.isEmpty && value.coveredVolumes == 0 && errorsValid
+      case _ => false
 
   private def validateTotal(
       observed: Option[Long],
