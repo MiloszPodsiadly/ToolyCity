@@ -78,7 +78,7 @@ jobs:
           env_file="$RUNNER_TEMP/${project}.env"
           printf 'TOOLYCITY_CI_PROJECT=%s\n' "$project" >> "$GITHUB_ENV"
           printf 'TOOLYCITY_CI_ENV_FILE=%s\n' "$env_file" >> "$GITHUB_ENV"
-          printf 'TOOLYCITY_DB_NAME=toolycity\nTOOLYCITY_HTTP_PORT=8080\n' > "$env_file"
+          printf 'TOOLYCITY_DB_NAME=toolycity\nTOOLYCITY_HTTP_PORT=8080\nTOOLYCITY_TEST_STORAGE_PATH=%s/.local/storage\n' "$GITHUB_WORKSPACE" > "$env_file"
           for name in TOOLYCITY_POSTGRES_ADMIN_PASSWORD TOOLYCITY_MIGRATION_PASSWORD TOOLYCITY_DB_PASSWORD TOOLYCITY_REDIS_PASSWORD; do
             value="$(openssl rand -hex 32)"
             printf '::add-mask::%s\n' "$value"
@@ -90,7 +90,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          compose=(docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file infrastructure/docker/images.env --env-file "$TOOLYCITY_CI_ENV_FILE")
+          compose=(docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file infrastructure/docker/images.env --env-file "$TOOLYCITY_CI_ENV_FILE" --file compose.yaml --file backend/integration/compose.storage-test.yaml)
           "${compose[@]}" config --quiet
           "${compose[@]}" pull postgres kafka redis
           source infrastructure/docker/images.env
@@ -118,7 +118,9 @@ jobs:
               toolycity/persistence/JdbcTransactionRunner.class \
               toolycity/persistence/RealtimeRepository.class \
               db/migration/V1__grant_foundation_access.sql \
-              db/migration/V11__bounded_retention_cleanup.sql; do
+              db/migration/V11__bounded_retention_cleanup.sql \
+              db/migration/V12__persistent_storage_identity.sql \
+              db/migration/V13__retention_progress_and_validation_staging.sql; do
               matches=0
               for archive in "$artifact_dir"/*.jar; do
                 if jar tf "$archive" | grep -Fxq "$entry"; then
@@ -191,6 +193,18 @@ jobs:
           fi
           test "$ready" = "true"
           test "$(docker inspect --format '{{.State.Health.Status}}' "$backend_id")" = "healthy"
+          python3 scripts/storage-usage.py \
+            --project-name "$TOOLYCITY_CI_PROJECT" \
+            --env-file "$TOOLYCITY_CI_ENV_FILE" \
+            --compose-override backend/integration/compose.storage-test.yaml \
+            --output .local/storage/measurement.json
+          port_mapping="$("${compose[@]}" port postgres 5432)"
+          source "$TOOLYCITY_CI_ENV_FILE"
+          export TOOLYCITY_DB_HOST=127.0.0.1
+          export TOOLYCITY_DB_PORT="${port_mapping##*:}"
+          export TOOLYCITY_STORAGE_PROJECT_NAME="$TOOLYCITY_CI_PROJECT"
+          export TOOLYCITY_STORAGE_MEASUREMENT_PATH="$PWD/.local/storage/measurement.json"
+          sbt "integration/Test/runMain toolycity.CollectorAdmissionVerification"
           curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/health/live > /dev/null
           metrics="$(curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/metrics)"
           for dependency in postgres kafka redis; do

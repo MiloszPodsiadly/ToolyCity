@@ -79,7 +79,7 @@ class CatalogPersistenceSuite extends CatsEffectSuite:
         "Cafe\u0301" -> decomposedUnicodeId
       )
       val target = fixture.database.target
-      val migrate = Database.migrate(target, fixture.migrator)
+      val migrate = IntegrationServices.migrate(fixture)
 
       for
         _ <- migrate

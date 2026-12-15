@@ -138,7 +138,7 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
 
       for
         metrics <- IntegrationServices.runtimeMetrics
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database, metrics, metrics).use {
           firstDatabase =>
             Database.resource(fixture.database, metrics, metrics).use {
@@ -302,6 +302,7 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
               .reserve(UUID.randomUUID(), dataset, 10L, 10_000L)
               .attempt
             _ = assert(missingEvidence.isLeft)
+            _ <- IntegrationServices.restoreStorageMeasurementIdentity(fixture)
             _ <- IntegrationServices.refreshStorageEvidence(
               fixture.storageMeasurementPath,
               1_002_000L,

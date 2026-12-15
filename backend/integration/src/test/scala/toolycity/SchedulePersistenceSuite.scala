@@ -443,7 +443,7 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
 
       val database = fixture.database
       val migrator = fixture.migrator
-      val migrations = Database.migrate(database.target, migrator)
+      val migrations = IntegrationServices.migrate(fixture)
       for
         _ <- migrations
         _ <- Database.resource(database).use { db =>

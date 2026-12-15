@@ -1,6 +1,7 @@
 package toolycity
 
 import cats.effect.{IO, Resource}
+import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import ciris.Secret
 import com.comcast.ip4s.{Host, Port, SocketAddress}
@@ -26,6 +27,8 @@ import toolycity.provider.{
 }
 
 object IntegrationServices:
+  private lazy val postgresGate: IO[Semaphore[IO]] = Semaphore[IO](1)
+
   def runtimeMetrics: IO[RuntimeMetrics] =
     for
       logger <- IO.pure(
@@ -92,59 +95,113 @@ object IntegrationServices:
     )
 
   def postgres: Resource[IO, Postgres] =
-    storageEvidence.flatMap { _ =>
-      Resource
-        .make(IO.blocking {
-          val app = DatabaseCredentials(
-            "toolycity_app",
-            Secret(UUID.randomUUID().toString)
-          )
-          val migrator = DatabaseCredentials(
-            "toolycity_migrator",
-            Secret(UUID.randomUUID().toString)
-          )
-          val image = ContainerImages
-            .image("POSTGIS_IMAGE")
-            .asCompatibleSubstituteFor("postgres")
-          val container = new PostgreSQLContainer(image)
-          container.withDatabaseName("toolycity")
-          container.withStartupTimeout(Duration.ofSeconds(60))
-          container.withEnv("TOOLYCITY_DB_PASSWORD", app.password.value)
-          container
-            .withEnv("TOOLYCITY_MIGRATION_PASSWORD", migrator.password.value)
-          container.withCopyFileToContainer(
-            MountableFile.forHostPath(ContainerImages.postgresBootstrap, 493),
-            "/docker-entrypoint-initdb.d/20-toolycity-roles.sh"
-          )
-          (container, app, migrator)
-        }) { (container, _, _) =>
-          IO.blocking(container.close())
-        }
-        .evalMap { (container, app, migrator) =>
-          IO.blocking {
-            container.start()
-            val target = DatabaseTarget(
-              Host.fromString(container.getHost).get,
-              Port.fromInt(container.getMappedPort(5432)).get,
-              container.getDatabaseName,
-              3
+    Resource.eval(postgresGate).flatMap(_.permit) *>
+      storageEvidence.flatMap { _ =>
+        Resource
+          .make(IO.blocking {
+            val app = DatabaseCredentials(
+              "toolycity_app",
+              Secret(UUID.randomUUID().toString)
             )
-            val admin = DatabaseCredentials(
-              container.getUsername,
-              Secret(container.getPassword)
+            val migrator = DatabaseCredentials(
+              "toolycity_migrator",
+              Secret(UUID.randomUUID().toString)
             )
-            Postgres(
-              container,
-              DatabaseConfig(target, app, 4),
-              migrator,
-              admin,
-              Paths.get(
-                System.getProperty("toolycity.storage.measurement.path")
-              )
+            val image = ContainerImages
+              .image("POSTGIS_IMAGE")
+              .asCompatibleSubstituteFor("postgres")
+            val container = new PostgreSQLContainer(image)
+            container.withDatabaseName("toolycity")
+            container.withStartupTimeout(Duration.ofSeconds(60))
+            container.withEnv("TOOLYCITY_DB_PASSWORD", app.password.value)
+            container
+              .withEnv("TOOLYCITY_MIGRATION_PASSWORD", migrator.password.value)
+            container.withCopyFileToContainer(
+              MountableFile.forHostPath(ContainerImages.postgresBootstrap, 493),
+              "/docker-entrypoint-initdb.d/20-toolycity-roles.sh"
             )
+            (container, app, migrator)
+          }) { (container, _, _) =>
+            IO.blocking(container.close())
           }
-        }
-    }
+          .evalMap { (container, app, migrator) =>
+            IO.blocking {
+              container.start()
+              val target = DatabaseTarget(
+                Host.fromString(container.getHost).get,
+                Port.fromInt(container.getMappedPort(5432)).get,
+                container.getDatabaseName,
+                3
+              )
+              val admin = DatabaseCredentials(
+                container.getUsername,
+                Secret(container.getPassword)
+              )
+              Postgres(
+                container,
+                DatabaseConfig(target, app, 4),
+                migrator,
+                admin,
+                Paths.get(
+                  System.getProperty("toolycity.storage.measurement.path")
+                )
+              )
+            }
+          }
+      }
+
+  def migrate(fixture: Postgres): IO[Int] =
+    Database
+      .migrate(fixture.database.target, fixture.migrator)
+      .flatTap(_ =>
+        refreshMeasurementIdentity(
+          fixture.storageMeasurementPath,
+          fixture.database
+        )
+      )
+
+  def restoreStorageMeasurementIdentity(fixture: Postgres): IO[Unit] =
+    refreshMeasurementIdentity(
+      fixture.storageMeasurementPath,
+      fixture.database
+    )
+
+  private def refreshMeasurementIdentity(
+      path: Path,
+      database: DatabaseConfig
+  ): IO[Unit] =
+    IO.blocking {
+      val source = database.target.dataSource(database.credentials)
+      val incarnation = scala.util.Using.resource(source.getConnection()) {
+        connection =>
+          scala.util.Using.resource(
+            connection.prepareStatement(
+              "SELECT database_incarnation_id::text FROM toolycity.storage_budget_state WHERE singleton"
+            )
+          ) { statement =>
+            val result = statement.executeQuery()
+            try
+              if !result.next() then
+                throw new IllegalStateException(
+                  "storage test identity is unavailable"
+                )
+              result.getString(1)
+            finally result.close()
+          }
+      }
+      Files.writeString(
+        path,
+        measurementJson(
+          Instant.now(),
+          1_000_000L,
+          1_000_000L,
+          0L,
+          incarnation,
+          "1" * 64
+        ),
+        StandardCharsets.UTF_8
+      )
+    }.void
 
   private def storageEvidence: Resource[IO, Unit] =
     Resource
@@ -152,7 +209,14 @@ object IntegrationServices:
         val path = Files.createTempFile("toolycity-storage-test-", ".json")
         Files.writeString(
           path,
-          measurementJson(Instant.now(), 1_000_000L, 1_000_000L, 0L),
+          measurementJson(
+            Instant.now(),
+            1_000_000L,
+            1_000_000L,
+            0L,
+            "00000000-0000-4000-8000-000000000001",
+            "1" * 64
+          ),
           StandardCharsets.UTF_8
         )
         val oldPath =
@@ -186,13 +250,34 @@ object IntegrationServices:
       coveredGrowthWatermark: Long = 0L
   ): IO[Unit] =
     IO.blocking {
+      val content = Files.readString(path, StandardCharsets.UTF_8)
+      val databaseIncarnation =
+        """"database_incarnation_id":"([^"]+)""".r
+          .findFirstMatchIn(content)
+          .map(_.group(1))
+          .getOrElse(
+            throw new IllegalStateException(
+              "storage test database identity is unavailable"
+            )
+          )
+      val inventoryIdentity =
+        """"persistent_inventory_identity":"([^"]+)""".r
+          .findFirstMatchIn(content)
+          .map(_.group(1))
+          .getOrElse(
+            throw new IllegalStateException(
+              "storage test inventory identity is unavailable"
+            )
+          )
       Files.writeString(
         path,
         measurementJson(
           Instant.now(),
           totalBytes,
           postgresBytes,
-          coveredGrowthWatermark
+          coveredGrowthWatermark,
+          databaseIncarnation,
+          inventoryIdentity
         ),
         StandardCharsets.UTF_8
       )
@@ -202,13 +287,17 @@ object IntegrationServices:
       now: Instant,
       totalBytes: Long,
       postgresBytes: Long,
-      coveredGrowthWatermark: Long
+      coveredGrowthWatermark: Long,
+      databaseIncarnationId: String,
+      persistentInventoryIdentity: String
   ): String =
     val kafkaBytes = totalBytes - postgresBytes
     s"""{"schema":"toolycity.storage-usage.v2","schema_version":2,
        |"sampled_at_utc":"$now","project_name":"toolycity",
        |"covered_growth_watermark":$coveredGrowthWatermark,
        |"storage_identity":"${"0" * 64}",
+       |"database_incarnation_id":"$databaseIncarnationId",
+       |"persistent_inventory_identity":"$persistentInventoryIdentity",
        |"host_wide_vhdx":{"status":"unavailable","bytes":null,"reason":"test scope"},
        |"completeness":"complete",
        |"expected_sources":["postgres_volume","kafka_volume","postgres_logs","kafka_logs","redis_logs","backend_logs","migrate_logs"],

@@ -21,11 +21,19 @@ class StorageMeasurementTests(unittest.TestCase):
         complete = storage_usage.measurement(
             {name: (lambda: 10) for name in expected}, expected,
             "custom-project", "0" * 64, [],
+            database_incarnation_id="00000000-0000-4000-8000-000000000001",
+            persistent_inventory="1" * 64,
+            covered_growth_watermark=25,
         )
         self.assertEqual(complete["completeness"], "complete")
         self.assertEqual(complete["observed_allocated_bytes"], 20)
         self.assertEqual(complete["coverage"]["measured_sources"], 2)
         self.assertEqual(complete["project_name"], "custom-project")
+        self.assertEqual(complete["covered_growth_watermark"], 25)
+        self.assertEqual(
+            complete["database_incarnation_id"],
+            "00000000-0000-4000-8000-000000000001",
+        )
 
         partial = storage_usage.measurement(
             {expected[0]: lambda: 10, expected[1]: self.unavailable},
@@ -33,6 +41,7 @@ class StorageMeasurementTests(unittest.TestCase):
         )
         self.assertEqual(partial["completeness"], "partial")
         self.assertEqual(partial["observed_allocated_bytes"], 10)
+        self.assertNotIn("covered_growth_watermark", partial)
 
         unavailable = storage_usage.measurement(
             {name: self.unavailable for name in expected},
@@ -199,18 +208,69 @@ class StorageMeasurementTests(unittest.TestCase):
             inventory["unexpected_persistent"],
         )
 
-    def test_storage_identity_tracks_project_container_and_source_inventory(self):
-        with patch.object(storage_usage, "command", return_value="docker-engine"):
-            first = storage_usage.docker_storage_identity(
-                "custom-project", ["project_data"], [{"Id": "container-one"}],
-                ("volume_123", "writable_backend"),
-            )
-            changed = storage_usage.docker_storage_identity(
-                "custom-project", ["project_data"], [{"Id": "container-two"}],
-                ("volume_123", "writable_backend"),
-            )
+    def test_storage_identity_survives_container_recreation(self):
+        first = storage_usage.docker_storage_identity(
+            "custom-project", ["project_data"],
+            ("volume_123", "writable_backend"),
+            "00000000-0000-4000-8000-000000000001", "a" * 64,
+        )
+        recreated = storage_usage.docker_storage_identity(
+            "custom-project", ["project_data"],
+            ("volume_123", "writable_backend"),
+            "00000000-0000-4000-8000-000000000001", "a" * 64,
+        )
+        replaced_database = storage_usage.docker_storage_identity(
+            "custom-project", ["project_data"],
+            ("volume_123", "writable_backend"),
+            "00000000-0000-4000-8000-000000000002", "a" * 64,
+        )
+        replaced_inventory = storage_usage.docker_storage_identity(
+            "custom-project", ["project_data"],
+            ("volume_123", "writable_backend"),
+            "00000000-0000-4000-8000-000000000001", "b" * 64,
+        )
         self.assertEqual(len(first), 64)
-        self.assertNotEqual(first, changed)
+        self.assertEqual(first, recreated)
+        self.assertNotEqual(first, replaced_database)
+        self.assertNotEqual(first, replaced_inventory)
+
+        with patch.object(storage_usage, "command", return_value="docker-engine"):
+            scan_one = storage_usage.docker_scan_identity(
+                "custom-project", [{"Id": "container-one"}],
+                ("volume_123", "writable_backend"), "a" * 64,
+            )
+            scan_two = storage_usage.docker_scan_identity(
+                "custom-project", [{"Id": "container-two"}],
+                ("volume_123", "writable_backend"), "a" * 64,
+            )
+        self.assertNotEqual(scan_one, scan_two)
+
+    def test_storage_baseline_uses_read_only_database_function_without_password_args(self):
+        container = {"Id": "postgres-container"}
+        output = "toolycity:00000000-0000-4000-8000-000000000001:42"
+        with patch.object(storage_usage, "command", return_value=output) as run:
+            baseline = storage_usage.storage_measurement_baseline(
+                container, "toolycity"
+            )
+        self.assertEqual(baseline["committed_growth_watermark"], 42)
+        self.assertEqual(
+            baseline["database_incarnation_id"],
+            "00000000-0000-4000-8000-000000000001",
+        )
+        self.assertNotIn("fake-secret-value", " ".join(run.call_args.args))
+        self.assertIn("read_storage_measurement_baseline", " ".join(run.call_args.args))
+
+    def test_baseline_rejects_wrong_project_and_invalid_database_identity(self):
+        with patch.object(
+            storage_usage, "command", return_value="other:00000000-0000-4000-8000-000000000001:1"
+        ):
+            with self.assertRaises(storage_usage.InvalidMeasurement):
+                storage_usage.storage_measurement_baseline({"Id": "pg"}, "toolycity")
+        with patch.object(
+            storage_usage, "command", return_value="toolycity:not-a-uuid:1"
+        ):
+            with self.assertRaises(storage_usage.InvalidMeasurement):
+                storage_usage.storage_measurement_baseline({"Id": "pg"}, "toolycity")
 
     def test_backend_classification_uses_verified_custom_project_image_id(self):
         image_id = "sha256:" + ("a" * 64)

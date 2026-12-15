@@ -38,7 +38,10 @@ final case class StorageMeasurement(
     inventoryStatus: String,
     spaceAvailability: StorageSpaceAvailability,
     hostStorage: HostStorageMeasurement,
-    coveredGrowthWatermark: Option[Long] = None
+    coveredGrowthWatermark: Option[Long] = None,
+    databaseIncarnationId: Option[String] = None,
+    persistentInventoryIdentity: Option[String] = None,
+    legacyIdentityReconciliation: Boolean = false
 )
 
 object StorageMeasurement:
@@ -50,6 +53,8 @@ object StorageMeasurement:
   private val sourcePattern = "[a-z][a-z0-9_]{0,63}"
   private val projectPattern = "[a-z0-9][a-z0-9_-]{0,62}"
   private val identityPattern = "[0-9a-f]{64}"
+  private val databaseIncarnationPattern =
+    "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
   private val reservedSources = Set("compose_inventory")
 
   def parse(
@@ -95,6 +100,18 @@ object StorageMeasurement:
       coveredGrowthWatermark <- optionalLong(
         cursor,
         "covered_growth_watermark"
+      )
+      databaseIncarnationId <- optionalString(
+        cursor,
+        "database_incarnation_id"
+      )
+      persistentInventoryIdentity <- optionalString(
+        cursor,
+        "persistent_inventory_identity"
+      )
+      legacyIdentityReconciliation <- optionalBoolean(
+        cursor,
+        "legacy_identity_reconciliation"
       )
       projectName <- cursor
         .get[String]("project_name")
@@ -217,7 +234,10 @@ object StorageMeasurement:
           hostStorageBytes,
           hostStorageReason
         ),
-        coveredGrowthWatermark
+        coveredGrowthWatermark,
+        databaseIncarnationId,
+        persistentInventoryIdentity,
+        legacyIdentityReconciliation
       )
       _ <- validate(measurement, measuredCount, expectedCount)
     yield measurement
@@ -275,6 +295,25 @@ object StorageMeasurement:
           case Some(value) => Right(Some(value))
           case None        => Left(s"$key must be an integer or null")
 
+  private def optionalString(
+      cursor: HCursor,
+      key: String
+  ): Either[String, Option[String]] =
+    cursor
+      .get[Option[String]](key)
+      .left
+      .map(_ => s"$key is invalid")
+
+  private def optionalBoolean(
+      cursor: HCursor,
+      key: String
+  ): Either[String, Boolean] =
+    cursor
+      .get[Option[Boolean]](key)
+      .left
+      .map(_ => s"$key is invalid")
+      .map(_.getOrElse(false))
+
   private def validate(
       measurement: StorageMeasurement,
       measuredCount: Int,
@@ -293,6 +332,12 @@ object StorageMeasurement:
       Left("allocated byte counts must be non-negative")
     else if measurement.coveredGrowthWatermark.exists(_ < 0) then
       Left("covered growth watermark must be non-negative")
+    else if measurement.databaseIncarnationId.exists(id =>
+        !id.matches(databaseIncarnationPattern)
+      ) || measurement.persistentInventoryIdentity.exists(identity =>
+        !identity.matches(identityPattern)
+      )
+    then Left("persistent storage identity is invalid")
     else if measurement.allocatedBytesByService.values.exists(_ < 0) ||
       measurement.allocatedBytesByService.keys.exists(name =>
         !Set("postgres", "kafka", "redis", "logs").contains(name)
@@ -350,7 +395,10 @@ object StorageMeasurement:
         case MeasurementCompleteness.Complete =>
           if measured != measurement.expectedSources ||
             measurement.unavailableSources.nonEmpty ||
-            measurement.invalidSources.nonEmpty
+            measurement.invalidSources.nonEmpty ||
+            measurement.coveredGrowthWatermark.isEmpty ||
+            measurement.databaseIncarnationId.isEmpty ||
+            measurement.persistentInventoryIdentity.isEmpty
           then Left("complete measurements require every physical source")
           else validateTotal(measurement.observedAllocatedBytes, total)
         case MeasurementCompleteness.Partial =>

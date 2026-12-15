@@ -110,6 +110,11 @@ def compose_configuration(compose):
     return config, project
 
 
+def compose_config_identity(config):
+    encoded = json.dumps(config, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def inspect_containers(compose, project, services):
     try:
         identifiers = command(*compose, "ps", "-aq").split()
@@ -587,7 +592,43 @@ def build_plan(compose, config, project, containers):
         sorted(volume_names),
         by_service,
         volume_access,
+        volume_details,
     )
+
+
+def persistent_inventory_identity(mount_inventory, volume_details):
+    volumes = []
+    for name in sorted(volume_details):
+        details = volume_details[name]
+        if not isinstance(details, dict) or details.get("Name") != name:
+            raise InvalidMeasurement("persistent volume identity is inconsistent")
+        created_at = details.get("CreatedAt")
+        driver = details.get("Driver")
+        scope = details.get("Scope")
+        mountpoint = details.get("Mountpoint")
+        if not all(isinstance(value, str) and value for value in (
+            created_at, driver, scope, mountpoint,
+        )):
+            raise SourceUnavailable("persistent volume identity is unavailable")
+        volumes.append({
+            "name": name,
+            "created_at": created_at,
+            "driver": driver,
+            "scope": scope,
+            "mountpoint": mountpoint,
+            "options": details.get("Options") or {},
+            "labels": details.get("Labels") or {},
+        })
+
+    payload = {
+        "persistent_mounts": sorted(
+            mount_inventory.get("persistent", []),
+            key=lambda item: json.dumps(item, sort_keys=True),
+        ),
+        "volumes": volumes,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def available_space(volume_names, volume_access):
@@ -655,6 +696,49 @@ def query_database_number(container, sql):
     if value < 0 or value > LONG_MAX:
         raise InvalidMeasurement("database diagnostic is outside the supported range")
     return value
+
+
+def storage_measurement_baseline(container, project):
+    sql = (
+        "SELECT COALESCE(project_name, ''), database_incarnation_id::text, "
+        "committed_growth_watermark::text "
+        "FROM toolycity.read_storage_measurement_baseline()"
+    )
+    script = (
+        'PGPASSWORD="$TOOLYCITY_DB_PASSWORD" exec psql -XAt -F ":" '
+        '-h 127.0.0.1 -U toolycity_app -d "$POSTGRES_DB" -c '
+        + shlex.quote(sql)
+    )
+    try:
+        output = command(
+            "docker", "exec", container["Id"], "sh", "-ec", script
+        )
+    except (subprocess.SubprocessError, OSError, SourceUnavailable) as error:
+        raise SourceUnavailable("PostgreSQL storage baseline is unavailable") from error
+    lines = output.splitlines()
+    if len(lines) != 1:
+        raise InvalidMeasurement("PostgreSQL storage baseline is malformed")
+    fields = lines[0].split(":")
+    if len(fields) != 3:
+        raise InvalidMeasurement("PostgreSQL storage baseline is malformed")
+    database_project, database_id, watermark_text = fields
+    if database_project and database_project != project:
+        raise InvalidMeasurement("PostgreSQL belongs to a different Compose project")
+    if not re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+        database_id,
+    ):
+        raise InvalidMeasurement("PostgreSQL storage identity is malformed")
+    try:
+        watermark = int(watermark_text)
+    except ValueError as error:
+        raise InvalidMeasurement("PostgreSQL storage baseline is malformed") from error
+    if watermark < 0 or watermark > LONG_MAX:
+        raise InvalidMeasurement("PostgreSQL storage watermark is outside the supported range")
+    return {
+        "database_incarnation_id": database_id,
+        "committed_growth_watermark": watermark,
+    }
 
 
 def postgres_wal_bytes(container):
@@ -727,7 +811,9 @@ def measure(readers):
 
 def measurement(
     readers, expected_sources, project_name, storage_identity,
-    inventory_issues, source_services=None,
+    inventory_issues, source_services=None, database_incarnation_id=None,
+    persistent_inventory=None, covered_growth_watermark=None,
+    legacy_identity_reconciliation=False,
 ):
     measured, unavailable, invalid = measure(readers)
     expected = set(expected_sources)
@@ -768,7 +854,7 @@ def measurement(
         if invalid:
             break
 
-    return {
+    result = {
         "schema": SCHEMA,
         "schema_version": SCHEMA_VERSION,
         "sampled_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -793,6 +879,16 @@ def measurement(
         "unavailable_sources": dict(sorted(unavailable.items())),
         "invalid_sources": dict(sorted(invalid.items())),
     }
+    if database_incarnation_id is not None:
+        result["database_incarnation_id"] = database_incarnation_id
+    if persistent_inventory is not None:
+        result["persistent_inventory_identity"] = persistent_inventory
+    if completeness == "complete" and covered_growth_watermark is not None:
+        result["covered_growth_watermark"] = covered_growth_watermark
+        result["legacy_identity_reconciliation"] = bool(
+            legacy_identity_reconciliation
+        )
+    return result
 
 
 def diagnostics(by_service):
@@ -945,7 +1041,22 @@ def relation_growth(diagnostics_result, snapshot_path, identity, sampled_at):
         return result
 
 
-def docker_storage_identity(project, volume_names, containers, expected_sources):
+def docker_storage_identity(
+    project, volume_names, expected_sources, database_incarnation_id,
+    persistent_inventory,
+):
+    values = {
+        "project": project,
+        "volumes": sorted(volume_names),
+        "expected_sources": sorted(expected_sources),
+        "database_incarnation_id": database_incarnation_id,
+        "persistent_inventory_identity": persistent_inventory,
+    }
+    encoded = json.dumps(values, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def docker_scan_identity(project, containers, expected_sources, persistent_inventory):
     try:
         engine_id = command("docker", "info", "--format", "{{.ID}}", timeout=15)
     except (subprocess.SubprocessError, OSError) as error:
@@ -955,14 +1066,15 @@ def docker_storage_identity(project, volume_names, containers, expected_sources)
     container_ids = [
         container.get("Id", "") for container in containers
     ]
-    values = [
-        engine_id,
-        project,
-        *sorted(volume_names),
-        *sorted(container_ids),
-        *sorted(expected_sources),
-    ]
-    return hashlib.sha256("\0".join(values).encode()).hexdigest()
+    values = {
+        "engine": engine_id,
+        "project": project,
+        "containers": sorted(container_ids),
+        "expected_sources": sorted(expected_sources),
+        "persistent_inventory_identity": persistent_inventory,
+    }
+    encoded = json.dumps(values, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def resolve_backend_image(compose, config, project, by_service):
@@ -1050,12 +1162,47 @@ def publish_snapshot(path, result):
         raise SourceUnavailable("storage snapshot could not be published") from error
 
 
+def mark_inventory_changed(result, reason):
+    result["invalid_sources"]["compose_inventory"] = reason
+    result["completeness"] = "invalid"
+    result["coverage"]["status"] = "invalid"
+    result["coverage"]["inventory_status"] = "partial"
+    result.pop("covered_growth_watermark", None)
+    result["legacy_identity_reconciliation"] = False
+
+
+def snapshot_inventory(compose, project):
+    config, actual_project = compose_configuration(compose)
+    if actual_project != project:
+        raise InvalidMeasurement("Compose project identity changed during scan")
+    containers = inspect_containers(compose, project, config["services"])
+    expected, _readers, mounts, issues, volume_names, by_service, volume_access, volume_details = build_plan(
+        compose, config, project, containers
+    )
+    persistent_identity = persistent_inventory_identity(mounts, volume_details)
+    return {
+        "config": config,
+        "containers": containers,
+        "expected": expected,
+        "mounts": mounts,
+        "issues": issues,
+        "volume_names": volume_names,
+        "by_service": by_service,
+        "volume_access": volume_access,
+        "volume_details": volume_details,
+        "persistent_identity": persistent_identity,
+    }
+
+
 def collect_snapshot(args):
     compose = [
         "docker", "compose",
+        "--file", str(ROOT / "compose.yaml"),
         "--env-file", "infrastructure/docker/images.env",
         "--env-file", str(args.env_file.resolve()),
     ]
+    for override in getattr(args, "compose_override", []):
+        compose += ["--file", str(override.resolve())]
     if args.project_name:
         compose += ["--project-name", args.project_name]
 
@@ -1070,17 +1217,52 @@ def collect_snapshot(args):
             containers = []
             inventory_failure = True
 
-        expected, readers, mounts, issues, volume_names, by_service, volume_access = build_plan(
+        expected, readers, mounts, issues, volume_names, by_service, volume_access, volume_details = build_plan(
             compose, config, project, containers
         )
+        initial_plan_issues = list(issues)
+        config_identity = compose_config_identity(config)
         if inventory_failure:
             issues.append("Compose containers could not be inspected")
             readers["compose_inventory"] = lambda: (_ for _ in ()).throw(
                 SourceUnavailable("Compose container inventory is incomplete")
             )
-        identity = docker_storage_identity(
-            project, volume_names, containers, expected
+        persistent_identity = None
+        try:
+            persistent_identity = persistent_inventory_identity(mounts, volume_details)
+        except (InvalidMeasurement, SourceUnavailable):
+            issues.append("Persistent storage identity is unavailable")
+
+        postgres_containers = by_service.get("postgres", [])
+        baseline = None
+        if (
+            len(postgres_containers) == 1
+            and (postgres_containers[0].get("State") or {}).get("Running") is True
+        ):
+            try:
+                baseline = storage_measurement_baseline(postgres_containers[0], project)
+            except (InvalidMeasurement, SourceUnavailable):
+                issues.append("PostgreSQL storage baseline is unavailable")
+        else:
+            issues.append("PostgreSQL storage baseline is unavailable")
+
+        database_incarnation_id = (
+            baseline["database_incarnation_id"] if baseline is not None else None
         )
+        identity = docker_storage_identity(
+            project,
+            volume_names,
+            expected,
+            database_incarnation_id or "unavailable",
+            persistent_identity or "unavailable",
+        )
+        try:
+            scan_identity = docker_scan_identity(
+                project, containers, expected, persistent_identity
+            )
+        except SourceUnavailable:
+            scan_identity = None
+            issues.append("Docker scan identity is unavailable")
         source_services = defaultdict(set)
         for service in config["services"]:
             token = service_token(service)
@@ -1097,6 +1279,16 @@ def collect_snapshot(args):
         result = measurement(
             readers, expected, project, identity, issues,
             {name: sorted(values) for name, values in source_services.items()},
+            database_incarnation_id=database_incarnation_id,
+            persistent_inventory=persistent_identity,
+            covered_growth_watermark=(
+                baseline["committed_growth_watermark"]
+                if baseline is not None
+                else None
+            ),
+            legacy_identity_reconciliation=getattr(
+                args, "reconcile_legacy_identity", False
+            ),
         )
         result["mount_inventory"] = mounts
         result["available_space"] = available_space(volume_names, volume_access)
@@ -1104,6 +1296,59 @@ def collect_snapshot(args):
         result["diagnostics"]["relation_growth"] = relation_growth(
             result["diagnostics"], args.output, identity, result["sampled_at_utc"]
         )
+
+        try:
+            after = snapshot_inventory(compose, project)
+            after_postgres = after["by_service"].get("postgres", [])
+            if len(after_postgres) != 1 or (
+                after_postgres[0].get("State") or {}
+            ).get("Running") is not True:
+                raise SourceUnavailable("PostgreSQL scan identity is unavailable")
+            after_baseline = storage_measurement_baseline(after_postgres[0], project)
+            after_scan_identity = docker_scan_identity(
+                project,
+                after["containers"],
+                after["expected"],
+                after["persistent_identity"],
+            )
+            before_container_ids = sorted(
+                container.get("Id", "") for container in containers
+            )
+            after_container_ids = sorted(
+                container.get("Id", "") for container in after["containers"]
+            )
+            changed = (
+                project != after["config"].get("name")
+                or config_identity != compose_config_identity(after["config"])
+                or expected != after["expected"]
+                or before_container_ids != after_container_ids
+                or persistent_identity != after["persistent_identity"]
+                or scan_identity is None
+                or scan_identity != after_scan_identity
+                or database_incarnation_id is None
+                or database_incarnation_id
+                != after_baseline["database_incarnation_id"]
+                or baseline is None
+                or after_baseline["committed_growth_watermark"]
+                < baseline["committed_growth_watermark"]
+                or initial_plan_issues != after["issues"]
+            )
+            if changed:
+                mark_inventory_changed(
+                    result,
+                    "Compose or database identity changed during the scan",
+                )
+        except (InvalidMeasurement, SourceUnavailable, OSError, ValueError, KeyError):
+            mark_inventory_changed(
+                result,
+                "Compose or database identity could not be verified after the scan",
+            )
+
+        if result["completeness"] != "complete":
+            result.pop("covered_growth_watermark", None)
+            result["legacy_identity_reconciliation"] = False
+        if not result["allocated_bytes"]:
+            raise SourceUnavailable("no trustworthy storage sources were measured")
 
         if args.classify:
             image_id = resolve_backend_image(compose, config, project, by_service)
@@ -1126,6 +1371,8 @@ def collect_once(args):
     try:
         result = collect_snapshot(args)
         print(json.dumps(result, indent=2))
+        if result["completeness"] != "complete":
+            raise SourceUnavailable("storage collection produced non-admissible evidence")
         return result
     finally:
         _collection_deadline = previous_deadline
@@ -1139,6 +1386,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path, default=ROOT / ".env")
     parser.add_argument("--project-name")
+    parser.add_argument(
+        "--compose-override",
+        type=Path,
+        action="append",
+        default=[],
+        help="additional Compose file used for an isolated project",
+    )
+    parser.add_argument(
+        "--reconcile-legacy-identity",
+        action="store_true",
+        help="mark one complete scan for explicit legacy identity reconciliation",
+    )
     parser.add_argument(
         "--output", type=Path,
         default=ROOT / ".local/storage/measurement.json",

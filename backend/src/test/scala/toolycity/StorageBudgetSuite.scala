@@ -178,7 +178,7 @@ class StorageBudgetSuite extends ScalaCheckSuite:
   test("version 2 accepts bounded per-project source identifiers") {
     val now = Instant.now()
     val measurement =
-      s"""{"schema":"toolycity.storage-usage.v2","schema_version":2,"sampled_at_utc":"$now","project_name":"custom-project","storage_identity":"${"a" * 64}","host_wide_vhdx":{"status":"unavailable","bytes":null,"reason":"outside project scope"},"completeness":"complete","expected_sources":["volume_0123456789abcdef","writable_backend"],"coverage":{"status":"complete","measured_sources":2,"expected_sources":2,"inventory_status":"complete"},"observed_allocated_bytes":13,"allocated_bytes":{"volume_0123456789abcdef":6,"writable_backend":7},"unavailable_sources":{},"invalid_sources":{},"available_space":{"status":"available","bytes":100000,"covered_volumes":1,"expected_volumes":1,"unavailable_sources":{}}}"""
+      s"""{"schema":"toolycity.storage-usage.v2","schema_version":2,"sampled_at_utc":"$now","project_name":"custom-project","storage_identity":"${"a" * 64}","database_incarnation_id":"00000000-0000-4000-8000-000000000001","persistent_inventory_identity":"${"b" * 64}","covered_growth_watermark":0,"host_wide_vhdx":{"status":"unavailable","bytes":null,"reason":"outside project scope"},"completeness":"complete","expected_sources":["volume_0123456789abcdef","writable_backend"],"coverage":{"status":"complete","measured_sources":2,"expected_sources":2,"inventory_status":"complete"},"observed_allocated_bytes":13,"allocated_bytes":{"volume_0123456789abcdef":6,"writable_backend":7},"unavailable_sources":{},"invalid_sources":{},"available_space":{"status":"available","bytes":100000,"covered_volumes":1,"expected_volumes":1,"unavailable_sources":{}}}"""
 
     assert(StorageMeasurement.parse(measurement, now).isRight)
   }
@@ -341,7 +341,7 @@ class StorageBudgetSuite extends ScalaCheckSuite:
     val sources = sourceJson(values)
     val measuredCount = sourceNames.size
     val completeness = "complete"
-    s"""{"schema":"toolycity.storage-usage.v2","schema_version":2,"sampled_at_utc":"${Instant
+    val json = s"""{"schema":"toolycity.storage-usage.v2","schema_version":2,"sampled_at_utc":"${Instant
         .now()}","project_name":"toolycity","storage_identity":"${"0" * 64}","host_wide_vhdx":{"status":"unavailable","bytes":null,"reason":"outside test scope"},"completeness":"$completeness","expected_sources":${sourceNames
         .map(name => s"\"$name\"")
         .mkString(
@@ -349,6 +349,10 @@ class StorageBudgetSuite extends ScalaCheckSuite:
           ",",
           "]"
         )},"coverage":{"status":"$completeness","measured_sources":$measuredCount,"expected_sources":${sourceNames.size},"inventory_status":"complete"},"observed_allocated_bytes":$bytes,"allocated_bytes":$sources,"allocated_bytes_by_service":{"postgres":$bytes,"kafka":0,"redis":0,"logs":0},"unavailable_sources":$unavailable,"invalid_sources":{},"available_space":{"status":"available","bytes":100000000000,"covered_volumes":2,"expected_volumes":2,"unavailable_sources":{}}}"""
+    json.replace(
+      "\"host_wide_vhdx\":",
+      "\"database_incarnation_id\":\"00000000-0000-4000-8000-000000000001\",\"persistent_inventory_identity\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"covered_growth_watermark\":0,\"host_wide_vhdx\":"
+    )
 
   private def partialMeasurementJson(bytes: Long): String =
     val measured = sourceJson(Map("postgres_volume" -> bytes))

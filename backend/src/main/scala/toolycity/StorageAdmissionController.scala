@@ -344,9 +344,10 @@ final class StorageAdmissionController private (
   ): Unit =
     val current = Using.resource(
       connection.prepareStatement(
-        """SELECT sampled_at, project_name, storage_identity, observed_bytes,
-          |postgres_bytes, available_bytes, committed_growth_watermark,
-          |covered_growth_watermark
+        """SELECT sampled_at, project_name, storage_identity,
+          |database_incarnation_id::text, persistent_inventory_identity,
+          |observed_bytes, postgres_bytes, available_bytes,
+          |committed_growth_watermark, covered_growth_watermark
           |FROM toolycity.storage_budget_state WHERE singleton""".stripMargin
       )
     ) { statement =>
@@ -359,11 +360,13 @@ final class StorageAdmissionController private (
           Option(sampled).map(_.toInstant),
           Option(result.getString(2)),
           Option(result.getString(3)),
-          Option.when(result.getObject(4) != null)(result.getLong(4)),
-          Option.when(result.getObject(5) != null)(result.getLong(5)),
+          Option(result.getString(4)),
+          Option(result.getString(5)),
           Option.when(result.getObject(6) != null)(result.getLong(6)),
-          result.getLong(7),
-          result.getLong(8)
+          Option.when(result.getObject(7) != null)(result.getLong(7)),
+          Option.when(result.getObject(8) != null)(result.getLong(8)),
+          result.getLong(9),
+          result.getLong(10)
         )
       finally result.close()
     }
@@ -371,22 +374,44 @@ final class StorageAdmissionController private (
     val sample = current._1
     if sample.exists(_.isAfter(measurement.sampledAt)) then
       throw rejected("storage measurement is older than the accepted sample")
+    val databaseIncarnation = measurement.databaseIncarnationId.getOrElse(
+      throw rejected("storage measurement database identity is unavailable")
+    )
+    val persistentInventory = measurement.persistentInventoryIdentity.getOrElse(
+      throw rejected("storage measurement inventory identity is unavailable")
+    )
+    if measurement.completeness != MeasurementCompleteness.Complete ||
+      measurement.inventoryStatus != "complete" ||
+      measurement.coveredGrowthWatermark.isEmpty
+    then throw rejected("complete storage evidence is required for growth")
     if current._2.exists(_ != measurement.projectName) ||
-      current._3.exists(_ != measurement.storageIdentity)
+      current._4.exists(_ != databaseIncarnation) ||
+      current._5.exists(_ != persistentInventory)
     then
       throw rejected(
         "storage measurement belongs to a different storage incarnation"
       )
-    val covered = measurement.coveredGrowthWatermark.getOrElse(current._8)
-    if covered < current._8 || covered > current._7 then
+    val legacyIdentity = current._3.nonEmpty && current._5.isEmpty
+    if legacyIdentity && !measurement.legacyIdentityReconciliation then
+      throw rejected(
+        "legacy storage identity requires explicit reconciliation"
+      )
+    if current._5.nonEmpty && current._3.exists(
+        _ != measurement.storageIdentity
+      )
+    then throw rejected("storage measurement identity is inconsistent")
+    val covered = measurement.coveredGrowthWatermark.get
+    if covered < current._10 || covered > current._9 then
       throw rejected("storage measurement growth coverage is inconsistent")
     if sample.contains(measurement.sampledAt) &&
       (current._2 != Some(measurement.projectName) ||
         current._3 != Some(measurement.storageIdentity) ||
-        current._4 != measurement.observedAllocatedBytes ||
-        current._5 != measurement.allocatedBytesByService.get("postgres") ||
-        current._6 != measurement.spaceAvailability.availableBytes ||
-        measurement.coveredGrowthWatermark.exists(_ != current._8))
+        current._4 != Some(databaseIncarnation) ||
+        current._5 != Some(persistentInventory) ||
+        current._6 != measurement.observedAllocatedBytes ||
+        current._7 != measurement.allocatedBytesByService.get("postgres") ||
+        current._8 != measurement.spaceAvailability.availableBytes ||
+        covered != current._10)
     then throw rejected("storage measurement changed without a newer sample")
 
     val isNewer = sample.forall(_.isBefore(measurement.sampledAt))
@@ -395,6 +420,7 @@ final class StorageAdmissionController private (
         connection,
         """UPDATE toolycity.storage_budget_state
           |SET project_name = ?, storage_identity = ?, sampled_at = ?,
+          |database_incarnation_id = ?, persistent_inventory_identity = ?,
           |observed_bytes = ?, postgres_bytes = ?, available_bytes = ?,
           |covered_growth_watermark = ?,
           |updated_at = clock_timestamp()
@@ -403,9 +429,11 @@ final class StorageAdmissionController private (
         statement.setString(1, measurement.projectName)
         statement.setString(2, measurement.storageIdentity)
         statement.setTimestamp(3, Timestamp.from(measurement.sampledAt))
-        statement.setLong(4, measurement.observedAllocatedBytes.get)
+        statement.setObject(4, UUID.fromString(databaseIncarnation))
+        statement.setString(5, persistentInventory)
+        statement.setLong(6, measurement.observedAllocatedBytes.get)
         statement.setLong(
-          5,
+          7,
           measurement.allocatedBytesByService
             .get("postgres")
             .getOrElse(
@@ -413,10 +441,10 @@ final class StorageAdmissionController private (
             )
         )
         statement.setLong(
-          6,
+          8,
           measurement.spaceAvailability.availableBytes.get
         )
-        statement.setLong(7, covered)
+        statement.setLong(9, covered)
       }
 
   private def findReservation(
