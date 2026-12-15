@@ -143,7 +143,8 @@ lazy val root = (project in file("."))
           "toolycity/Main.class",
           "toolycity/HealthProbe.class",
           "db/migration/V1__grant_foundation_access.sql",
-          "db/migration/V8__storage_admission_reservations.sql"
+          "db/migration/V9__persistence_admission_hardening.sql",
+          "db/migration/V10__storage_growth_coverage.sql"
         )
       )
       requireEntries(domainJar, Set("toolycity/domain/ProviderMetadata.class"))

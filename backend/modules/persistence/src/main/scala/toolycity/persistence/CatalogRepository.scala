@@ -9,10 +9,13 @@ import toolycity.domain.*
 final class CatalogRepository private (
     transactions: JdbcTransactionRunner
 ):
-  def putRegion(region: Region): IO[Unit] =
+  private[toolycity] def putRegion(region: Region): IO[Unit] =
     transactions.transaction(connection => putRegion(connection, region))
 
-  def putRegion(connection: Connection, region: Region): Unit =
+  private[toolycity] def putRegion(
+      connection: Connection,
+      region: Region
+  ): Unit =
     execute(
       connection,
       """INSERT INTO toolycity.catalog_region (region_id, name) VALUES (?, ?)
@@ -35,10 +38,10 @@ final class CatalogRepository private (
       )
     }.headOption
 
-  def putCity(city: City): IO[Unit] =
+  private[toolycity] def putCity(city: City): IO[Unit] =
     transactions.transaction(connection => putCity(connection, city))
 
-  def putCity(connection: Connection, city: City): Unit =
+  private[toolycity] def putCity(connection: Connection, city: City): Unit =
     execute(
       connection,
       """INSERT INTO toolycity.catalog_city (city_id, region_id, name) VALUES (?, ?, ?)
@@ -66,10 +69,13 @@ final class CatalogRepository private (
       )
     }.headOption
 
-  def putNetwork(network: Network): IO[Unit] =
+  private[toolycity] def putNetwork(network: Network): IO[Unit] =
     transactions.transaction(connection => putNetwork(connection, network))
 
-  def putNetwork(connection: Connection, network: Network): Unit =
+  private[toolycity] def putNetwork(
+      connection: Connection,
+      network: Network
+  ): Unit =
     execute(
       connection,
       """INSERT INTO toolycity.catalog_network (network_id, name) VALUES (?, ?)
@@ -95,10 +101,13 @@ final class CatalogRepository private (
       )
     }.headOption
 
-  def linkNetworkCity(link: NetworkCity): IO[Unit] =
+  private[toolycity] def linkNetworkCity(link: NetworkCity): IO[Unit] =
     transactions.transaction(connection => linkNetworkCity(connection, link))
 
-  def linkNetworkCity(connection: Connection, link: NetworkCity): Unit =
+  private[toolycity] def linkNetworkCity(
+      connection: Connection,
+      link: NetworkCity
+  ): Unit =
     execute(
       connection,
       """INSERT INTO toolycity.catalog_network_city (network_id, city_id) VALUES (?, ?)
@@ -133,12 +142,15 @@ final class CatalogRepository private (
       )
     }
 
-  def linkProviderNetwork(link: ProviderNetwork): IO[Unit] =
+  private[toolycity] def linkProviderNetwork(link: ProviderNetwork): IO[Unit] =
     transactions.transaction(connection =>
       linkProviderNetwork(connection, link)
     )
 
-  def linkProviderNetwork(connection: Connection, link: ProviderNetwork): Unit =
+  private[toolycity] def linkProviderNetwork(
+      connection: Connection,
+      link: ProviderNetwork
+  ): Unit =
     execute(
       connection,
       """INSERT INTO toolycity.catalog_provider_network (provider_id, network_id) VALUES (?, ?)
@@ -172,12 +184,14 @@ final class CatalogRepository private (
       )
     }
 
-  def registerProviderMetadata(metadata: ProviderMetadata): IO[Unit] =
+  private[toolycity] def registerProviderMetadata(
+      metadata: ProviderMetadata
+  ): IO[Unit] =
     transactions.transaction(connection =>
       registerProviderMetadata(connection, metadata)
     )
 
-  def registerProviderMetadata(
+  private[toolycity] def registerProviderMetadata(
       connection: Connection,
       metadata: ProviderMetadata
   ): Unit = insertProviderMetadata(connection, metadata)

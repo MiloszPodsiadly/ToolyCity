@@ -1,16 +1,19 @@
 package toolycity
 
-import cats.effect.IO
+import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
+import java.sql.{PreparedStatement, SQLException, Types}
 import java.time.*
 import java.time.temporal.ChronoUnit
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import munit.CatsEffectSuite
+import org.http4s.implicits.*
 import scala.concurrent.duration.*
 import scala.util.Using
 import toolycity.domain.*
 import toolycity.persistence.*
+import toolycity.provider.{ScheduleRecord, ScheduleRequest}
 
 class RealtimePersistenceSuite extends CatsEffectSuite:
   override val munitIOTimeout = 2.minutes
@@ -633,10 +636,177 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
     }
   }
 
+  test(
+    "realtime writes recheck current catalog admission at persistence time"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, providerId, datasetId, _, feedId, namespace, _, _) =
+        scopeFixture()
+      val now = instantNow()
+      val vehicle = right(VehicleId.from(namespace, "stale-catalog-vehicle"))
+      val position =
+        right(GeoPosition.from(52.21, 21.01).toEither.left.map(_.head))
+      val staleSnapshot = snapshot(
+        admittedScope(metadata, feedId, datasetId, namespace),
+        datasetId,
+        feedId,
+        namespace,
+        Some(vehicle),
+        Some(now),
+        None,
+        now,
+        Some(position),
+        Some(PositionEvidence.Observed),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("stale-catalog-entity"),
+        Some("stale-catalog-source"),
+        now
+      )
+
+      for
+        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- Database.resource(fixture.database).use { db =>
+          for
+            _ <- db.catalog.registerProviderMetadata(metadata)
+            _ <- IO.blocking {
+              val admin = fixture.database.target.dataSource(fixture.admin)
+              Using.resource(admin.getConnection()) { connection =>
+                Using.resource(
+                  connection.prepareStatement(
+                    "UPDATE toolycity.catalog_provider SET operational_state = 'disabled' WHERE provider_id = ?"
+                  )
+                ) { statement =>
+                  statement.setString(1, providerId.value)
+                  assertEquals(statement.executeUpdate(), 1)
+                }
+              }
+            }
+            write <- db.realtime.writeSnapshot(staleSnapshot).attempt
+            observations <- db.transaction(connection =>
+              queryLong(
+                connection,
+                "SELECT count(*) FROM toolycity.realtime_vehicle_observations"
+              )
+            )
+            rejected = write.left.toOption.exists {
+              case failure: RealtimePersistenceRejected =>
+                failure.kind == RealtimePersistenceRejectionKind.MissingAdmittedScope
+              case _ => false
+            }
+            _ = assert(rejected)
+            _ = assertEquals(observations, 0L)
+          yield ()
+        }
+      yield ()
+    }
+  }
+
+  test("empty valid realtime snapshots do no persistence work") {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, providerId, datasetId, _, feedId, namespace, _, _) =
+        scopeFixture()
+      val scope = admittedScope(metadata, feedId, datasetId, namespace)
+      val now = instantNow()
+      val emptyResult = right(
+        FeedSnapshotResult.records[VehicleObservation](
+          SnapshotUpdateMode.Full,
+          SnapshotCompleteness.Complete,
+          Vector.empty
+        )
+      )
+      val emptySnapshot = right(
+        FeedSnapshot.vehiclePositions(scope, emptyResult, None, now)
+      )
+      val diagnostic = right(
+        SnapshotDiagnostics.from(
+          Some(1L),
+          None,
+          Set(SnapshotDiagnosticCategory.MalformedRecords)
+        )
+      )
+      val diagnosticResult = right(
+        FeedSnapshotResult.records[VehicleObservation](
+          SnapshotUpdateMode.Full,
+          SnapshotCompleteness.Partial,
+          Vector.empty,
+          diagnostics = Some(diagnostic)
+        )
+      )
+      val diagnosticSnapshot = right(
+        FeedSnapshot.vehiclePositions(scope, diagnosticResult, None, now)
+      )
+      val removedEntity = right(FeedEntityId.from(feedId, "removed-entity"))
+      val removedKey = right(FeedEntityKey.from(scope, removedEntity))
+      val removalResult = right(
+        FeedSnapshotResult.records[VehicleObservation](
+          SnapshotUpdateMode.Delta,
+          SnapshotCompleteness.Complete,
+          Vector.empty,
+          removals = Vector(removedKey)
+        )
+      )
+      val removalSnapshot = right(
+        FeedSnapshot.vehiclePositions(scope, removalResult, None, now)
+      )
+
+      for
+        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- Database.resource(fixture.database).use { db =>
+          for
+            _ <- db.catalog.registerProviderMetadata(metadata)
+            emptyWrite <- db.realtime.writeSnapshot(emptySnapshot).attempt
+            diagnosticWrite <- db.realtime
+              .writeSnapshot(diagnosticSnapshot)
+              .attempt
+            removalWrite <- db.realtime.writeSnapshot(removalSnapshot).attempt
+            reservationRows <- db.transaction(connection =>
+              queryLong(
+                connection,
+                "SELECT count(*) FROM toolycity.storage_reservation"
+              )
+            )
+            observationRows <- db.transaction(connection =>
+              queryLong(
+                connection,
+                "SELECT count(*) FROM toolycity.realtime_vehicle_observations"
+              )
+            )
+            diagnosticKind = diagnosticWrite.left.toOption.collect {
+              case failure: RealtimePersistenceRejected => failure.kind
+            }
+            removalKind = removalWrite.left.toOption.collect {
+              case failure: RealtimePersistenceRejected => failure.kind
+            }
+            _ = assertEquals(
+              emptyWrite.toOption,
+              Some(RealtimeWriteResult(0, 0, 0, 0, 0, 0))
+            )
+            _ = assert(diagnosticKind.nonEmpty)
+            _ = assertEquals(
+              removalKind,
+              Some(RealtimePersistenceRejectionKind.UnsupportedSnapshotMutation)
+            )
+            _ = assertNotEquals(diagnosticKind, removalKind)
+            _ = assertEquals(reservationRows, 0L)
+            _ = assertEquals(observationRows, 0L)
+          yield ()
+        }
+      yield ()
+    }
+  }
+
   test("trip instances retain scheduled and frequency occurrence identity") {
     IntegrationServices.postgres.use { fixture =>
       val (metadata, providerId, datasetId, _, feedId, namespace, _, _) =
         scopeFixture()
+      val scheduleFeedId = right(FeedId.from(providerId, "schedule-feed"))
+      val scheduleRequest = right(
+        ScheduleRequest.from(metadata, scheduleFeedId, datasetId, namespace)
+      )
       val now = instantNow()
       val serviceDate = LocalDate.now(ZoneOffset.UTC)
       val serviceDateValue = right(ServiceDate.from(serviceDate))
@@ -799,12 +969,18 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         _ <- Database.resource(fixture.database).use { db =>
           for
             _ <- db.catalog.registerProviderMetadata(metadata)
-            _ <- db.schedules.putVersion(version)
-            _ <- db.schedules.putRoute(versionId, route)
-            _ <- db.schedules.putStop(versionId, stop)
-            _ <- db.schedules.putCalendar(calendar)
-            _ <- db.schedules.putTrip(scheduledTrip)
-            _ <- db.schedules.putTrip(frequencyTrip)
+            _ <- IntegrationServices.importSchedule(
+              db,
+              scheduleRequest,
+              version,
+              Vector(
+                ScheduleRecord.RouteValue(route),
+                ScheduleRecord.StopValue(stop),
+                ScheduleRecord.CalendarValue(calendar),
+                ScheduleRecord.TripValue(scheduledTrip),
+                ScheduleRecord.TripValue(frequencyTrip)
+              )
+            )
             _ <- IO.blocking {
               val admin = fixture.database.target.dataSource(fixture.admin)
               Using.resource(admin.getConnection()) { connection =>
@@ -825,6 +1001,28 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
             }
             result <- db.realtime.writeSnapshot(snapshot)
             _ = assertEquals(result.storedObservations, 4)
+            offGridInstance <- insertFrequencyTripInstance(
+              db,
+              providerId,
+              datasetId,
+              versionId,
+              frequencyTripId,
+              serviceId,
+              serviceDate,
+              9 * 60 * 60 + 6 * 60
+            ).attempt
+            endBoundaryInstance <- insertFrequencyTripInstance(
+              db,
+              providerId,
+              datasetId,
+              versionId,
+              frequencyTripId,
+              serviceId,
+              serviceDate,
+              10 * 60 * 60
+            ).attempt
+            _ = assert(offGridInstance.isLeft)
+            _ = assert(endBoundaryInstance.isLeft)
             counts <- db.transaction { connection =>
               queryLongs(
                 connection,
@@ -1006,6 +1204,506 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
   }
 
   test(
+    "retention SQL rejects invalid application parameters and keeps privileges bounded"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val now = instantNow()
+      val nowValue = now.atOffset(ZoneOffset.UTC)
+      val abandonedBefore = now
+        .minusSeconds(2 * 60 * 60L)
+        .atOffset(ZoneOffset.UTC)
+      val failedBefore = now
+        .minusSeconds(7 * 24 * 60 * 60L)
+        .atOffset(ZoneOffset.UTC)
+      val oldCutoff = now.minusSeconds(15 * 60L).atOffset(ZoneOffset.UTC)
+      val timestampType = Types.TIMESTAMP_WITH_TIMEZONE
+
+      def setValidFailed(statement: PreparedStatement): Unit =
+        statement.setObject(1, nowValue)
+        statement.setObject(2, abandonedBefore)
+        statement.setObject(3, failedBefore)
+        statement.setInt(4, 10000)
+        statement.setInt(5, 100)
+
+      def setValidVersions(statement: PreparedStatement): Unit =
+        statement.setObject(1, nowValue)
+        statement.setObject(
+          2,
+          now.minusSeconds(30 * 24 * 60 * 60L).atOffset(ZoneOffset.UTC)
+        )
+        statement.setObject(3, failedBefore)
+        statement.setInt(4, 100)
+
+      def setValidStaging(statement: PreparedStatement): Unit =
+        statement.setObject(1, nowValue)
+        statement.setObject(
+          2,
+          now.minusSeconds(24 * 60 * 60L).atOffset(ZoneOffset.UTC)
+        )
+        statement.setInt(3, 100)
+
+      def expectRejected(
+          connection: java.sql.Connection,
+          sql: String
+      )(bind: PreparedStatement => Unit): Unit =
+        val savepoint = connection.setSavepoint()
+        try
+          Using.resource(connection.prepareStatement(sql)) { statement =>
+            bind(statement)
+            Using.resource(statement.executeQuery()) { result =>
+              while result.next() do ()
+            }
+          }
+          fail("invalid retention arguments were accepted")
+        catch case _: SQLException => ()
+        finally connection.rollback(savepoint)
+
+      for
+        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IO.blocking {
+          val app = fixture.database.target.dataSource(
+            fixture.database.credentials
+          )
+          Using.resource(app.getConnection()) { connection =>
+            connection.setAutoCommit(false)
+            val before = Using.resource(
+              connection.prepareStatement(
+                "SELECT (SELECT count(*) FROM toolycity.realtime_vehicle_observations), (SELECT count(*) FROM toolycity.realtime_latest_vehicle_state), (SELECT count(*) FROM toolycity.schedule_version)"
+              )
+            ) { statement =>
+              Using.resource(statement.executeQuery()) { result =>
+                assert(result.next())
+                (result.getLong(1), result.getLong(2), result.getLong(3))
+              }
+            }
+
+            val unmatched =
+              "SELECT toolycity.cleanup_unmatched_vehicle_observations(?, ?)"
+            expectRejected(connection, unmatched) { statement =>
+              statement.setNull(1, timestampType)
+              statement.setInt(2, 1)
+            }
+            expectRejected(connection, unmatched) { statement =>
+              statement.setObject(1, oldCutoff)
+              statement.setNull(2, Types.INTEGER)
+            }
+            expectRejected(connection, unmatched) { statement =>
+              statement.setObject(
+                1,
+                now.plusSeconds(60).atOffset(ZoneOffset.UTC)
+              )
+              statement.setInt(2, 1)
+            }
+            List(0, -1, 10001).foreach { limit =>
+              expectRejected(connection, unmatched) { statement =>
+                statement.setObject(1, oldCutoff)
+                statement.setInt(2, limit)
+              }
+            }
+
+            val failed =
+              "SELECT * FROM toolycity.cleanup_failed_schedule_attempt_batch(?, ?, ?, ?, ?)"
+            (1 to 5).foreach { nullIndex =>
+              expectRejected(connection, failed) { statement =>
+                setValidFailed(statement)
+                if nullIndex <= 3 then
+                  statement.setNull(nullIndex, timestampType)
+                else statement.setNull(nullIndex, Types.INTEGER)
+              }
+            }
+            expectRejected(connection, failed) { statement =>
+              statement.setObject(1, nowValue)
+              statement.setObject(
+                2,
+                now.plusSeconds(1).atOffset(ZoneOffset.UTC)
+              )
+              statement.setObject(3, failedBefore)
+              statement.setInt(4, 100)
+              statement.setInt(5, 1)
+            }
+            expectRejected(connection, failed) { statement =>
+              statement.setObject(1, nowValue)
+              statement.setObject(
+                2,
+                now.minusSeconds(8 * 24 * 60 * 60L).atOffset(ZoneOffset.UTC)
+              )
+              statement.setObject(3, failedBefore)
+              statement.setInt(4, 100)
+              statement.setInt(5, 1)
+            }
+            expectRejected(connection, failed) { statement =>
+              setValidFailed(statement)
+              statement.setInt(4, 0)
+            }
+            expectRejected(connection, failed) { statement =>
+              setValidFailed(statement)
+              statement.setInt(5, 10001)
+            }
+
+            val versions =
+              "SELECT * FROM toolycity.cleanup_schedule_version_batch(?, ?, ?, ?)"
+            (1 to 4).foreach { nullIndex =>
+              expectRejected(connection, versions) { statement =>
+                setValidVersions(statement)
+                if nullIndex <= 3 then
+                  statement.setNull(nullIndex, timestampType)
+                else statement.setNull(nullIndex, Types.INTEGER)
+              }
+            }
+            expectRejected(connection, versions) { statement =>
+              statement.setObject(1, nowValue)
+              statement.setObject(2, failedBefore)
+              statement.setObject(
+                3,
+                now.minusSeconds(30 * 24 * 60 * 60L).atOffset(ZoneOffset.UTC)
+              )
+              statement.setInt(4, 1)
+            }
+            expectRejected(connection, versions) { statement =>
+              setValidVersions(statement)
+              statement.setInt(4, 0)
+            }
+
+            val staging =
+              "SELECT * FROM toolycity.cleanup_completed_schedule_staging_batch(?, ?, ?)"
+            (1 to 3).foreach { nullIndex =>
+              expectRejected(connection, staging) { statement =>
+                setValidStaging(statement)
+                if nullIndex <= 2 then
+                  statement.setNull(nullIndex, timestampType)
+                else statement.setNull(nullIndex, Types.INTEGER)
+              }
+            }
+            expectRejected(
+              connection,
+              "SELECT * FROM toolycity.cleanup_empty_realtime_partition_batch(?, ?)"
+            ) { statement =>
+              statement.setNull(1, timestampType)
+              statement.setInt(2, 1)
+            }
+            expectRejected(
+              connection,
+              "SELECT * FROM toolycity.cleanup_empty_realtime_partition_batch(?, ?)"
+            ) { statement =>
+              statement.setObject(1, nowValue)
+              statement.setInt(2, 0)
+            }
+            expectRejected(
+              connection,
+              "SELECT toolycity.ensure_realtime_vehicle_observation_partition(?)"
+            ) { statement =>
+              statement.setNull(1, timestampType)
+            }
+
+            val boundaryCalls = List(
+              (
+                "SELECT toolycity.cleanup_unmatched_vehicle_observations(?, ?)",
+                (statement: PreparedStatement) => {
+                  statement.setObject(1, oldCutoff)
+                  statement.setInt(2, 10000)
+                }
+              ),
+              (
+                "SELECT * FROM toolycity.cleanup_failed_schedule_attempt_batch(?, ?, ?, ?, ?)",
+                (statement: PreparedStatement) => {
+                  statement.setObject(1, nowValue)
+                  statement.setObject(2, abandonedBefore)
+                  statement.setObject(3, failedBefore)
+                  statement.setInt(4, 100000)
+                  statement.setInt(5, 10000)
+                }
+              ),
+              (
+                "SELECT * FROM toolycity.cleanup_schedule_version_batch(?, ?, ?, ?)",
+                (statement: PreparedStatement) => {
+                  setValidVersions(statement)
+                  statement.setInt(4, 10000)
+                }
+              ),
+              (
+                "SELECT * FROM toolycity.cleanup_completed_schedule_staging_batch(?, ?, ?)",
+                (statement: PreparedStatement) => {
+                  setValidStaging(statement)
+                  statement.setInt(3, 10000)
+                }
+              ),
+              (
+                "SELECT * FROM toolycity.cleanup_empty_realtime_partition_batch(?, ?)",
+                (statement: PreparedStatement) => {
+                  statement.setObject(1, nowValue)
+                  statement.setInt(2, 100)
+                }
+              )
+            )
+            boundaryCalls.foreach { (sql, bind) =>
+              Using.resource(connection.prepareStatement(sql)) { statement =>
+                bind(statement)
+                Using.resource(statement.executeQuery()) { result =>
+                  assert(result.next())
+                  assertEquals(result.getInt(1), 0)
+                }
+              }
+            }
+            Using.resource(
+              connection.prepareStatement(
+                "SELECT toolycity.ensure_realtime_vehicle_observation_partition(?)"
+              )
+            ) { statement =>
+              statement.setObject(1, nowValue)
+              Using.resource(statement.executeQuery()) { result =>
+                assert(result.next() && result.getBoolean(1))
+              }
+            }
+
+            val privileges = Using.resource(
+              connection.prepareStatement(
+                """SELECT has_function_privilege(current_user, 'toolycity.cleanup_unmatched_vehicle_observations(timestamptz,integer)'::regprocedure, 'EXECUTE'),
+                  |has_function_privilege(current_user, 'toolycity.cleanup_unmatched_vehicle_observations_v7(timestamptz,integer)'::regprocedure, 'EXECUTE'),
+                  |has_schema_privilege(current_user, 'toolycity', 'CREATE'),
+                  |EXISTS (SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl WHERE p.oid = 'toolycity.cleanup_unmatched_vehicle_observations(timestamptz,integer)'::regprocedure AND acl.grantee = 0 AND acl.privilege_type = 'EXECUTE')""".stripMargin
+              )
+            ) { statement =>
+              Using.resource(statement.executeQuery()) { result =>
+                assert(result.next())
+                (
+                  result.getBoolean(1),
+                  result.getBoolean(2),
+                  result.getBoolean(3),
+                  result.getBoolean(4)
+                )
+              }
+            }
+            assertEquals(privileges, (true, false, false, false))
+
+            val after = Using.resource(
+              connection.prepareStatement(
+                "SELECT (SELECT count(*) FROM toolycity.realtime_vehicle_observations), (SELECT count(*) FROM toolycity.realtime_latest_vehicle_state), (SELECT count(*) FROM toolycity.schedule_version)"
+              )
+            ) { statement =>
+              Using.resource(statement.executeQuery()) { result =>
+                assert(result.next())
+                (result.getLong(1), result.getLong(2), result.getLong(3))
+              }
+            }
+            assertEquals(after, before)
+            connection.rollback()
+          }
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "retention drops only old empty partitions and serializes concurrent inserts"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, providerId, datasetId, _, feedId, _, _, _) = scopeFixture()
+      val now = instantNow()
+      val today = LocalDate.now(ZoneOffset.UTC)
+      def partitionName(day: LocalDate): String =
+        s"realtime_vehicle_observations_${day.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)}"
+      val emptyDay = today.minusDays(10)
+      val nonemptyDay = today.minusDays(9)
+      val futureDay = today.plusDays(2)
+      val emptyName = partitionName(emptyDay)
+      val nonemptyName = partitionName(nonemptyDay)
+      val currentName = partitionName(today)
+      val futureName = partitionName(futureDay)
+      val observationId = UUID.randomUUID()
+      val vehicleId = "retention-partition-race"
+      val receivedAt = nonemptyDay.atTime(12, 0).toInstant(ZoneOffset.UTC)
+      def createPartition(
+          connection: java.sql.Connection,
+          day: LocalDate
+      ): Unit =
+        val name = partitionName(day)
+        val start = day.atStartOfDay().toInstant(ZoneOffset.UTC)
+        val end = day.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC)
+        Using.resource(connection.createStatement()) { statement =>
+          statement.execute(
+            s"""CREATE TABLE toolycity."$name" PARTITION OF toolycity.realtime_vehicle_observations
+               |FOR VALUES FROM ('$start') TO ('$end')""".stripMargin
+          )
+        }
+
+      for
+        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        writerStarted <- Deferred[IO, Unit]
+        allowWriterCommit <- Deferred[IO, Unit]
+        _ <- Database.resource(fixture.database).use { db =>
+          db.catalog.registerProviderMetadata(metadata) *> IO.blocking {
+            val migrator = fixture.database.target.dataSource(fixture.migrator)
+            Using.resource(migrator.getConnection()) { connection =>
+              List(emptyDay, nonemptyDay, today, futureDay).foreach(
+                createPartition(connection, _)
+              )
+            }
+          } *> db
+            .transaction { connection =>
+              val scopeId = Using.resource(
+                connection.prepareStatement(
+                  "SELECT scope_id FROM toolycity.catalog_feed_identity_scope WHERE provider_id = ? AND feed_id = ? AND namespace_kind = 'dataset' AND namespace_value = ?"
+                )
+              ) { statement =>
+                statement.setString(1, providerId.value)
+                statement.setString(2, feedId.value)
+                statement.setString(3, datasetId.value)
+                Using.resource(statement.executeQuery()) { result =>
+                  assert(result.next())
+                  result.getLong(1)
+                }
+              }
+              (scopeId, ())
+            }
+            .flatMap { (scopeId, _) =>
+              val writer = IO
+                .blocking {
+                  val app = fixture.database.target.dataSource(
+                    fixture.database.credentials
+                  )
+                  val connection = app.getConnection()
+                  connection.setAutoCommit(false)
+                  try
+                    Using.resource(
+                      connection.prepareStatement(
+                        """INSERT INTO toolycity.realtime_vehicle_identity
+                      |(provider_id, namespace_kind, namespace_value, dataset_namespace_id,
+                      | authority_namespace_id, vehicle_id, first_received_at, last_received_at)
+                      |VALUES (?, 'dataset', ?, ?, NULL, ?, ?, ?)""".stripMargin
+                      )
+                    ) { statement =>
+                      statement.setString(1, providerId.value)
+                      statement.setString(2, datasetId.value)
+                      statement.setString(3, datasetId.value)
+                      statement.setString(4, vehicleId)
+                      statement.setObject(
+                        5,
+                        receivedAt.atOffset(ZoneOffset.UTC)
+                      )
+                      statement.setObject(
+                        6,
+                        receivedAt.atOffset(ZoneOffset.UTC)
+                      )
+                      assertEquals(statement.executeUpdate(), 1)
+                    }
+                    Using.resource(
+                      connection.prepareStatement(
+                        """INSERT INTO toolycity.realtime_vehicle_observations
+                      |(received_at, observation_id, provider_id, dataset_id, feed_id,
+                      | feed_scope_id, scope_namespace_kind, scope_namespace_value, capability,
+                      | admission_purpose, snapshot_mode, snapshot_completeness, snapshot_received_at,
+                      | source_identity_evidence, freshness_relation, payload_kind, position,
+                      | position_evidence, vehicle_namespace_kind, vehicle_namespace_value, vehicle_id)
+                      |VALUES (?, ?, ?, ?, ?, ?, 'dataset', ?, 'vehicle_positions', 'production',
+                      |'full', 'complete', ?, 'unknown', 'unknown_time', 'positioned',
+                      |ST_SetSRID(ST_MakePoint(21.01, 52.22), 4326), 'observed', 'dataset', ?, ?)""".stripMargin
+                      )
+                    ) { statement =>
+                      statement.setObject(
+                        1,
+                        receivedAt.atOffset(ZoneOffset.UTC)
+                      )
+                      statement.setObject(2, observationId)
+                      statement.setString(3, providerId.value)
+                      statement.setString(4, datasetId.value)
+                      statement.setString(5, feedId.value)
+                      statement.setLong(6, scopeId)
+                      statement.setString(7, datasetId.value)
+                      statement.setObject(8, now.atOffset(ZoneOffset.UTC))
+                      statement.setString(9, datasetId.value)
+                      statement.setString(10, vehicleId)
+                      assertEquals(statement.executeUpdate(), 1)
+                    }
+                    Using.resource(
+                      connection.prepareStatement(
+                        """INSERT INTO toolycity.realtime_latest_vehicle_state
+                      |(provider_id, namespace_kind, namespace_value, vehicle_id, position,
+                      | position_observed_at, position_evidence, position_received_at,
+                      | position_observation_id, position_dataset_id)
+                      |VALUES (?, 'dataset', ?, ?, ST_SetSRID(ST_MakePoint(21.01, 52.22), 4326),
+                      |?, 'observed', ?, ?, ?)""".stripMargin
+                      )
+                    ) { statement =>
+                      statement.setString(1, providerId.value)
+                      statement.setString(2, datasetId.value)
+                      statement.setString(3, vehicleId)
+                      statement.setObject(
+                        4,
+                        receivedAt.atOffset(ZoneOffset.UTC)
+                      )
+                      statement.setObject(
+                        5,
+                        receivedAt.atOffset(ZoneOffset.UTC)
+                      )
+                      statement.setObject(6, observationId)
+                      statement.setString(7, datasetId.value)
+                      assertEquals(statement.executeUpdate(), 1)
+                    }
+                    connection
+                  catch
+                    case error =>
+                      connection.rollback()
+                      connection.close()
+                      throw error
+                }
+                .flatMap { connection =>
+                  writerStarted.complete(()).void *> allowWriterCommit.get *>
+                    IO.blocking(connection.commit())
+                      .guarantee(IO.blocking(connection.close()))
+                }
+
+              for
+                writerFiber <- writer.start
+                _ <- writerStarted.get
+                duringInsert <- db.retention.cleanup(
+                  RetentionPolicy(batchRows = 100),
+                  now
+                )
+                _ = assert(duringInsert.workRemains)
+                _ <- allowWriterCommit.complete(())
+                _ <- writerFiber.joinWithNever
+                afterCommit <- db.retention.cleanup(
+                  RetentionPolicy(batchRows = 100),
+                  now
+                )
+                partitions <- db.transaction { connection =>
+                  Using.resource(
+                    connection.prepareStatement(
+                      "SELECT to_regclass(?), to_regclass(?), to_regclass(?), to_regclass(?), (SELECT count(*) FROM toolycity.realtime_latest_vehicle_state WHERE vehicle_id = ?)"
+                    )
+                  ) { statement =>
+                    statement.setString(1, s"toolycity.$emptyName")
+                    statement.setString(2, s"toolycity.$nonemptyName")
+                    statement.setString(3, s"toolycity.$currentName")
+                    statement.setString(4, s"toolycity.$futureName")
+                    statement.setString(5, vehicleId)
+                    Using.resource(statement.executeQuery()) { result =>
+                      assert(result.next())
+                      (
+                        Option(result.getString(1)),
+                        Option(result.getString(2)),
+                        Option(result.getString(3)),
+                        Option(result.getString(4)),
+                        result.getLong(5)
+                      )
+                    }
+                  }
+                }
+                _ = assertEquals(afterCommit.realtimePartitionsDeleted, 1)
+                _ = assert(!afterCommit.workRemains)
+                _ = assertEquals(partitions._1, None)
+                _ = assert(partitions._2.nonEmpty)
+                _ = assert(partitions._3.nonEmpty)
+                _ = assert(partitions._4.nonEmpty)
+                _ = assertEquals(partitions._5, 1L)
+              yield ()
+            }
+        }
+      yield ()
+    }
+  }
+
+  test(
     "retention skips an active import owner and resumes bounded cleanup after abandonment"
   ) {
     IntegrationServices.postgres.use { fixture =>
@@ -1030,15 +1728,15 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
           Some(ZoneOffset.UTC)
         )
       )
+      val scheduleFeedId = right(FeedId.from(providerId, "schedule-feed"))
       val owner = ScheduleImportOwner(
         providerId,
         datasetId,
-        feedId,
+        scheduleFeedId,
         AdmissionPurpose.Production
       )
       val attemptId = UUID.randomUUID()
       val policy = RetentionPolicy(batchRows = 1)
-      val retentionNow = now.plusSeconds(3 * 60 * 60L)
 
       for
         _ <- Database.migrate(fixture.database.target, fixture.migrator)
@@ -1092,17 +1790,23 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                           Using.resource(
                             connection.prepareStatement(
                               """UPDATE toolycity.schedule_import_attempt
-                              |SET content_version_id = ?, phase = 'materializing'
+                              |SET content_version_id = ?, phase = 'materializing', updated_at = ?
                               |WHERE attempt_id = ?""".stripMargin
                             )
                           ) { statement =>
                             statement.setString(1, versionId.value)
-                            statement.setObject(2, attemptId)
+                            statement.setObject(
+                              2,
+                              now
+                                .minusSeconds(3 * 60 * 60L)
+                                .atOffset(ZoneOffset.UTC)
+                            )
+                            statement.setObject(3, attemptId)
                             assertEquals(statement.executeUpdate(), 1)
                           }
                         }
                       }
-                    } *> db.retention.cleanup(policy, retentionNow)
+                    } *> db.retention.cleanup(policy, now)
             }
             _ = assertEquals(protectedPass.abandonedAttemptsMarkedFailed, 0)
             _ = assert(protectedPass.workRemains)
@@ -1111,7 +1815,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
             )
             _ = assertEquals(afterProtectedPass, (Some("staging"), 3L))
 
-            first <- db.retention.cleanup(policy, retentionNow)
+            first <- db.retention.cleanup(policy, now)
             _ = assertEquals(first.abandonedAttemptsMarkedFailed, 1)
             _ = assertEquals(first.attemptRowsDeleted, 1)
             afterFirst <- db.transaction(connection =>
@@ -1129,32 +1833,52 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
             )
             _ = assertEquals(failedVersionState, 1L)
 
-            second <- db.retention.cleanup(policy, retentionNow)
+            second <- db.retention.cleanup(policy, now)
             _ = assertEquals(second.attemptRowsDeleted, 1)
             afterSecond <- db.transaction(connection =>
               readAttemptAndStagedCount(connection, attemptId)
             )
             _ = assertEquals(afterSecond, (Some("failed"), 1L))
 
-            third <- db.retention.cleanup(policy, retentionNow)
+            third <- db.retention.cleanup(policy, now)
             _ = assertEquals(third.attemptRowsDeleted, 1)
             afterThird <- db.transaction(connection =>
               readAttemptAndStagedCount(connection, attemptId)
             )
             _ = assertEquals(afterThird, (Some("failed"), 0L))
-            fourth <- db.retention.cleanup(policy, retentionNow)
+            fourth <- db.retention.cleanup(policy, now)
             _ = assertEquals(fourth.attemptsDeleted, 0)
             afterFourth <- db.transaction(connection =>
               readAttemptAndStagedCount(connection, attemptId)
             )
             _ = assertEquals(afterFourth, (Some("failed"), 0L))
-            agedNow = retentionNow.plusSeconds(8 * 24 * 60 * 60L)
-            agingPass <- db.retention.cleanup(policy, agedNow)
+            _ <- IO.blocking {
+              val admin = fixture.database.target.dataSource(fixture.admin)
+              Using.resource(admin.getConnection()) { connection =>
+                Using.resource(
+                  connection.prepareStatement(
+                    "UPDATE toolycity.schedule_version SET retired_at = ? WHERE provider_id = ? AND dataset_id = ? AND version_id = ?"
+                  )
+                ) { statement =>
+                  statement.setObject(
+                    1,
+                    now
+                      .minusSeconds(8 * 24 * 60 * 60L)
+                      .atOffset(ZoneOffset.UTC)
+                  )
+                  statement.setString(2, providerId.value)
+                  statement.setString(3, datasetId.value)
+                  statement.setString(4, versionId.value)
+                  assertEquals(statement.executeUpdate(), 1)
+                }
+              }
+            }
+            agingPass <- db.retention.cleanup(policy, now)
             _ = assertEquals(agingPass.scheduleVersionsMarkedDeleting, 1)
             _ = assertEquals(agingPass.attemptsDeletedWithSchedules, 1)
             _ = assertEquals(agingPass.scheduleVersionsDeleted, 0)
             _ = assert(agingPass.workRemains)
-            resumedPass <- db.retention.cleanup(policy, agedNow)
+            resumedPass <- db.retention.cleanup(policy, now)
             _ = assertEquals(resumedPass.scheduleVersionsDeleted, 1)
             afterAgedCleanup <- db.transaction(connection =>
               readAttemptAndStagedCount(connection, attemptId)
@@ -1179,6 +1903,10 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
     IntegrationServices.postgres.use { fixture =>
       val (metadata, providerId, datasetId, _, feedId, namespace, _, _) =
         scopeFixture()
+      val scheduleFeedId = right(FeedId.from(providerId, "schedule-feed"))
+      val scheduleRequest = right(
+        ScheduleRequest.from(metadata, scheduleFeedId, datasetId, namespace)
+      )
       val now = instantNow()
       val today = LocalDate.now(ZoneOffset.UTC)
       val oldServiceDate = today.minusDays(40)
@@ -1202,6 +1930,14 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
             None,
             Some(now),
             Some(period),
+            Some(ZoneOffset.UTC)
+          )
+        )
+      def versionAgency(value: String): Agency =
+        right(
+          Agency.from(
+            right(AgencyId.from(namespace, s"$value-agency")),
+            Some(value),
             Some(ZoneOffset.UTC)
           )
         )
@@ -1293,8 +2029,9 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
       )
 
       for
+        metrics <- IntegrationServices.runtimeMetrics
         _ <- Database.migrate(fixture.database.target, fixture.migrator)
-        _ <- Database.resource(fixture.database).use { db =>
+        _ <- Database.resource(fixture.database, metrics, metrics).use { db =>
           for
             _ <- db.catalog.registerProviderMetadata(metadata)
             _ <- db.transaction { connection =>
@@ -1309,14 +2046,35 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 statement.executeUpdate()
               }
             }
-            _ <- db.schedules.putVersion(referencedVersion)
-            _ <- db.schedules.putRoute(referencedVersionId, route)
-            _ <- db.schedules.putStop(referencedVersionId, stop)
-            _ <- db.schedules.putCalendar(calendar)
-            _ <- db.schedules.putTrip(trip)
-            _ <- db.schedules.putVersion(purgeVersion)
-            _ <- db.schedules.putVersion(futureVersion)
-            _ <- db.schedules.putVersion(activeVersion)
+            _ <- IntegrationServices.importSchedule(
+              db,
+              scheduleRequest,
+              referencedVersion,
+              Vector(
+                ScheduleRecord.RouteValue(route),
+                ScheduleRecord.StopValue(stop),
+                ScheduleRecord.CalendarValue(calendar),
+                ScheduleRecord.TripValue(trip)
+              )
+            )
+            _ <- IntegrationServices.importSchedule(
+              db,
+              scheduleRequest,
+              purgeVersion,
+              Vector(ScheduleRecord.AgencyValue(versionAgency("purge")))
+            )
+            _ <- IntegrationServices.importSchedule(
+              db,
+              scheduleRequest,
+              futureVersion,
+              Vector(ScheduleRecord.AgencyValue(versionAgency("future")))
+            )
+            _ <- IntegrationServices.importSchedule(
+              db,
+              scheduleRequest,
+              activeVersion,
+              Vector(ScheduleRecord.AgencyValue(versionAgency("active")))
+            )
             _ <- IO.blocking {
               val admin = fixture.database.target.dataSource(fixture.admin)
               Using.resource(admin.getConnection()) { connection =>
@@ -1491,6 +2249,19 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
               )
             )
             _ = assertEquals(retainedTrip, 1L)
+            metricsResponse <- metrics.routes.orNotFound
+              .run(org.http4s.Request[IO](uri = uri"/metrics"))
+            metricsBody <- metricsResponse.bodyText.compile.string
+            _ = assert(
+              metricsBody.matches(
+                "(?s).*toolycity_retention_operations_total\\{outcome=\"success\"\\} [1-9][0-9]*.*"
+              )
+            )
+            _ = assert(
+              metricsBody.matches(
+                "(?s).*toolycity_retention_deleted_rows_total [1-9][0-9]*.*"
+              )
+            )
           yield ()
         }
       yield ()
@@ -1511,6 +2282,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
     val dataset = right(DatasetId.from(provider, "city-schedule"))
     val datasetB = right(DatasetId.from(provider, "city-schedule-b"))
     val feed = right(FeedId.from(provider, "vehicle-feed"))
+    val scheduleFeed = right(FeedId.from(provider, "schedule-feed"))
     val namespace = SourceNamespace.forDataset(dataset)
     val namespaceB = SourceNamespace.forDataset(datasetB)
     val authorityId = right(
@@ -1579,6 +2351,14 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         DeclaredCoverage.ProviderWide
       )
     )
+    val scheduleCapability = right(
+      CapabilityDeclaration.from(
+        TransitCapability.StaticSchedule,
+        CapabilitySupport.Supported,
+        DeclaredCoverage.ProviderWide,
+        DeclaredCoverage.ProviderWide
+      )
+    )
     val feedDescriptor = right(
       FeedDescriptor.from(
         feed,
@@ -1586,7 +2366,17 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         SourceFormat.GtfsRealtime,
         Vector(identityScope, identityScopeB, authorityScope),
         Vector(capability),
-        FeedUpdateSemantics.FullOnly
+        FeedUpdateSemantics.FullAndDelta(DeltaRemovalSupport.Supported)
+      )
+    )
+    val scheduleFeedDescriptor = right(
+      FeedDescriptor.from(
+        scheduleFeed,
+        FeedKind.StaticSchedule,
+        SourceFormat.GtfsSchedule,
+        Vector(identityScope),
+        Vector(scheduleCapability),
+        FeedUpdateSemantics.NotApplicable
       )
     )
     val metadata = right(
@@ -1598,7 +2388,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
             .from(DeclaredCoverage.ProviderWide, DeclaredCoverage.ProviderWide)
         ),
         Vector(descriptor, descriptorB),
-        Vector(feedDescriptor),
+        Vector(feedDescriptor, scheduleFeedDescriptor),
         ProviderCertification.Verified,
         ProviderOperationalState.Healthy
       )
@@ -1638,6 +2428,37 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         )
       )
     )
+
+  private def insertFrequencyTripInstance(
+      db: Database,
+      providerId: ProviderId,
+      datasetId: DatasetId,
+      versionId: ScheduleVersionId,
+      tripId: TripId,
+      serviceId: ServiceId,
+      serviceDate: LocalDate,
+      occurrenceStartSeconds: Long
+  ): IO[Unit] =
+    db.transaction { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          """INSERT INTO toolycity.realtime_trip_instances
+            |(provider_id, dataset_id, version_id, trip_id, service_id,
+            | service_date, occurrence_kind, occurrence_start_seconds)
+            |VALUES (?, ?, ?, ?, ?, ?, 'frequency', ?)""".stripMargin
+        )
+      ) { statement =>
+        statement.setString(1, providerId.value)
+        statement.setString(2, datasetId.value)
+        statement.setString(3, versionId.value)
+        statement.setString(4, tripId.value)
+        statement.setString(5, serviceId.value)
+        statement.setObject(6, serviceDate)
+        statement.setLong(7, occurrenceStartSeconds)
+        statement.executeUpdate()
+        ()
+      }
+    }
 
   private def snapshot(
       scope: FeedSnapshotScope,
@@ -1983,7 +2804,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         partitions.getString(1) != null && partitions.getString(2) != null
       val planStatement = use(
         connection.prepareStatement(
-          "EXPLAIN (COSTS OFF) SELECT count(*) FROM toolycity.realtime_vehicle_observations WHERE received_at >= ? AND received_at < ?"
+          "EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM toolycity.realtime_vehicle_observations WHERE received_at >= ? AND received_at < ?"
         )
       )
       planStatement.setObject(1, day.atStartOfDay().atOffset(ZoneOffset.UTC))
@@ -1994,6 +2815,9 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
       val plan = use(planStatement.executeQuery())
       val planText = new StringBuilder
       while plan.next() do planText.append(plan.getString(1))
+      println(
+        s"Capacity evidence: realtime time-range partition pruning\n$planText"
+      )
       val pruned = planText.toString.contains(partitionName) &&
         !planText.toString.contains(previousPartitionName)
       val result = use(

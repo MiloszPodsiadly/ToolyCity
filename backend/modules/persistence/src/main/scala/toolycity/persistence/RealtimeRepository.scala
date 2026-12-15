@@ -12,6 +12,7 @@ enum RealtimePersistenceRejectionKind:
   case UnsupportedCapability
   case UnsupportedSnapshotMutation
   case SnapshotTooLarge
+  case IncompleteSnapshot
   case MissingAdmittedScope
   case PartitionOutOfRange
   case TimestampPrecision
@@ -55,7 +56,7 @@ final class RealtimeRepository private (
     validateSnapshot(snapshot) match
       case Left(kind)  => IO.raiseError(new RealtimePersistenceRejected(kind))
       case Right(None) => IO.pure(RealtimeWriteResult(0, 0, 0, 0, 0, 0))
-      case Right(Some(records)) =>
+      case Right(Some((updateMode, records))) =>
         val reservationId = java.util.UUID.randomUUID()
         val estimatedBytes =
           Math.addExact(8192L, Math.multiplyExact(records.size.toLong, 4096L))
@@ -75,9 +76,15 @@ final class RealtimeRepository private (
                   reservation.ownerId,
                   reservation.fenceEpoch,
                   records.size.toLong,
-                  estimatedBytes
+                  estimatedBytes,
+                  "realtime"
                 )
-                val scopeId = admittedScopeId(connection, snapshot.scope)
+                val scopeId = admittedScopeId(
+                  connection,
+                  snapshot.scope,
+                  Some(updateMode),
+                  requiredIdentityRoles(records)
+                )
                 var positionsApplied = 0
                 var statusesApplied = 0
                 var staleWrites = 0
@@ -176,9 +183,7 @@ final class RealtimeRepository private (
                   anonymous
                 )
               }
-              .flatTap(_ =>
-                reservation.commit(records.size.toLong, estimatedBytes)
-              )
+              .flatTap(_ => reservation.commit(0L, 0L))
           }
 
   def latestPositionsInViewport(
@@ -194,7 +199,12 @@ final class RealtimeRepository private (
       IO.raiseError(new RealtimePersistenceRejected(UnsupportedCapability))
     else
       transactions.transaction { connection =>
-        val scopeId = admittedScopeId(connection, scope)
+        val scopeId = admittedScopeId(
+          connection,
+          scope,
+          None,
+          Set("vehicle")
+        )
         query(
           connection,
           """SELECT state.namespace_kind, state.namespace_value, state.vehicle_id,
@@ -226,7 +236,10 @@ final class RealtimeRepository private (
   private def validateSnapshot(
       snapshot: FeedSnapshot[VehicleObservation]
   ): Either[RealtimePersistenceRejectionKind, Option[
-    Vector[AdmittedFeedRecord[VehicleObservation]]
+    (
+        SnapshotUpdateMode,
+        Vector[AdmittedFeedRecord[VehicleObservation]]
+    )
   ]] =
     if snapshot == null || snapshot.scope == null then
       Left(UnsupportedCapability)
@@ -248,16 +261,47 @@ final class RealtimeRepository private (
             Left(UnsupportedSnapshotMutation)
           else if records.upserts.size > MaxSnapshotRecords then
             Left(SnapshotTooLarge)
-          else Right(Some(records.upserts))
+          else if records.upserts.isEmpty then
+            if records.diagnostics.nonEmpty then Left(IncompleteSnapshot)
+            else Right(None)
+          else Right(Some((records.mode, records.upserts)))
 
   private def admittedScopeId(
       connection: Connection,
-      scope: FeedSnapshotScope
+      scope: FeedSnapshotScope,
+      updateMode: Option[SnapshotUpdateMode],
+      requiredRoles: Set[String]
   ): Long =
+    val updateSemanticsCondition = updateMode match
+      case Some(SnapshotUpdateMode.Full) =>
+        "AND feed.update_semantics IN ('full_only', 'full_and_delta')"
+      case Some(SnapshotUpdateMode.Delta) =>
+        "AND feed.update_semantics IN ('delta_only', 'full_and_delta')"
+      case None =>
+        "AND feed.update_semantics IN ('full_only', 'delta_only', 'full_and_delta')"
+    val roleConditions = requiredRoles.toVector.sorted
+      .map { _ =>
+        """AND EXISTS (
+        |  SELECT 1 FROM toolycity.catalog_feed_identity_scope_role AS identity_role
+        |  WHERE identity_role.provider_id = identity_scope.provider_id
+        |    AND identity_role.feed_id = identity_scope.feed_id
+        |    AND identity_role.scope_id = identity_scope.scope_id
+        |    AND identity_role.reference_role = ?
+        |)""".stripMargin
+      }
+      .mkString("\n")
     query(
       connection,
-      """SELECT identity_scope.scope_id
+      s"""SELECT identity_scope.scope_id
         |FROM toolycity.catalog_feed_identity_scope AS identity_scope
+        |JOIN toolycity.catalog_provider AS provider
+        |  ON provider.provider_id = identity_scope.provider_id
+        |JOIN toolycity.catalog_dataset AS dataset
+        |  ON dataset.provider_id = identity_scope.provider_id
+        | AND dataset.dataset_id = ?
+        |JOIN toolycity.catalog_feed AS feed
+        |  ON feed.provider_id = identity_scope.provider_id
+        | AND feed.feed_id = identity_scope.feed_id
         |JOIN toolycity.catalog_feed_identity_scope_dataset AS scope_dataset
         |  ON scope_dataset.provider_id = identity_scope.provider_id
         | AND scope_dataset.feed_id = identity_scope.feed_id
@@ -270,33 +314,74 @@ final class RealtimeRepository private (
         | AND capability.capability = 'vehicle_positions'
         |WHERE identity_scope.provider_id = ? AND identity_scope.feed_id = ?
         |  AND identity_scope.namespace_kind = ? AND identity_scope.namespace_value = ?
-        |  AND scope_dataset.dataset_id = ? AND capability.support = 'supported'
+        |  AND scope_dataset.dataset_id = ?
+        |  AND provider.certification = 'verified'
+        |  AND provider.operational_state NOT IN ('unavailable', 'disabled')
+        |  AND feed.feed_kind IN ('vehicle_positions', 'combined_realtime')
+        |  AND feed.source_format IN ('gtfs_realtime', 'json')
+        |  $updateSemanticsCondition
+        |  AND capability.support = 'supported'
+        |  AND (provider.region_coverage_kind = 'provider_wide'
+        |    OR (provider.region_coverage_kind = 'subset' AND ? IS NOT NULL
+        |      AND EXISTS (SELECT 1 FROM toolycity.catalog_provider_region_coverage AS provider_region
+        |        WHERE provider_region.provider_id = provider.provider_id
+        |          AND provider_region.region_id = ?)))
+        |  AND (provider.network_coverage_kind = 'provider_wide'
+        |    OR (provider.network_coverage_kind = 'subset' AND ? IS NOT NULL
+        |      AND EXISTS (SELECT 1 FROM toolycity.catalog_provider_network_coverage AS provider_network
+        |        WHERE provider_network.provider_id = provider.provider_id
+        |          AND provider_network.network_id = ?)))
         |  AND (capability.region_coverage_kind = 'provider_wide'
-        |    OR (capability.region_coverage_kind = 'unspecified' AND ? IS NULL)
-        |    OR EXISTS (SELECT 1 FROM toolycity.catalog_feed_capability_region AS region
+        |    OR (capability.region_coverage_kind = 'subset' AND ? IS NOT NULL
+        |      AND EXISTS (SELECT 1 FROM toolycity.catalog_feed_capability_region AS region
         |      WHERE region.provider_id = capability.provider_id AND region.feed_id = capability.feed_id
-        |        AND region.capability = capability.capability AND region.region_id = ?))
+        |        AND region.capability = capability.capability AND region.region_id = ?)))
         |  AND (capability.mode_coverage_kind = 'provider_wide'
-        |    OR (capability.mode_coverage_kind = 'unspecified' AND ? IS NULL)
-        |    OR EXISTS (SELECT 1 FROM toolycity.catalog_feed_capability_mode AS mode
+        |    OR (capability.mode_coverage_kind = 'subset' AND ? IS NOT NULL
+        |      AND EXISTS (SELECT 1 FROM toolycity.catalog_feed_capability_mode AS mode
         |      WHERE mode.provider_id = capability.provider_id AND mode.feed_id = capability.feed_id
         |        AND mode.capability = capability.capability AND mode.mode = ?
-        |        AND COALESCE(mode.mode_source_code, '') = COALESCE(?, '')))""".stripMargin
+        |        AND COALESCE(mode.mode_source_code, '') = COALESCE(?, ''))))
+        |  $roleConditions""".stripMargin
     ) { statement =>
       val (kind, namespaceValue) = namespace(scope.identityNamespace)
-      statement.setString(1, scope.datasetId.providerId.value)
-      statement.setString(2, scope.feedId.value)
-      statement.setString(3, kind)
-      statement.setString(4, namespaceValue)
-      statement.setString(5, scope.datasetId.value)
-      setOptionalString(statement, 6, scope.region.map(_.value))
+      statement.setString(1, scope.datasetId.value)
+      statement.setString(2, scope.datasetId.providerId.value)
+      statement.setString(3, scope.feedId.value)
+      statement.setString(4, kind)
+      statement.setString(5, namespaceValue)
+      statement.setString(6, scope.datasetId.value)
       setOptionalString(statement, 7, scope.region.map(_.value))
-      setOptionalString(statement, 8, scope.mode.map(modeCode(_)._1))
-      setOptionalString(statement, 9, scope.mode.map(modeCode(_)._1))
-      setOptionalString(statement, 10, scope.mode.flatMap(modeCode(_)._2))
+      setOptionalString(statement, 8, scope.region.map(_.value))
+      setOptionalString(statement, 9, scope.network.map(_.value))
+      setOptionalString(statement, 10, scope.network.map(_.value))
+      setOptionalString(statement, 11, scope.region.map(_.value))
+      setOptionalString(statement, 12, scope.region.map(_.value))
+      setOptionalString(statement, 13, scope.mode.map(modeCode(_)._1))
+      setOptionalString(statement, 14, scope.mode.map(modeCode(_)._1))
+      setOptionalString(statement, 15, scope.mode.flatMap(modeCode(_)._2))
+      requiredRoles.toVector.sorted.zipWithIndex.foreach { (role, index) =>
+        statement.setString(16 + index, role)
+      }
     }(_.getLong(1)).headOption.getOrElse(
       throw new RealtimePersistenceRejected(MissingAdmittedScope)
     )
+
+  private def requiredIdentityRoles(
+      records: Vector[AdmittedFeedRecord[VehicleObservation]]
+  ): Set[String] =
+    records.foldLeft(Set.empty[String]) { (required, record) =>
+      val observation = record.value
+      var roles = required
+      if observation.vehicleId.nonEmpty then roles += "vehicle"
+      if observation.stopId.nonEmpty then roles += "stop"
+      observation.tripReference.foreach { reference =>
+        roles += "trip"
+        if reference.source.routeId.nonEmpty then roles += "route"
+        if reference.source.directionId.nonEmpty then roles += "direction"
+      }
+      roles
+    }
 
   private def ensurePartition(
       connection: Connection,
@@ -363,8 +448,19 @@ final class RealtimeRepository private (
             "AND frequency.semantics = 'exact_headway_schedule'"
           case SourceTripRelationship.Unscheduled =>
             "AND frequency.semantics = 'headway_based'"
-          case _ => ""
-        s"EXISTS (SELECT 1 FROM toolycity.schedule_frequency_window_readable AS frequency WHERE frequency.provider_id = trip.provider_id AND frequency.dataset_id = trip.dataset_id AND frequency.version_id = trip.version_id AND frequency.trip_id = trip.trip_id AND frequency.start_seconds <= ? AND ? < frequency.end_seconds $semanticCondition)"
+          case _ => "AND false"
+        s"""EXISTS (
+           |SELECT 1 FROM toolycity.schedule_frequency_window_readable AS frequency
+           |WHERE frequency.provider_id = trip.provider_id
+           |  AND frequency.dataset_id = trip.dataset_id
+           |  AND frequency.version_id = trip.version_id
+           |  AND frequency.trip_id = trip.trip_id
+           |  AND frequency.start_seconds <= ? AND ? < frequency.end_seconds
+           |  AND frequency.headway_seconds > 0
+           |  $semanticCondition
+           |  AND (frequency.semantics <> 'exact_headway_schedule'
+           |    OR mod(? - frequency.start_seconds, frequency.headway_seconds) = 0)
+           |)""".stripMargin
     val sql =
       s"""INSERT INTO toolycity.realtime_trip_instances
          |  (provider_id, dataset_id, version_id, trip_id, service_id, service_date,
@@ -438,6 +534,8 @@ final class RealtimeRepository private (
       statement.setObject(index, serviceDate)
       index += 1
       occurrence._2.foreach { seconds =>
+        statement.setLong(index, seconds)
+        index += 1
         statement.setLong(index, seconds)
         index += 1
         statement.setLong(index, seconds)

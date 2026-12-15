@@ -9,6 +9,7 @@ final case class RetentionPolicy(
     maxRetainedFailedAttempts: Int = 10000,
     retiredScheduleAge: FiniteDuration = 30.days,
     failedScheduleAge: FiniteDuration = 7.days,
+    completedStagingAge: FiniteDuration = 1.day,
     batchRows: Int = 500
 ):
   def validate: Either[String, Unit] =
@@ -17,7 +18,8 @@ final case class RetentionPolicy(
       abandonedAttemptAge,
       failedAttemptAge,
       retiredScheduleAge,
-      failedScheduleAge
+      failedScheduleAge,
+      completedStagingAge
     )
     val maxAge = 3650.days
     if ages.exists(age => age <= Duration.Zero || age > maxAge) then
@@ -37,5 +39,7 @@ final case class RetentionRunResult(
     attemptsDeletedWithSchedules: Int,
     scheduleVersionsMarkedDeleting: Int,
     scheduleVersionsDeleted: Int,
+    completedStagingRowsDeleted: Int,
+    realtimePartitionsDeleted: Int,
     workRemains: Boolean
 )

@@ -3,8 +3,7 @@ package toolycity
 import cats.effect.{IO, Outcome, Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
-import java.io.{ByteArrayOutputStream, DataOutputStream}
-import java.nio.charset.StandardCharsets
+import java.io.{DataOutputStream, OutputStream}
 import java.security.MessageDigest
 import java.time.{DayOfWeek, LocalDate}
 import java.util.UUID
@@ -73,9 +72,36 @@ trait ScheduleStorageReservation:
 final class ScheduleImportService private (
     repository: ScheduleImportRepository,
     admission: ScheduleStorageAdmission,
-    limits: ScheduleImportLimits
+    limits: ScheduleImportLimits,
+    telemetry: ScheduleImportTelemetry
 ):
   def importSchedule(
+      attemptId: UUID,
+      request: ScheduleRequest,
+      version: ScheduleVersion,
+      acquisition: Resource[IO, Either[ProviderError, ScheduleAcquisition[IO]]]
+  ): IO[ScheduleVersionId] =
+    IO.monotonic.flatMap { started =>
+      runImportSchedule(attemptId, request, version, acquisition)
+        .guaranteeCase { outcome =>
+          IO.monotonic.flatMap { finished =>
+            val result = outcome match
+              case Outcome.Succeeded(_) => TelemetryOutcome.Success
+              case Outcome.Errored(_)   => TelemetryOutcome.Failure
+              case Outcome.Canceled()   => TelemetryOutcome.Canceled
+            IO.delay {
+              if result != TelemetryOutcome.Success then
+                telemetry.importPhase(ScheduleImportMetricPhase.Failed)
+              telemetry.importCompleted(
+                result,
+                math.max(0L, (finished - started).toNanos)
+              )
+            }
+          }
+        }
+    }
+
+  private def runImportSchedule(
       attemptId: UUID,
       request: ScheduleRequest,
       version: ScheduleVersion,
@@ -109,7 +135,19 @@ final class ScheduleImportService private (
           )
           val reserveRows =
             Math.addExact(Math.multiplyExact(limits.maxTotalSqlRows, 2L), 1L)
-          val reserveBytes = Math.multiplyExact(limits.maxTotalBytes, 2L)
+          val reserveBytes = Math.addExact(
+            Math.addExact(
+              Math.multiplyExact(limits.maxTotalBytes, 2L),
+              Math.multiplyExact(
+                limits.maxTotalSqlRows,
+                Math.multiplyExact(
+                  StorageReservationGate.ScheduleRowOverheadBytes,
+                  2L
+                )
+              )
+            ),
+            8192L
+          )
           repository
             .importOwnerLock(attemptId)
             .flatMap {
@@ -136,7 +174,9 @@ final class ScheduleImportService private (
               for
                 started <- IO.monotonic
                 begun <- Ref.of[IO, Boolean](false)
-                operation = repository
+                operation = IO.delay(
+                  telemetry.importPhase(ScheduleImportMetricPhase.Begun)
+                ) *> repository
                   .begin(
                     attemptId,
                     owner,
@@ -146,9 +186,10 @@ final class ScheduleImportService private (
                     reservation.fenceEpoch
                   )
                   .flatTap(_ => begun.set(true))
+                  .flatTap(recordPhase)
                   .flatMap {
                     case ScheduleImportPhase.Ready =>
-                      repository
+                      recordPhase(ScheduleImportPhase.Ready) *> repository
                         .resultVersion(attemptId)
                         .flatMap(
                           _.liftTo[IO](
@@ -159,17 +200,18 @@ final class ScheduleImportService private (
                           )
                         )
                     case ScheduleImportPhase.Failed =>
-                      IO.raiseError(
+                      recordPhase(ScheduleImportPhase.Failed) *> IO.raiseError(
                         ScheduleImportFailure(
                           "interrupted",
                           "schedule import attempt has failed"
                         )
                       )
                     case ScheduleImportPhase.Materializing =>
-                      checkDeadline(started) *> reservation.beforeBatch(
-                        0L,
-                        0L
-                      ) *>
+                      recordPhase(ScheduleImportPhase.Materializing) *>
+                        checkDeadline(started) *> reservation.beforeBatch(
+                          0L,
+                          0L
+                        ) *>
                         repository
                           .complete(
                             attemptId,
@@ -190,6 +232,7 @@ final class ScheduleImportService private (
                               )
                             )
                           )
+                          .flatTap(_ => recordPhase(ScheduleImportPhase.Ready))
                     case ScheduleImportPhase.Staging =>
                       consume(
                         acquisition,
@@ -201,6 +244,7 @@ final class ScheduleImportService private (
                       ) *>
                         checkDeadline(started) *>
                         reservation.beforeBatch(0L, 0L) *>
+                        recordPhase(ScheduleImportPhase.Materializing) *>
                         repository
                           .complete(
                             attemptId,
@@ -221,29 +265,37 @@ final class ScheduleImportService private (
                               )
                             )
                           )
+                          .flatTap(_ => recordPhase(ScheduleImportPhase.Ready))
                   }
-                result <- operation.guaranteeCase {
-                  case Outcome.Succeeded(_)   => IO.unit
-                  case Outcome.Errored(error) =>
-                    begun.get.flatMap {
-                      case true =>
-                        repository
-                          .fail(attemptId, failureCode(error))
-                          .attempt
-                          .void
-                      case false => IO.unit
-                    }
-                  case Outcome.Canceled() =>
-                    begun.get.flatMap {
-                      case true =>
-                        repository.fail(attemptId, "interrupted").attempt.void
-                      case false => IO.unit
-                    }
-                }
-                usage <- repository.usage(attemptId)
-                actualRows <- IO.delay(Math.multiplyExact(usage._1, 2L))
-                actualBytes <- IO.delay(Math.multiplyExact(usage._2, 2L))
-                _ <- reservation.commit(actualRows, actualBytes)
+                result <- operation
+                  .timeoutTo(
+                    limits.maxElapsed,
+                    IO.raiseError(
+                      ScheduleImportFailure(
+                        "limit_exceeded",
+                        "schedule import exceeded its time limit"
+                      )
+                    )
+                  )
+                  .guaranteeCase {
+                    case Outcome.Succeeded(_)   => IO.unit
+                    case Outcome.Errored(error) =>
+                      begun.get.flatMap {
+                        case true =>
+                          repository
+                            .fail(attemptId, failureCode(error))
+                            .attempt
+                            .void
+                        case false => IO.unit
+                      }
+                    case Outcome.Canceled() =>
+                      begun.get.flatMap {
+                        case true =>
+                          repository.fail(attemptId, "interrupted").attempt.void
+                        case false => IO.unit
+                      }
+                  }
+                _ <- reservation.commit(0L, 0L)
               yield result
             }
 
@@ -311,48 +363,111 @@ final class ScheduleImportService private (
                 )
               )
             case Right(chunk) =>
-              for
-                now <- IO.monotonic
-                _ <- IO.raiseWhen(now - started > limits.maxElapsed)(
-                  ScheduleImportFailure(
-                    "limit_exceeded",
-                    "schedule import exceeded its time limit"
-                  )
+              for _ <- persistRecords(
+                  chunk.records,
+                  attemptId,
+                  reservation,
+                  started
                 )
-                records <- IO.fromEither(
-                  chunk.records.traverse(toPersistedRecord)
-                )
-                batches <- IO.fromEither(boundedBatches(records))
-                _ <- batches.traverse_ { batch =>
-                  val batchRows = batch.map(_.sqlRows.toLong).sum
-                  val batchBytes = batch.map(_.approximateBytes).sum
-                  for
-                    _ <- reservation.beforeBatch(batchRows, batchBytes)
-                    _ <- repository.append(
-                      attemptId,
-                      batch,
-                      limits.maxTotalRecords,
-                      limits.maxTotalSqlRows,
-                      limits.maxTotalBytes,
-                      reservation.reservationId,
-                      reservation.fenceEpoch
-                    )
-                  yield ()
-                }
               yield ()
           }
           .compile
           .drain
     }
-    consumeResource.timeoutTo(
-      limits.maxElapsed,
-      IO.raiseError(
-        ScheduleImportFailure(
-          "limit_exceeded",
-          "schedule import exceeded its time limit"
-        )
-      )
-    )
+    consumeResource
+
+  private def persistRecords(
+      records: Vector[ScheduleRecord],
+      attemptId: UUID,
+      reservation: ScheduleStorageReservation,
+      started: FiniteDuration
+  ): IO[Unit] =
+    val iterator = records.iterator
+
+    def appendBatch(
+        batch: Vector[ScheduleImportRecord],
+        rows: Long,
+        bytes: Long
+    ): IO[Unit] =
+      if batch.isEmpty then IO.unit
+      else
+        reservation.beforeBatch(rows, bytes) *>
+          repository.append(
+            attemptId,
+            batch,
+            limits.maxTotalRecords,
+            limits.maxTotalSqlRows,
+            limits.maxTotalBytes,
+            reservation.reservationId,
+            reservation.fenceEpoch
+          ) *> IO.delay(telemetry.importBatchCompleted())
+
+    def loop(
+        batch: Vector[ScheduleImportRecord],
+        rows: Long,
+        parameters: Long,
+        bytes: Long
+    ): IO[Unit] = IO.defer {
+      if !iterator.hasNext then appendBatch(batch, rows, bytes)
+      else
+        for
+          _ <- checkDeadline(started)
+          record <- IO
+            .blocking(toPersistedRecord(iterator.next()))
+            .flatMap(IO.fromEither)
+          tooLarge =
+            record.sqlRows > limits.maxSqlRowsPerBatch ||
+              record.sqlParameters > limits.maxParametersPerBatch ||
+              record.approximateBytes > limits.maxBytesPerBatch
+          _ <- IO.raiseWhen(tooLarge)(
+            ScheduleImportFailure(
+              "limit_exceeded",
+              "a schedule record exceeds its persistence batch limit"
+            )
+          )
+          nextRows = Math.addExact(rows, record.sqlRows.toLong)
+          nextParameters = Math.addExact(
+            parameters,
+            record.sqlParameters.toLong
+          )
+          nextBytes = Math.addExact(bytes, record.approximateBytes)
+          split = batch.nonEmpty &&
+            (batch.size >= limits.maxRecordsPerBatch ||
+              nextRows > limits.maxSqlRowsPerBatch.toLong ||
+              nextParameters > limits.maxParametersPerBatch.toLong ||
+              nextBytes > limits.maxBytesPerBatch)
+          _ <- if split then appendBatch(batch, rows, bytes) else IO.unit
+          nextBatch = if split then Vector(record) else batch :+ record
+          nextBatchRows = if split then record.sqlRows.toLong else nextRows
+          nextBatchParameters =
+            if split then record.sqlParameters.toLong else nextParameters
+          nextBatchBytes =
+            if split then record.approximateBytes else nextBytes
+          full = nextBatch.size >= limits.maxRecordsPerBatch ||
+            nextBatchRows >= limits.maxSqlRowsPerBatch.toLong ||
+            nextBatchParameters >= limits.maxParametersPerBatch.toLong ||
+            nextBatchBytes >= limits.maxBytesPerBatch
+          _ <-
+            if full then
+              appendBatch(
+                nextBatch,
+                nextBatchRows,
+                nextBatchBytes
+              )
+            else IO.unit
+          _ <-
+            if full then loop(Vector.empty, 0L, 0L, 0L)
+            else
+              loop(
+                nextBatch,
+                nextBatchRows,
+                nextBatchParameters,
+                nextBatchBytes
+              )
+        yield ()
+    }
+
+    loop(Vector.empty, 0L, 0L, 0L)
 
   private def sameScope(
       left: ScheduleRequest,
@@ -368,6 +483,15 @@ final class ScheduleImportService private (
       left.sourceScope.network == right.sourceScope.network &&
       left.sourceScope.mode == right.sourceScope.mode
 
+  private def recordPhase(phase: ScheduleImportPhase): IO[Unit] =
+    val metric = phase match
+      case ScheduleImportPhase.Staging => ScheduleImportMetricPhase.Staging
+      case ScheduleImportPhase.Materializing =>
+        ScheduleImportMetricPhase.Materializing
+      case ScheduleImportPhase.Ready  => ScheduleImportMetricPhase.Ready
+      case ScheduleImportPhase.Failed => ScheduleImportMetricPhase.Failed
+    IO.delay(telemetry.importPhase(metric))
+
   private def sameVersion(
       left: ScheduleVersion,
       right: ScheduleVersion
@@ -379,57 +503,20 @@ final class ScheduleImportService private (
       left.effectivePeriod == right.effectivePeriod &&
       left.timeZone == right.timeZone
 
-  private def boundedBatches(
-      records: Vector[ScheduleImportRecord]
-  ): Either[ScheduleImportFailure, Vector[Vector[ScheduleImportRecord]]] =
-    val batches = Vector.newBuilder[Vector[ScheduleImportRecord]]
-    var current = Vector.empty[ScheduleImportRecord]
-    var rows = 0
-    var parameters = 0
-    var bytes = 0L
-    var failure: Option[ScheduleImportFailure] = None
-    records.foreach { record =>
-      if record.children > limits.maxChildrenPerRecord then
-        failure = Some(
-          ScheduleImportFailure(
-            "limit_exceeded",
-            "a schedule record exceeds its nested child limit"
-          )
-        )
-      else if record.sqlRows > limits.maxSqlRowsPerBatch ||
-        record.sqlParameters > limits.maxParametersPerBatch ||
-        record.approximateBytes > limits.maxBytesPerBatch
-      then
-        failure = Some(
+  private def toPersistedRecord(
+      record: ScheduleRecord
+  ): Either[ScheduleImportFailure, ScheduleImportRecord] =
+    try toPersistedRecordChecked(record)
+    catch
+      case _: ArithmeticException =>
+        Left(
           ScheduleImportFailure(
             "limit_exceeded",
             "a schedule record exceeds its persistence batch limit"
           )
         )
-      else
-        val exceeds = current.nonEmpty &&
-          (current.size >= limits.maxRecordsPerBatch ||
-            rows + record.sqlRows > limits.maxSqlRowsPerBatch ||
-            parameters + record.sqlParameters > limits.maxParametersPerBatch ||
-            bytes + record.approximateBytes > limits.maxBytesPerBatch)
-        if exceeds then
-          batches += current
-          current = Vector.empty
-          rows = 0
-          parameters = 0
-          bytes = 0L
-        current :+= record
-        rows += record.sqlRows
-        parameters += record.sqlParameters
-        bytes += record.approximateBytes
-    }
-    failure match
-      case Some(error) => Left(error)
-      case None        =>
-        if current.nonEmpty then batches += current
-        Right(batches.result())
 
-  private def toPersistedRecord(
+  private def toPersistedRecordChecked(
       record: ScheduleRecord
   ): Either[ScheduleImportFailure, ScheduleImportRecord] =
     if record == null then
@@ -495,8 +582,14 @@ final class ScheduleImportService private (
               value.serviceId.value,
               ScheduleImportEntity.CalendarValue(value),
               children,
-              2 + children,
-              6 + weeklyChildren * 11 + value.exceptions.size * 4
+              Math.addExact(2, children),
+              Math.addExact(
+                6,
+                Math.addExact(
+                  Math.multiplyExact(weeklyChildren, 11),
+                  Math.multiplyExact(value.exceptions.size, 4)
+                )
+              )
             )
           case ScheduleRecord.ShapeValue(value) =>
             (
@@ -504,18 +597,27 @@ final class ScheduleImportService private (
               value.id.value,
               ScheduleImportEntity.ShapeValue(value),
               value.points.size,
-              2 + value.points.size,
-              6 + value.points.size * 8
+              Math.addExact(2, value.points.size),
+              Math.addExact(6, Math.multiplyExact(value.points.size, 8))
             )
           case ScheduleRecord.TripValue(value) =>
-            val children = value.stopTimes.size + value.frequencyWindows.size
+            val children = Math.addExact(
+              value.stopTimes.size,
+              value.frequencyWindows.size
+            )
             (
               "trip",
               value.id.value,
               ScheduleImportEntity.TripValue(value),
               children,
-              2 + children,
-              12 + value.stopTimes.size * 11 + value.frequencyWindows.size * 7
+              Math.addExact(2, children),
+              Math.addExact(
+                12,
+                Math.addExact(
+                  Math.multiplyExact(value.stopTimes.size, 11),
+                  Math.multiplyExact(value.frequencyWindows.size, 7)
+                )
+              )
             )
       val (kind, sourceId, entity, children, rows, parameters) = stats
       if children > limits.maxChildrenPerRecord then
@@ -525,22 +627,48 @@ final class ScheduleImportService private (
             "a schedule record exceeds its nested child limit"
           )
         )
-      else
-        val canonical = CanonicalScheduleRecord.bytes(entity)
-        val identity = MessageDigest.getInstance("SHA-256").digest(canonical)
-        val approximateBytes = canonical.length.toLong + rows.toLong * 40L
-        Right(
-          ScheduleImportRecord(
-            kind,
-            sourceId,
-            identity,
-            approximateBytes,
-            rows,
-            entity,
-            children,
-            parameters
+      else if rows > limits.maxSqlRowsPerBatch ||
+        parameters > limits.maxParametersPerBatch
+      then
+        Left(
+          ScheduleImportFailure(
+            "limit_exceeded",
+            "a schedule record exceeds its persistence batch limit"
           )
         )
+      else
+        val rowOverhead = Math.multiplyExact(rows.toLong, 40L)
+        val canonicalLimit = limits.maxBytesPerBatch - rowOverhead
+        if canonicalLimit < 0L then
+          Left(
+            ScheduleImportFailure(
+              "limit_exceeded",
+              "a schedule record exceeds its persistence batch limit"
+            )
+          )
+        else
+          CanonicalScheduleRecord.digest(entity, canonicalLimit) match
+            case None =>
+              Left(
+                ScheduleImportFailure(
+                  "limit_exceeded",
+                  "a schedule record exceeds its persistence batch limit"
+                )
+              )
+            case Some((identity, canonicalBytes)) =>
+              val approximateBytes = Math.addExact(canonicalBytes, rowOverhead)
+              Right(
+                ScheduleImportRecord(
+                  kind,
+                  sourceId,
+                  identity,
+                  approximateBytes,
+                  rows,
+                  entity,
+                  children,
+                  parameters
+                )
+              )
 
   private def failureCode(error: Throwable): String = error match
     case failure: ScheduleImportFailure => failure.code
@@ -557,9 +685,52 @@ final class ScheduleImportService private (
     }
 
 private object CanonicalScheduleRecord:
-  def bytes(entity: ScheduleImportEntity): Array[Byte] =
-    val output = new ByteArrayOutputStream()
-    val data = new DataOutputStream(output)
+  private final class EncodedRecordTooLarge extends RuntimeException
+
+  private final class DigestOutput(
+      digest: MessageDigest,
+      maximumBytes: Long
+  ) extends OutputStream:
+    private var count = 0L
+
+    def bytesWritten: Long = count
+    def maximumStringBytes: Long = maximumBytes
+
+    override def write(value: Int): Unit =
+      ensureCapacity(1)
+      digest.update(value.toByte)
+      count += 1L
+
+    override def write(bytes: Array[Byte], offset: Int, length: Int): Unit =
+      ensureCapacity(length)
+      digest.update(bytes, offset, length)
+      count += length.toLong
+
+    private def ensureCapacity(length: Int): Unit =
+      if length < 0 || count > maximumBytes - length.toLong then
+        throw new EncodedRecordTooLarge
+
+  def digest(
+      entity: ScheduleImportEntity,
+      maximumBytes: Long
+  ): Option[(Array[Byte], Long)] =
+    val digest = MessageDigest.getInstance("SHA-256")
+    val output = new DigestOutput(digest, maximumBytes)
+    val data = new BoundedDataOutput(output)
+    try
+      writeEntity(data, entity)
+      data.flush()
+      Some((digest.digest(), output.bytesWritten))
+    catch case _: EncodedRecordTooLarge => None
+
+  private final class BoundedDataOutput(output: DigestOutput)
+      extends DataOutputStream(output):
+    def maximumStringBytes: Long = output.maximumStringBytes
+
+  private def writeEntity(
+      data: DataOutputStream,
+      entity: ScheduleImportEntity
+  ): Unit =
     entity match
       case ScheduleImportEntity.AgencyValue(value) =>
         data.writeUTF("agency")
@@ -684,9 +855,6 @@ private object CanonicalScheduleRecord:
             window.semantics.toString.toLowerCase(java.util.Locale.ROOT)
           )
         }
-    data.flush()
-    output.toByteArray
-
   private def position(data: DataOutputStream, value: GeoPosition): Unit =
     data.writeLong(java.lang.Double.doubleToLongBits(value.latitude.value))
     data.writeLong(java.lang.Double.doubleToLongBits(value.longitude.value))
@@ -710,9 +878,71 @@ private object CanonicalScheduleRecord:
     value.foreach(string(data, _))
 
   private def string(data: DataOutputStream, value: String): Unit =
-    val bytes = value.getBytes(StandardCharsets.UTF_8)
-    data.writeInt(bytes.length)
-    data.write(bytes)
+    val maximumStringBytes = data match
+      case bounded: BoundedDataOutput => bounded.maximumStringBytes
+      case _                          => Int.MaxValue.toLong
+    val byteLength = utf8Length(value, maximumStringBytes)
+    data.writeInt(byteLength)
+    val buffer = new Array[Byte](Math.max(1, Math.min(8192, byteLength)))
+    var used = 0
+
+    def flush(): Unit =
+      if used > 0 then
+        data.write(buffer, 0, used)
+        used = 0
+
+    def emit(value: Int): Unit =
+      if used == buffer.length then flush()
+      buffer(used) = value.toByte
+      used += 1
+
+    var index = 0
+    while index < value.length do
+      val current = value.charAt(index).toInt
+      if current <= 0x7f then emit(current)
+      else if current <= 0x7ff then
+        emit(0xc0 | (current >> 6))
+        emit(0x80 | (current & 0x3f))
+      else if Character.isHighSurrogate(value.charAt(index)) &&
+        index + 1 < value.length &&
+        Character.isLowSurrogate(value.charAt(index + 1))
+      then
+        val codePoint = Character.toCodePoint(
+          value.charAt(index),
+          value.charAt(index + 1)
+        )
+        emit(0xf0 | (codePoint >> 18))
+        emit(0x80 | ((codePoint >> 12) & 0x3f))
+        emit(0x80 | ((codePoint >> 6) & 0x3f))
+        emit(0x80 | (codePoint & 0x3f))
+        index += 1
+      else if Character.isSurrogate(value.charAt(index)) then emit('?')
+      else
+        emit(0xe0 | (current >> 12))
+        emit(0x80 | ((current >> 6) & 0x3f))
+        emit(0x80 | (current & 0x3f))
+      index += 1
+    flush()
+
+  private def utf8Length(value: String, maximumBytes: Long): Int =
+    var bytes = 0L
+    var index = 0
+    while index < value.length do
+      val current = value.charAt(index)
+      if current <= 0x7f then bytes += 1L
+      else if current <= 0x7ff then bytes += 2L
+      else if Character.isHighSurrogate(current) &&
+        index + 1 < value.length &&
+        Character.isLowSurrogate(value.charAt(index + 1))
+      then
+        bytes += 4L
+        index += 1
+      else if Character.isSurrogate(current) then bytes += 1L
+      else bytes += 3L
+      if bytes > Int.MaxValue || bytes > maximumBytes then
+        throw new EncodedRecordTooLarge
+      index += 1
+    bytes.toInt
 
   private def ruleValue(value: StopTimeAccessRule): String = value match
     case StopTimeAccessRule.Regular              => "regular"
@@ -726,7 +956,8 @@ object ScheduleImportService:
   def apply(
       repository: ScheduleImportRepository,
       admission: ScheduleStorageAdmission,
-      limits: ScheduleImportLimits = ScheduleImportLimits()
+      limits: ScheduleImportLimits = ScheduleImportLimits(),
+      telemetry: ScheduleImportTelemetry = ScheduleImportTelemetry.noop
   ): ScheduleImportService =
     require(repository != null && admission != null && limits != null)
-    new ScheduleImportService(repository, admission, limits)
+    new ScheduleImportService(repository, admission, limits, telemetry)

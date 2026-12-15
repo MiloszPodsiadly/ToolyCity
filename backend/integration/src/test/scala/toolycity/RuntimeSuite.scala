@@ -69,7 +69,7 @@ class RuntimeSuite extends CatsEffectSuite:
             .live(http, server) *> RuntimeChecks.awaitReady(http, server, 503)
         )
         first <- migrate
-        _ = assertEquals(first, 8)
+        _ = assertEquals(first, 11)
         _ <- app.use { server =>
           for
             _ <- RuntimeChecks.awaitReady(http, server, 200)
@@ -96,6 +96,13 @@ class RuntimeSuite extends CatsEffectSuite:
                       "toolycity_dependency_up{dependency=\"postgres\"} 0"
                     )
                 )
+                _ = assert(
+                  unavailableMetrics
+                    .body()
+                    .matches(
+                      "(?s).*toolycity_db_transactions_total\\{outcome=\"failure\"\\} [1-9][0-9]*.*"
+                    )
+                )
               yield ()
             }
             _ <- RuntimeChecks.awaitReady(http, server, 200)
@@ -105,6 +112,16 @@ class RuntimeSuite extends CatsEffectSuite:
               metrics
                 .body()
                 .contains("toolycity_dependency_up{dependency=\"redis\"} 1")
+            )
+            _ = assert(
+              metrics
+                .body()
+                .matches(
+                  "(?s).*toolycity_db_transactions_total\\{outcome=\"success\"\\} [1-9][0-9]*.*"
+                )
+            )
+            _ = assert(
+              metrics.body().contains("toolycity_hikari_connections_maximum 4")
             )
             _ = assert(
               metrics

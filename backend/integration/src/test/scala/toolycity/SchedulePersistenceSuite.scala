@@ -9,6 +9,7 @@ import scala.concurrent.duration.*
 import scala.util.Using
 import toolycity.domain.*
 import toolycity.persistence.{PersistenceError, PersistenceFailureKind}
+import toolycity.provider.{ScheduleRecord, ScheduleRequest}
 
 class SchedulePersistenceSuite extends CatsEffectSuite:
   override val munitIOTimeout = 90.seconds
@@ -20,6 +21,7 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
       val datasetId = right(DatasetId.from(providerId, "gtfs"))
       val otherDatasetId = right(DatasetId.from(providerId, "other"))
       val namespace = SourceNamespace.forDataset(datasetId)
+      val otherNamespace = SourceNamespace.forDataset(otherDatasetId)
       val warsaw = ZoneId.of("Europe/Warsaw")
       val descriptor = right(
         DatasetDescriptor.from(
@@ -39,6 +41,31 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
           Set.empty
         )
       )
+      val feedId = right(FeedId.from(providerId, "schedule-feed"))
+      val identityScope = right(
+        FeedIdentityScope.from(namespace, Set(datasetId))
+      )
+      val otherIdentityScope = right(
+        FeedIdentityScope.from(otherNamespace, Set(otherDatasetId))
+      )
+      val staticCapability = right(
+        CapabilityDeclaration.from(
+          TransitCapability.StaticSchedule,
+          CapabilitySupport.Supported,
+          DeclaredCoverage.ProviderWide,
+          DeclaredCoverage.ProviderWide
+        )
+      )
+      val feed = right(
+        FeedDescriptor.from(
+          feedId,
+          FeedKind.StaticSchedule,
+          SourceFormat.GtfsSchedule,
+          Vector(identityScope, otherIdentityScope),
+          Vector(staticCapability),
+          FeedUpdateSemantics.NotApplicable
+        )
+      )
       val metadata = right(
         ProviderMetadata.from(
           providerId,
@@ -50,10 +77,16 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
             )
           ),
           Vector(descriptor, otherDescriptor),
-          Vector.empty,
-          ProviderCertification.Proposed,
+          Vector(feed),
+          ProviderCertification.Verified,
           ProviderOperationalState.Healthy
         )
+      )
+      val request = right(
+        ScheduleRequest.from(metadata, feedId, datasetId, namespace)
+      )
+      val otherRequest = right(
+        ScheduleRequest.from(metadata, feedId, otherDatasetId, otherNamespace)
       )
       val v1 = right(ScheduleVersionId.from(datasetId, "schedule-v1"))
       val v2 = right(ScheduleVersionId.from(datasetId, "schedule-v2"))
@@ -319,15 +352,92 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
       val wrongTimezoneTrip = right(
         Trip.from(
           right(TripId.from(namespace, "trip-wrong-timezone")),
-          v1,
-          routeId,
-          serviceId,
+          right(ScheduleVersionId.from(datasetId, "timezone-invalid")),
+          right(RouteId.from(namespace, "timezone-route")),
+          right(ServiceId.from(namespace, "timezone-service")),
           None,
           None,
-          Some(shapeId),
-          stopTimes,
-          Vector(frequency),
+          None,
+          Vector(
+            right(
+              StopTime.from(
+                right(StopSequence.from(1)),
+                right(StopId.from(namespace, "timezone-stop")),
+                Some(right(ServiceTime.parse("08:00:00"))),
+                Some(right(ServiceTime.parse("08:00:00"))),
+                Some(TimepointPrecision.Exact)
+              )
+            )
+          ),
+          Vector.empty,
           Some(ZoneId.of("Europe/Paris"))
+        )
+      )
+      val timezoneVersion = right(
+        ScheduleVersion.from(
+          wrongTimezoneTrip.scheduleVersionId,
+          Some("timezone-invalid"),
+          None,
+          Some(validInstant),
+          Some(
+            right(
+              EffectivePeriod.from(
+                LocalDate.parse("2026-01-01"),
+                LocalDate.parse("2026-12-31")
+              )
+            )
+          ),
+          Some(warsaw)
+        )
+      )
+      val timezoneRoute = right(
+        Route.from(
+          wrongTimezoneTrip.routeId,
+          Some("Timezone route"),
+          None,
+          TransportMode.Bus,
+          None
+        )
+      )
+      val timezoneStop = right(
+        Stop.from(
+          right(StopId.from(namespace, "timezone-stop")),
+          Some("Timezone stop"),
+          None,
+          None,
+          None
+        )
+      )
+      val timezoneCalendar = right(
+        ServiceCalendar.from(
+          timezoneVersion.id,
+          wrongTimezoneTrip.serviceId,
+          None,
+          Vector(
+            right(
+              ServiceExceptionDate.from(
+                right(ServiceDate.from(LocalDate.parse("2026-12-25"))),
+                ServiceException.Added
+              )
+            )
+          )
+        )
+      )
+      val invalidAgency = right(
+        Agency.from(
+          corruptAgencyId,
+          None,
+          Some(ZoneId.of("Europe/Paris"))
+        )
+      )
+      val invalidAgencyVersion = right(
+        ScheduleVersion.from(
+          right(ScheduleVersionId.from(datasetId, "agency-timezone-invalid")),
+          Some("agency-timezone-invalid"),
+          None,
+          Some(validInstant),
+          None,
+          Some(warsaw)
         )
       )
 
@@ -338,27 +448,43 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
         _ <- migrations
         _ <- Database.resource(database).use { db =>
           for
-            _ <- db.transaction { connection =>
-              db.catalog.registerProviderMetadata(connection, metadata)
-              db.schedules.putVersion(connection, version1)
-              db.schedules.putVersion(connection, version2)
-              db.schedules.putVersion(connection, otherVersion)
-              db.schedules.putAgency(connection, v1, agency)
-              db.schedules.putOperator(connection, v1, operator)
-              db.schedules.putRoute(connection, v1, route)
-              db.schedules.putRoute(connection, v2, v2Route)
-              db.schedules.putStopArea(connection, v1, area)
-              db.schedules.putStop(connection, v1, stop)
-              db.schedules.putStop(connection, v1, secondStop)
-              db.schedules.putStop(connection, v1, nearStop)
-              db.schedules.putStop(connection, v1, edgeStop)
-              db.schedules.putStop(connection, v1, outsideStop)
-              db.schedules.putCalendar(connection, calendar1)
-              db.schedules.putCalendar(connection, calendar2)
-              db.schedules.putShape(connection, shape1)
-              db.schedules.putShape(connection, shape2)
-              db.schedules.putTrip(connection, trip)
-            }
+            _ <- db.catalog.registerProviderMetadata(metadata)
+            _ <- IntegrationServices.importSchedule(
+              db,
+              request,
+              version1,
+              Vector(
+                ScheduleRecord.AgencyValue(agency),
+                ScheduleRecord.OperatorValue(operator),
+                ScheduleRecord.RouteValue(route),
+                ScheduleRecord.StopAreaValue(area),
+                ScheduleRecord.StopValue(stop),
+                ScheduleRecord.StopValue(secondStop),
+                ScheduleRecord.StopValue(nearStop),
+                ScheduleRecord.StopValue(edgeStop),
+                ScheduleRecord.StopValue(outsideStop),
+                ScheduleRecord.CalendarValue(calendar1),
+                ScheduleRecord.ShapeValue(shape1),
+                ScheduleRecord.ShapeValue(shape2),
+                ScheduleRecord.TripValue(trip)
+              )
+            )
+            _ <- IntegrationServices.importSchedule(
+              db,
+              request,
+              version2,
+              Vector(
+                ScheduleRecord.RouteValue(v2Route),
+                ScheduleRecord.CalendarValue(calendar2)
+              )
+            )
+            _ <- IntegrationServices.importSchedule(
+              db,
+              otherRequest,
+              otherVersion,
+              Vector.empty,
+              allowEmpty = true
+            )
             _ <- assertForeignKeyNegatives(
               database,
               providerId.value,
@@ -368,20 +494,28 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
               otherDatasetId.value,
               otherVersionId.value
             )
-            wrongAgencyZone <- db.schedules
-              .putAgency(
-                v1,
-                right(
-                  Agency.from(
-                    corruptAgencyId,
-                    None,
-                    Some(ZoneId.of("Europe/Paris"))
-                  )
-                )
+            wrongAgencyZone <- IntegrationServices
+              .importSchedule(
+                db,
+                request,
+                invalidAgencyVersion,
+                Vector(ScheduleRecord.AgencyValue(invalidAgency))
               )
               .attempt
             _ = assert(wrongAgencyZone.isLeft)
-            timezoneMismatch <- db.schedules.putTrip(wrongTimezoneTrip).attempt
+            timezoneMismatch <- IntegrationServices
+              .importSchedule(
+                db,
+                request,
+                timezoneVersion,
+                Vector(
+                  ScheduleRecord.RouteValue(timezoneRoute),
+                  ScheduleRecord.StopValue(timezoneStop),
+                  ScheduleRecord.CalendarValue(timezoneCalendar),
+                  ScheduleRecord.TripValue(wrongTimezoneTrip)
+                )
+              )
+              .attempt
             _ = assert(timezoneMismatch.isLeft)
             _ <- db.transaction { connection =>
               execute(
@@ -630,8 +764,14 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
               Some(warsaw)
             )
           )
-          db.schedules
-            .putVersion(invalid)
+          IntegrationServices
+            .importSchedule(
+              db,
+              request,
+              invalid,
+              Vector.empty,
+              allowEmpty = true
+            )
             .attempt
             .map(result => assert(result.isLeft))
         }
@@ -727,31 +867,47 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
       statement.setString(2, dataset)
       statement.setString(3, v1)
     }
-    val stopTimeWithOldStop = for
-      _ <- Database.resource(database).use { db =>
-        db.transaction { connection =>
-          execute(
-            connection,
-            """INSERT INTO toolycity.schedule_trip
-              |(provider_id, dataset_id, version_id, trip_id, route_id, service_id)
-              |VALUES (?, ?, ?, 'v2-trip-for-stop-check', 'route-v2', 'weekday')""".stripMargin
-          ) { statement =>
-            statement.setString(1, provider)
-            statement.setString(2, dataset)
-            statement.setString(3, v2)
-          }
+    val stopTimeWithOldStop = Database.resource(database).use { db =>
+      db.transaction { connection =>
+        execute(
+          connection,
+          """UPDATE toolycity.schedule_version SET visibility_state = 'staging'
+            |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?""".stripMargin
+        ) { statement =>
+          statement.setString(1, provider)
+          statement.setString(2, dataset)
+          statement.setString(3, v2)
         }
-      }
-      result <- rejected(
-        """INSERT INTO toolycity.schedule_stop_time
-          |(provider_id, dataset_id, version_id, trip_id, sequence, stop_id)
-          |VALUES (?, ?, ?, 'v2-trip-for-stop-check', 1, 'stop-v1-only')""".stripMargin
-      ) { statement =>
-        statement.setString(1, provider)
-        statement.setString(2, dataset)
-        statement.setString(3, v2)
-      }
-    yield result
+        execute(
+          connection,
+          """INSERT INTO toolycity.schedule_trip
+            |(provider_id, dataset_id, version_id, trip_id, route_id, service_id)
+            |VALUES (?, ?, ?, 'v2-trip-for-stop-check', 'route-v2', 'weekday')""".stripMargin
+        ) { statement =>
+          statement.setString(1, provider)
+          statement.setString(2, dataset)
+          statement.setString(3, v2)
+        }
+        execute(
+          connection,
+          """INSERT INTO toolycity.schedule_stop_time
+            |(provider_id, dataset_id, version_id, trip_id, sequence, stop_id)
+            |VALUES (?, ?, ?, 'v2-trip-for-stop-check', 1, 'stop-v1-only')""".stripMargin
+        ) { statement =>
+          statement.setString(1, provider)
+          statement.setString(2, dataset)
+          statement.setString(3, v2)
+        }
+      }.attempt
+        .map { result =>
+          assertEquals(
+            result.fold(error => Some(error), _ => None).collect {
+              case error: PersistenceError => error.kind
+            },
+            Some(PersistenceFailureKind.ConstraintViolation)
+          )
+        }
+    }
 
     (routeWithOldAgency *> tripWithOldRoute *> tripWithOldCalendar *>
       exceptionWithOldCalendar *> tripWithOldShape *> tripWithOtherDatasetRoute *>

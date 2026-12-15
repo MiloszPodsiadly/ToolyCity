@@ -4,6 +4,7 @@ import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import ciris.Secret
 import com.comcast.ip4s.{Host, Port, SocketAddress}
+import fs2.Stream
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
 import java.time.{Duration, Instant}
@@ -13,8 +14,27 @@ import org.testcontainers.kafka.KafkaContainer
 import org.testcontainers.postgresql.PostgreSQLContainer
 import org.testcontainers.utility.DockerImageName
 import org.testcontainers.utility.MountableFile
+import org.typelevel.log4cats.slf4j.Slf4jLogger
+import scala.concurrent.duration.*
+import toolycity.domain.{ScheduleVersion, ScheduleVersionId}
+import toolycity.provider.{
+  ProviderError,
+  ScheduleAcquisition,
+  ScheduleChunk,
+  ScheduleRecord,
+  ScheduleRequest
+}
 
 object IntegrationServices:
+  def runtimeMetrics: IO[RuntimeMetrics] =
+    for
+      logger <- IO.pure(
+        Slf4jLogger.getLoggerFromName[IO]("toolycity-integration-metrics")
+      )
+      snapshot <- ProbeSnapshot.create(5.minutes)
+      metrics <- RuntimeMetrics.create(logger, snapshot)
+    yield metrics
+
   final case class Postgres(
       container: PostgreSQLContainer,
       database: DatabaseConfig,
@@ -22,6 +42,54 @@ object IntegrationServices:
       admin: DatabaseCredentials,
       storageMeasurementPath: Path
   )
+
+  def importSchedule(
+      db: Database,
+      request: ScheduleRequest,
+      version: ScheduleVersion,
+      records: Vector[ScheduleRecord],
+      allowEmpty: Boolean = false
+  ): IO[ScheduleVersionId] =
+    val chunks = records
+      .grouped(ScheduleChunk.MaxRecords)
+      .map(values =>
+        ScheduleChunk
+          .from(values.toVector)
+          .fold(
+            error => throw new IllegalArgumentException(error.message),
+            identity
+          )
+      )
+      .toVector
+    val stream = Stream
+      .emits(
+        chunks.map(chunk => Right(chunk): Either[ProviderError, ScheduleChunk])
+      )
+      .covary[IO]
+    val acquisition = ScheduleAcquisition
+      .from[IO](request, version, stream)
+      .fold(
+        error => throw new IllegalArgumentException(error.message),
+        identity
+      )
+    val service = ScheduleImportService(
+      db.scheduleImports,
+      db.storageAdmission,
+      ScheduleImportLimits(
+        maxTotalRecords = 10000L,
+        maxTotalSqlRows = 10000L,
+        maxTotalBytes = 16L * 1024L * 1024L,
+        allowEmptySource = allowEmpty
+      )
+    )
+    service.importSchedule(
+      UUID.randomUUID(),
+      request,
+      version,
+      Resource.pure[IO, Either[ProviderError, ScheduleAcquisition[IO]]](
+        Right(acquisition)
+      )
+    )
 
   def postgres: Resource[IO, Postgres] =
     storageEvidence.flatMap { _ =>
@@ -84,7 +152,7 @@ object IntegrationServices:
         val path = Files.createTempFile("toolycity-storage-test-", ".json")
         Files.writeString(
           path,
-          measurementJson(Instant.now(), 1_000_000L, 1_000_000L),
+          measurementJson(Instant.now(), 1_000_000L, 1_000_000L, 0L),
           StandardCharsets.UTF_8
         )
         val oldPath =
@@ -114,12 +182,18 @@ object IntegrationServices:
   def refreshStorageEvidence(
       path: Path,
       totalBytes: Long,
-      postgresBytes: Long
+      postgresBytes: Long,
+      coveredGrowthWatermark: Long = 0L
   ): IO[Unit] =
     IO.blocking {
       Files.writeString(
         path,
-        measurementJson(Instant.now(), totalBytes, postgresBytes),
+        measurementJson(
+          Instant.now(),
+          totalBytes,
+          postgresBytes,
+          coveredGrowthWatermark
+        ),
         StandardCharsets.UTF_8
       )
     }.void
@@ -127,11 +201,13 @@ object IntegrationServices:
   private def measurementJson(
       now: Instant,
       totalBytes: Long,
-      postgresBytes: Long
+      postgresBytes: Long,
+      coveredGrowthWatermark: Long
   ): String =
     val kafkaBytes = totalBytes - postgresBytes
     s"""{"schema":"toolycity.storage-usage.v2","schema_version":2,
        |"sampled_at_utc":"$now","project_name":"toolycity",
+       |"covered_growth_watermark":$coveredGrowthWatermark,
        |"storage_identity":"${"0" * 64}",
        |"host_wide_vhdx":{"status":"unavailable","bytes":null,"reason":"test scope"},
        |"completeness":"complete",

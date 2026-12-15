@@ -13,11 +13,12 @@ import toolycity.persistence.*
 final class StorageAdmissionController private (
     transactions: JdbcTransactionRunner,
     expectedProjectName: String,
-    measurementPath: Path
+    measurementPath: Path,
+    telemetry: StorageAdmissionTelemetry
 ) extends ScheduleStorageAdmission
     with RealtimeStorageAdmission:
   private val scheduleMaxRows = 100_000_001L
-  private val scheduleMaxBytes = 10_737_418_240L
+  private val scheduleMaxBytes = 14_000_000_000L
   private val realtimeMaxRows = 1000L
   private val realtimeMaxBytes = 5_000_000L
   private val reservationLease = "45 minutes"
@@ -73,135 +74,186 @@ final class StorageAdmissionController private (
       hardMaxRows: Long,
       hardMaxBytes: Long
   ): IO[DurableReservation] =
-    if reservationId == null || ownerId == null || rows <= 0L ||
-      bytes <= 0L || rows > hardMaxRows || bytes > hardMaxBytes
-    then IO.raiseError(rejected("operation exceeds its finite storage limit"))
-    else
-      readMeasurement.flatMap { measurement =>
-        transactions.transaction { connection =>
-          lockState(connection)
-          expireReservations(connection)
-          cleanupTerminalReservations(connection)
-          refreshMeasurement(connection, measurement)
-          val currentBudget = loadBudget(connection)
-          val existing = findReservation(connection, reservationId)
-          val outstanding = outstandingBytes(connection, Some(reservationId))
-          val consumed = stateConsumedBytes(connection)
-          existing match
-            case Some(value)
-                if value.operationKind != operationKind || value.ownerId != ownerId =>
-              throw rejected("storage reservation ownership conflicts")
-            case Some(value) if value.state == "committed" =>
-              new DurableReservation(
-                reservationId,
-                operationKind,
-                ownerId,
-                value.fenceEpoch,
-                growthKind,
-                value.reservedRows,
-                value.reservedBytes
-              )
-            case Some(value) if value.state == "released" =>
-              throw rejected("storage reservation has been released")
-            case Some(value) if value.state == "active" =>
-              if value.reservedRows < rows || value.reservedBytes < bytes then
-                throw rejected(
-                  "storage reservation is below the operation limit"
-                )
-              val remainingRows = value.reservedRows - value.consumedRows
-              val remainingBytes = value.reservedBytes - value.consumedBytes
-              assess(
-                measurement,
-                growthKind,
-                math.max(remainingRows, 0L),
-                math.max(remainingBytes, 0L),
-                value.reservedRows,
-                value.reservedBytes,
-                currentBudget,
-                consumed,
-                outstanding
-              )
-              renewReservation(
-                connection,
-                reservationId,
-                value.fenceEpoch,
-                measurement
-              )
-              new DurableReservation(
-                reservationId,
-                operationKind,
-                ownerId,
-                value.fenceEpoch,
-                growthKind,
-                value.reservedRows,
-                value.reservedBytes
-              )
-            case Some(value)
-                if value.state == "expired" &&
-                  operationKind == "schedule_import" &&
-                  value.reservedRows >= rows && value.reservedBytes >= bytes =>
-              val remainingRows = value.reservedRows - value.consumedRows
-              val remainingBytes = value.reservedBytes - value.consumedBytes
-              assess(
-                measurement,
-                growthKind,
-                math.max(remainingRows, 0L),
-                math.max(remainingBytes, 0L),
-                value.reservedRows,
-                value.reservedBytes,
-                currentBudget,
-                consumed,
-                outstanding
-              )
-              reactivateReservation(
-                connection,
-                reservationId,
-                value.fenceEpoch,
-                measurement
-              )
-              new DurableReservation(
-                reservationId,
-                operationKind,
-                ownerId,
-                value.fenceEpoch,
-                growthKind,
-                value.reservedRows,
-                value.reservedBytes
-              )
-            case Some(_) =>
-              throw rejected("storage reservation cannot be resumed")
-            case None =>
-              assess(
-                measurement,
-                growthKind,
-                rows,
-                bytes,
-                hardMaxRows,
-                hardMaxBytes,
-                currentBudget,
-                consumed,
-                outstanding
-              )
-              insertReservation(
-                connection,
-                reservationId,
-                operationKind,
-                ownerId,
-                measurement,
-                rows,
-                bytes
-              )
-              new DurableReservation(
-                reservationId,
-                operationKind,
-                ownerId,
-                1L,
-                growthKind,
-                rows,
-                bytes
-              )
+    val operation =
+      if reservationId == null || ownerId == null || rows <= 0L ||
+        bytes <= 0L || rows > hardMaxRows || bytes > hardMaxBytes
+      then IO.raiseError(rejected("operation exceeds its finite storage limit"))
+      else
+        readMeasurement.flatMap { measurement =>
+          transactions
+            .transaction { connection =>
+              lockState(connection)
+              expireReservations(connection)
+              cleanupTerminalReservations(connection)
+              refreshMeasurement(connection, measurement)
+              val currentBudget = loadBudget(connection)
+              val existing = findReservation(connection, reservationId)
+              val outstanding =
+                outstandingBytes(connection, Some(reservationId))
+              val consumed = stateConsumedBytes(connection)
+              val reservation = existing match
+                case Some(value)
+                    if value.operationKind != operationKind || value.ownerId != ownerId =>
+                  throw rejected("storage reservation ownership conflicts")
+                case Some(value) if value.state == "committed" =>
+                  new DurableReservation(
+                    reservationId,
+                    operationKind,
+                    ownerId,
+                    value.fenceEpoch,
+                    growthKind,
+                    value.reservedRows,
+                    value.reservedBytes
+                  )
+                case Some(value) if value.state == "released" =>
+                  throw rejected("storage reservation has been released")
+                case Some(value) if value.state == "active" =>
+                  if value.reservedRows < rows || value.reservedBytes < bytes
+                  then
+                    throw rejected(
+                      "storage reservation is below the operation limit"
+                    )
+                  val remainingRows = value.reservedRows - value.consumedRows
+                  val remainingBytes = value.reservedBytes - value.consumedBytes
+                  assess(
+                    measurement,
+                    growthKind,
+                    math.max(remainingRows, 0L),
+                    math.max(remainingBytes, 0L),
+                    value.reservedRows,
+                    value.reservedBytes,
+                    currentBudget,
+                    consumed,
+                    outstanding
+                  )
+                  renewReservation(
+                    connection,
+                    reservationId,
+                    value.fenceEpoch,
+                    measurement
+                  )
+                  new DurableReservation(
+                    reservationId,
+                    operationKind,
+                    ownerId,
+                    value.fenceEpoch,
+                    growthKind,
+                    value.reservedRows,
+                    value.reservedBytes
+                  )
+                case Some(value)
+                    if value.state == "expired" &&
+                      operationKind == "schedule_import" &&
+                      value.reservedRows >= rows && value.reservedBytes >= bytes =>
+                  val remainingRows = value.reservedRows - value.consumedRows
+                  val remainingBytes = value.reservedBytes - value.consumedBytes
+                  assess(
+                    measurement,
+                    growthKind,
+                    math.max(remainingRows, 0L),
+                    math.max(remainingBytes, 0L),
+                    value.reservedRows,
+                    value.reservedBytes,
+                    currentBudget,
+                    consumed,
+                    outstanding
+                  )
+                  reactivateReservation(
+                    connection,
+                    reservationId,
+                    value.fenceEpoch,
+                    measurement
+                  )
+                  new DurableReservation(
+                    reservationId,
+                    operationKind,
+                    ownerId,
+                    value.fenceEpoch,
+                    growthKind,
+                    value.reservedRows,
+                    value.reservedBytes
+                  )
+                case Some(_) =>
+                  throw rejected("storage reservation cannot be resumed")
+                case None =>
+                  assess(
+                    measurement,
+                    growthKind,
+                    rows,
+                    bytes,
+                    hardMaxRows,
+                    hardMaxBytes,
+                    currentBudget,
+                    consumed,
+                    outstanding
+                  )
+                  insertReservation(
+                    connection,
+                    reservationId,
+                    operationKind,
+                    ownerId,
+                    measurement,
+                    rows,
+                    bytes
+                  )
+                  new DurableReservation(
+                    reservationId,
+                    operationKind,
+                    ownerId,
+                    1L,
+                    growthKind,
+                    rows,
+                    bytes
+                  )
+              val active = activeReservationMetrics(connection, consumed)
+              (reservation, active)
+            }
+            .flatMap { (reservation, active) =>
+              IO.delay(
+                telemetry.measurementAccepted(growthKind, measurement, active)
+              ).handleError(_ => ())
+                .as(reservation)
+            }
         }
-      }
+    observeAdmission(growthKind, operation)
+
+  private def observeAdmission[A](
+      growthKind: StorageGrowthKind,
+      operation: IO[A]
+  ): IO[A] = operation.handleErrorWith { error =>
+    IO.delay(telemetry.admissionDenied(growthKind, denialReason(error)))
+      .handleError(_ => ()) *> IO.raiseError(error)
+  }
+
+  private def denialReason(error: Throwable): StorageAdmissionDenial =
+    error match
+      case persistence: PersistenceError
+          if persistence.kind == PersistenceFailureKind.ConnectionUnavailable =>
+        StorageAdmissionDenial.DatabaseUnavailable
+      case rejected: ScheduleImportFailure =>
+        val reason = Option(rejected.getMessage)
+          .getOrElse("")
+          .toLowerCase(
+            java.util.Locale.ROOT
+          )
+        if reason.contains("evidence is unavailable") then
+          StorageAdmissionDenial.MeasurementUnavailable
+        else if reason.contains("stale") || reason.contains("future") then
+          StorageAdmissionDenial.MeasurementStale
+        else if reason.contains("complete storage evidence") ||
+          reason.contains("filesystem free-space evidence is incomplete") ||
+          reason.contains("allocation is unavailable")
+        then StorageAdmissionDenial.MeasurementIncomplete
+        else if reason.contains("invalid") then
+          StorageAdmissionDenial.MeasurementInvalid
+        else if reason.contains("different") || reason.contains("identity") then
+          StorageAdmissionDenial.IdentityMismatch
+        else if reason.contains("finite storage limit") then
+          StorageAdmissionDenial.InvalidRequest
+        else if rejected.code == "storage_rejected" then
+          StorageAdmissionDenial.CapacityLimit
+        else StorageAdmissionDenial.Other
+      case _ => StorageAdmissionDenial.Other
 
   private def assess(
       measurement: StorageMeasurement,
@@ -236,16 +288,20 @@ final class StorageAdmissionController private (
       .fold(message => throw rejected(message), _ => ())
 
   private def readMeasurement: IO[StorageMeasurement] =
-    IO.blocking {
-      val content = Files.readString(measurementPath, StandardCharsets.UTF_8)
-      StorageMeasurement.parse(content)
-    }.flatMap {
-      case Right(measurement) => IO.pure(measurement)
-      case Left(_)            =>
-        IO.raiseError(rejected("fresh storage evidence is invalid"))
-    }.handleErrorWith(_ =>
-      IO.raiseError(rejected("fresh storage evidence is unavailable"))
-    )
+    IO.blocking(Files.readString(measurementPath, StandardCharsets.UTF_8))
+      .handleErrorWith(_ =>
+        IO.raiseError(rejected("fresh storage evidence is unavailable"))
+      )
+      .flatMap { content =>
+        StorageMeasurement.parse(content) match
+          case Right(measurement) => IO.pure(measurement)
+          case Left(reason)       =>
+            val safeMessage =
+              if reason.contains("stale") || reason.contains("future") then
+                "storage measurement is stale"
+              else "fresh storage evidence is invalid"
+            IO.raiseError(rejected(safeMessage))
+      }
 
   private def lockState(connection: Connection): Unit =
     Using.resource(
@@ -289,8 +345,8 @@ final class StorageAdmissionController private (
     val current = Using.resource(
       connection.prepareStatement(
         """SELECT sampled_at, project_name, storage_identity, observed_bytes,
-          |postgres_bytes, available_bytes, consumed_since_sample_bytes,
-          |last_consumed_at
+          |postgres_bytes, available_bytes, committed_growth_watermark,
+          |covered_growth_watermark
           |FROM toolycity.storage_budget_state WHERE singleton""".stripMargin
       )
     ) { statement =>
@@ -299,7 +355,6 @@ final class StorageAdmissionController private (
         if !result.next() then
           throw rejected("storage budget state is unavailable")
         val sampled = result.getTimestamp(1)
-        val lastConsumed = result.getTimestamp(8)
         (
           Option(sampled).map(_.toInstant),
           Option(result.getString(2)),
@@ -308,7 +363,7 @@ final class StorageAdmissionController private (
           Option.when(result.getObject(5) != null)(result.getLong(5)),
           Option.when(result.getObject(6) != null)(result.getLong(6)),
           result.getLong(7),
-          Option(lastConsumed).map(_.toInstant)
+          result.getLong(8)
         )
       finally result.close()
     }
@@ -316,28 +371,32 @@ final class StorageAdmissionController private (
     val sample = current._1
     if sample.exists(_.isAfter(measurement.sampledAt)) then
       throw rejected("storage measurement is older than the accepted sample")
+    if current._2.exists(_ != measurement.projectName) ||
+      current._3.exists(_ != measurement.storageIdentity)
+    then
+      throw rejected(
+        "storage measurement belongs to a different storage incarnation"
+      )
+    val covered = measurement.coveredGrowthWatermark.getOrElse(current._8)
+    if covered < current._8 || covered > current._7 then
+      throw rejected("storage measurement growth coverage is inconsistent")
     if sample.contains(measurement.sampledAt) &&
       (current._2 != Some(measurement.projectName) ||
         current._3 != Some(measurement.storageIdentity) ||
         current._4 != measurement.observedAllocatedBytes ||
         current._5 != measurement.allocatedBytesByService.get("postgres") ||
-        current._6 != measurement.spaceAvailability.availableBytes)
+        current._6 != measurement.spaceAvailability.availableBytes ||
+        measurement.coveredGrowthWatermark.exists(_ != current._8))
     then throw rejected("storage measurement changed without a newer sample")
 
     val isNewer = sample.forall(_.isBefore(measurement.sampledAt))
     if isNewer then
-      val measurementIncludesWrites = current._8.forall(
-        !measurement.sampledAt.isBefore(_)
-      )
-      val consumed = if measurementIncludesWrites then 0L else current._7
-      val lastConsumed = if measurementIncludesWrites then null
-      else current._8.map(Timestamp.from).orNull
       execute(
         connection,
         """UPDATE toolycity.storage_budget_state
           |SET project_name = ?, storage_identity = ?, sampled_at = ?,
           |observed_bytes = ?, postgres_bytes = ?, available_bytes = ?,
-          |consumed_since_sample_bytes = ?, last_consumed_at = ?,
+          |covered_growth_watermark = ?,
           |updated_at = clock_timestamp()
           |WHERE singleton""".stripMargin
       ) { statement =>
@@ -357,10 +416,7 @@ final class StorageAdmissionController private (
           6,
           measurement.spaceAvailability.availableBytes.get
         )
-        statement.setLong(7, consumed)
-        if lastConsumed == null then
-          statement.setNull(8, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
-        else statement.setTimestamp(8, lastConsumed)
+        statement.setLong(7, covered)
       }
 
   private def findReservation(
@@ -389,8 +445,9 @@ final class StorageAdmissionController private (
   private def stateConsumedBytes(connection: Connection): Long =
     queryOne(
       connection,
-      "SELECT consumed_since_sample_bytes FROM toolycity.storage_budget_state WHERE singleton"
-    )(_ => ())(_.getLong(1)).getOrElse(
+      """SELECT (committed_growth_watermark - covered_growth_watermark)::numeric
+        |FROM toolycity.storage_budget_state WHERE singleton""".stripMargin
+    )(_ => ())(result => result.getBigDecimal(1).longValueExact()).getOrElse(
       throw rejected("storage budget state is unavailable")
     )
 
@@ -441,6 +498,33 @@ final class StorageAdmissionController private (
       .getOrElse(
         throw rejected("storage reservations exceed the supported range")
       )
+
+  private def activeReservationMetrics(
+      connection: Connection,
+      uncoveredGrowthBytes: Long
+  ): StorageReservationMetrics =
+    val totals = queryOne(
+      connection,
+      """SELECT COALESCE(sum(reserved_bytes), 0)::numeric,
+        |COALESCE(sum(consumed_bytes), 0)::numeric
+        |FROM toolycity.storage_reservation
+        |WHERE state = 'active' AND expires_at > clock_timestamp()""".stripMargin
+    )(_ => ()) { result =>
+      (result.getBigDecimal(1), result.getBigDecimal(2))
+    }
+    totals match
+      case Some((reserved, consumed)) =>
+        try
+          StorageReservationMetrics(
+            reserved.longValueExact(),
+            consumed.longValueExact(),
+            uncoveredGrowthBytes
+          )
+        catch
+          case _: ArithmeticException =>
+            throw rejected("storage reservations exceed the supported range")
+      case None =>
+        throw rejected("storage reservations exceed the supported range")
 
   private def insertReservation(
       connection: Connection,
@@ -523,47 +607,67 @@ final class StorageAdmissionController private (
       rows: Long,
       bytes: Long
   ): IO[Unit] =
+    val scheduleOperation = operationKind == "schedule_import"
     val requiredRows =
-      try Math.multiplyExact(rows, 2L)
+      try Math.multiplyExact(rows, if scheduleOperation then 2L else 1L)
       catch case _: ArithmeticException => Long.MaxValue
     val requiredBytes =
-      try Math.multiplyExact(bytes, 2L)
+      try
+        val phaseEstimate =
+          if scheduleOperation then
+            Math.addExact(
+              bytes,
+              Math.multiplyExact(
+                rows,
+                StorageReservationGate.ScheduleRowOverheadBytes
+              )
+            )
+          else bytes
+        Math.multiplyExact(phaseEstimate, if scheduleOperation then 2L else 1L)
       catch case _: ArithmeticException => Long.MaxValue
     if rows < 0L || bytes < 0L || requiredRows > maximumRows ||
       requiredBytes > maximumBytes
     then IO.raiseError(rejected("storage batch exceeds its reservation"))
     else
       readMeasurement.flatMap { measurement =>
-        transactions.transaction { connection =>
-          lockState(connection)
-          expireReservations(connection)
-          refreshMeasurement(connection, measurement)
-          val currentBudget = loadBudget(connection)
-          val current = findReservation(connection, reservationId)
-            .filter(row =>
-              row.operationKind == operationKind &&
-                row.ownerId == ownerId && row.fenceEpoch == epoch &&
-                row.state == "active"
+        transactions
+          .transaction { connection =>
+            lockState(connection)
+            expireReservations(connection)
+            refreshMeasurement(connection, measurement)
+            val currentBudget = loadBudget(connection)
+            val current = findReservation(connection, reservationId)
+              .filter(row =>
+                row.operationKind == operationKind &&
+                  row.ownerId == ownerId && row.fenceEpoch == epoch &&
+                  row.state == "active"
+              )
+              .getOrElse(
+                throw rejected("storage reservation is no longer active")
+              )
+            if requiredRows > current.reservedRows - current.consumedRows ||
+              requiredBytes > current.reservedBytes - current.consumedBytes
+            then
+              throw rejected("storage batch exceeds the remaining reservation")
+            val consumed = stateConsumedBytes(connection)
+            assess(
+              measurement,
+              growthKind,
+              0L,
+              0L,
+              current.reservedRows,
+              current.reservedBytes,
+              currentBudget,
+              consumed,
+              outstandingBytes(connection, None)
             )
-            .getOrElse(
-              throw rejected("storage reservation is no longer active")
-            )
-          if requiredRows > current.reservedRows - current.consumedRows ||
-            requiredBytes > current.reservedBytes - current.consumedBytes
-          then throw rejected("storage batch exceeds the remaining reservation")
-          assess(
-            measurement,
-            growthKind,
-            0L,
-            0L,
-            current.reservedRows,
-            current.reservedBytes,
-            currentBudget,
-            stateConsumedBytes(connection),
-            outstandingBytes(connection, None)
-          )
-          renewReservation(connection, reservationId, epoch, measurement)
-        }
+            renewReservation(connection, reservationId, epoch, measurement)
+            activeReservationMetrics(connection, consumed)
+          }
+          .flatMap { active =>
+            IO.delay(telemetry.measurementRefreshed(measurement, active))
+              .handleError(_ => ())
+          }
       }
 
   private def finish(
@@ -578,12 +682,13 @@ final class StorageAdmissionController private (
     if actualRows < 0L || actualBytes < 0L then
       IO.raiseError(rejected("storage reservation completion is invalid"))
     else
-      transactions.transaction { connection =>
-        val changed = execute(
-          connection,
-          s"""UPDATE toolycity.storage_reservation
-             |SET consumed_rows = CASE WHEN '$state' = 'committed' THEN ? ELSE consumed_rows END,
-             |    state = '$state', heartbeat_at = clock_timestamp(),
+      transactions
+        .transaction { connection =>
+          lockState(connection)
+          val changed = execute(
+            connection,
+            s"""UPDATE toolycity.storage_reservation
+             |SET state = '$state', heartbeat_at = clock_timestamp(),
              |expires_at = clock_timestamp()
              |WHERE reservation_id = ? AND operation_kind = ? AND owner_id = ?
              |AND fence_epoch = ? AND state = 'active'
@@ -591,41 +696,46 @@ final class StorageAdmissionController private (
              |AND consumed_bytes <= reserved_bytes
              |AND ? <= reserved_rows AND ? <= reserved_bytes
              |AND ('$state' <> 'committed' OR
-             |     (? <= consumed_bytes))""".stripMargin
-        ) { statement =>
-          statement.setLong(1, actualRows)
-          statement.setObject(2, reservationId)
-          statement.setString(3, operationKind)
-          statement.setString(4, ownerId)
-          statement.setLong(5, epoch)
-          statement.setLong(6, actualRows)
-          statement.setLong(7, actualBytes)
-          statement.setLong(8, actualBytes)
+             |     (? <= consumed_rows AND ? <= consumed_bytes))""".stripMargin
+          ) { statement =>
+            statement.setObject(1, reservationId)
+            statement.setString(2, operationKind)
+            statement.setString(3, ownerId)
+            statement.setLong(4, epoch)
+            statement.setLong(5, actualRows)
+            statement.setLong(6, actualBytes)
+            statement.setLong(7, actualRows)
+            statement.setLong(8, actualBytes)
+          }
+          if changed != 1 then
+            val prior = findReservation(connection, reservationId)
+            val alreadyFinished = prior.exists(row =>
+              row.operationKind == operationKind &&
+                row.ownerId == ownerId &&
+                row.fenceEpoch == epoch &&
+                (row.state == state ||
+                  (state == "released" &&
+                    Set("committed", "released", "expired")
+                      .contains(row.state)))
+            )
+            if !alreadyFinished then
+              val reason = prior match
+                case None => "storage reservation is missing"
+                case Some(row)
+                    if row.operationKind != operationKind ||
+                      row.ownerId != ownerId || row.fenceEpoch != epoch =>
+                  "storage reservation ownership conflicts"
+                case Some(row) if row.state != "active" =>
+                  "storage reservation is no longer active"
+                case Some(row) if actualBytes > row.consumedBytes =>
+                  "reported schedule bytes exceed reservation consumption"
+                case Some(_) => "storage reservation could not be completed"
+              throw rejected(reason)
+          activeReservationMetrics(connection, stateConsumedBytes(connection))
         }
-        if changed != 1 then
-          val prior = findReservation(connection, reservationId)
-          val alreadyFinished = prior.exists(row =>
-            row.operationKind == operationKind &&
-              row.ownerId == ownerId &&
-              row.fenceEpoch == epoch &&
-              (row.state == state ||
-                (state == "released" &&
-                  Set("committed", "released", "expired").contains(row.state)))
-          )
-          if !alreadyFinished then
-            val reason = prior match
-              case None => "storage reservation is missing"
-              case Some(row)
-                  if row.operationKind != operationKind ||
-                    row.ownerId != ownerId || row.fenceEpoch != epoch =>
-                "storage reservation ownership conflicts"
-              case Some(row) if row.state != "active" =>
-                "storage reservation is no longer active"
-              case Some(row) if actualBytes > row.consumedBytes =>
-                "reported schedule bytes exceed reservation consumption"
-              case Some(_) => "storage reservation could not be completed"
-            throw rejected(reason)
-      }
+        .flatMap { snapshot =>
+          IO.delay(telemetry.reservationSnapshot(snapshot)).handleError(_ => ())
+        }
 
   private def execute(
       connection: Connection,
@@ -674,16 +784,19 @@ final class StorageAdmissionController private (
   ) extends ScheduleStorageReservation
       with RealtimeStorageReservation:
     def beforeBatch(rows: Long, approximateBytes: Long): IO[Unit] =
-      StorageAdmissionController.this.beforeBatch(
-        reservationId,
-        operationKind,
-        ownerId,
-        fenceEpoch,
+      StorageAdmissionController.this.observeAdmission(
         growthKind,
-        maximumRows,
-        maximumBytes,
-        rows,
-        approximateBytes
+        StorageAdmissionController.this.beforeBatch(
+          reservationId,
+          operationKind,
+          ownerId,
+          fenceEpoch,
+          growthKind,
+          maximumRows,
+          maximumBytes,
+          rows,
+          approximateBytes
+        )
       )
 
     def beforeWrite: IO[Unit] =
@@ -712,7 +825,10 @@ final class StorageAdmissionController private (
       )
 
 object StorageAdmissionController:
-  def apply(transactions: JdbcTransactionRunner): StorageAdmissionController =
+  def apply(
+      transactions: JdbcTransactionRunner,
+      telemetry: StorageAdmissionTelemetry = StorageAdmissionTelemetry.noop
+  ): StorageAdmissionController =
     val expectedProject = sys.props
       .get("toolycity.storage.project.name")
       .orElse(sys.env.get("TOOLYCITY_STORAGE_PROJECT_NAME"))
@@ -725,5 +841,6 @@ object StorageAdmissionController:
     new StorageAdmissionController(
       transactions,
       expectedProject,
-      Paths.get(measurementPath)
+      Paths.get(measurementPath),
+      telemetry
     )

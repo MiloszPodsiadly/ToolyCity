@@ -19,7 +19,10 @@ object RuntimeChecks:
       database: DatabaseConfig,
       messaging: MessagingConfig
   ): Resource[IO, Server] =
-    Main.server(config, Main.dependencies(database, messaging))
+    Main.server(
+      config,
+      metrics => Main.dependencies(database, messaging, metrics)
+    )
 
   def client: Resource[IO, HttpClient] =
     Resource.fromAutoCloseable(

@@ -6,7 +6,12 @@ import javax.sql.DataSource
 import munit.CatsEffectSuite
 import scala.concurrent.duration.*
 import scala.util.Using
-import toolycity.persistence.{PersistenceError, PersistenceFailureKind}
+import toolycity.persistence.{
+  PersistenceError,
+  PersistenceFailureKind,
+  PersistenceTelemetry,
+  TelemetryOutcome
+}
 
 class PostgresSuite extends CatsEffectSuite:
   override val munitIOTimeout = 90.seconds
@@ -44,9 +49,15 @@ class PostgresSuite extends CatsEffectSuite:
             _ <- executeAsAdmin(admin, "CREATE EXTENSION postgis")
             first <- Database.migrate(target, fixture.migrator)
             second <- Database.migrate(target, fixture.migrator)
-            _ = assertEquals((first, second), (8, 0))
+            _ = assertEquals((first, second), (11, 0))
             after <- database.ready
             _ = assertEquals(after, true)
+            _ <- Database
+              .resource(
+                fixture.database,
+                persistenceTelemetry = throwingPersistenceTelemetry
+              )
+              .use(db => db.transaction(_ => ()))
             _ <- database.transaction(checkPostgis)
             deniedDdl <- database
               .transaction(
@@ -91,6 +102,29 @@ class PostgresSuite extends CatsEffectSuite:
 
   private def executeAsAdmin(admin: DataSource, sql: String): IO[Unit] =
     IO.blocking(Using.resource(admin.getConnection())(execute(_, sql)))
+
+  private val throwingPersistenceTelemetry: PersistenceTelemetry =
+    new PersistenceTelemetry:
+      def transactionCompleted(
+          outcome: TelemetryOutcome,
+          elapsedNanos: Long
+      ): Unit = throw new IllegalStateException("test telemetry failure")
+
+      def poolSnapshot(
+          active: Int,
+          idle: Int,
+          pending: Int,
+          maximum: Int
+      ): Unit = throw new IllegalStateException("test telemetry failure")
+
+      def sessionLockSnapshot(active: Int, maximum: Int): Unit =
+        throw new IllegalStateException("test telemetry failure")
+
+      def retentionCompleted(
+          outcome: TelemetryOutcome,
+          deletedRows: Long,
+          elapsedNanos: Long
+      ): Unit = throw new IllegalStateException("test telemetry failure")
 
   private def assertNoMigrationArtifacts(admin: DataSource): IO[Unit] =
     IO.blocking {

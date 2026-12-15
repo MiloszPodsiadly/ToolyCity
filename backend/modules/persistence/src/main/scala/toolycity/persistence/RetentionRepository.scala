@@ -9,9 +9,54 @@ final class RetentionRejected(message: String)
     extends IllegalArgumentException(message)
 
 final class RetentionRepository private (
-    transactions: JdbcTransactionRunner
+    transactions: JdbcTransactionRunner,
+    telemetry: PersistenceTelemetry
 ):
   def cleanup(
+      policy: RetentionPolicy,
+      now: Instant
+  ): IO[RetentionRunResult] =
+    IO.monotonic.flatMap { started =>
+      cleanupOnce(policy, now)
+        .flatTap { result =>
+          IO.monotonic.flatMap { finished =>
+            IO.delay(
+              telemetry.retentionCompleted(
+                TelemetryOutcome.Success,
+                result.unmatchedObservationsDeleted.toLong +
+                  result.attemptRowsDeleted.toLong +
+                  result.scheduleRowsDeleted.toLong +
+                  result.completedStagingRowsDeleted.toLong,
+                math.max(0L, (finished - started).toNanos)
+              )
+            )
+          }
+        }
+        .handleErrorWith { error =>
+          IO.monotonic.flatMap { finished =>
+            IO.delay(
+              telemetry.retentionCompleted(
+                TelemetryOutcome.Failure,
+                0L,
+                math.max(0L, (finished - started).toNanos)
+              )
+            ) *> IO.raiseError(error)
+          }
+        }
+        .onCancel {
+          IO.monotonic.flatMap { finished =>
+            IO.delay(
+              telemetry.retentionCompleted(
+                TelemetryOutcome.Canceled,
+                0L,
+                math.max(0L, (finished - started).toNanos)
+              )
+            )
+          }
+        }
+    }
+
+  private def cleanupOnce(
       policy: RetentionPolicy,
       now: Instant
   ): IO[RetentionRunResult] =
@@ -71,6 +116,38 @@ final class RetentionRepository private (
                 "schedule attempt cleanup returned no result"
               )
             )
+            val completedStaging = queryOne(
+              connection,
+              """SELECT rows_deleted, work_remains
+                |FROM toolycity.cleanup_completed_schedule_staging_batch(?, ?, ?)""".stripMargin
+            ) { statement =>
+              statement.setObject(1, now.atOffset(ZoneOffset.UTC))
+              statement.setObject(
+                2,
+                now
+                  .minusMillis(policy.completedStagingAge.toMillis)
+                  .atOffset(ZoneOffset.UTC)
+              )
+              statement.setInt(3, policy.batchRows)
+            } { result => (result.getInt(1), result.getBoolean(2)) }
+              .getOrElse(
+                throw new IllegalStateException(
+                  "completed staging cleanup returned no result"
+                )
+              )
+            val emptyPartitions = queryOne(
+              connection,
+              """SELECT partitions_deleted, work_remains
+                |FROM toolycity.cleanup_empty_realtime_partition_batch(?, ?)""".stripMargin
+            ) { statement =>
+              statement.setObject(1, now.atOffset(ZoneOffset.UTC))
+              statement.setInt(2, math.min(policy.batchRows, 100))
+            } { result => (result.getInt(1), result.getBoolean(2)) }
+              .getOrElse(
+                throw new IllegalStateException(
+                  "realtime partition cleanup returned no result"
+                )
+              )
             val versions = queryOne(
               connection,
               """SELECT schedule_rows_deleted, attempt_rows_deleted,
@@ -116,8 +193,10 @@ final class RetentionRepository private (
               attemptsDeletedWithSchedules = versions._3,
               scheduleVersionsMarkedDeleting = versions._4,
               scheduleVersionsDeleted = versions._5,
+              completedStagingRowsDeleted = completedStaging._1,
+              realtimePartitionsDeleted = emptyPartitions._1,
               workRemains = unmatched >= policy.batchRows || attempts._4 ||
-                versions._6
+                completedStaging._2 || emptyPartitions._2 || versions._6
             )
           }
 
@@ -150,5 +229,7 @@ final class RetentionRepository private (
     }.get
 
 object RetentionRepository:
-  def apply(transactions: JdbcTransactionRunner): RetentionRepository =
-    new RetentionRepository(transactions)
+  def apply(
+      transactions: JdbcTransactionRunner,
+      telemetry: PersistenceTelemetry = PersistenceTelemetry.noop
+  ): RetentionRepository = new RetentionRepository(transactions, telemetry)

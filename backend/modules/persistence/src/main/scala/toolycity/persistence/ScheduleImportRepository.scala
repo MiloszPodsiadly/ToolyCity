@@ -53,10 +53,12 @@ final class ScheduleImportRepository private (
     transactions: JdbcTransactionRunner,
     schedules: ScheduleRepository
 ):
-  def importOwnerLock(attemptId: UUID): Resource[IO, Boolean] =
+  private[toolycity] def importOwnerLock(
+      attemptId: UUID
+  ): Resource[IO, Boolean] =
     transactions.advisoryLock(s"toolycity:schedule-import:$attemptId")
 
-  def begin(
+  private[toolycity] def begin(
       attemptId: UUID,
       owner: ScheduleImportOwner,
       version: ScheduleVersion,
@@ -89,6 +91,19 @@ final class ScheduleImportRepository private (
               "content_conflict",
               "attempt ownership conflicts"
             )
+          if state == "staging" then
+            val lockedOwner = lockControlThenAttempt(
+              connection,
+              attemptId,
+              Set("staging"),
+              Set("staging", "materializing")
+            )
+            if lockedOwner != owner then
+              throw ScheduleImportFailure(
+                "content_conflict",
+                "attempt ownership conflicts"
+              )
+            validateCatalogAdmission(connection, owner)
           decodePhase(phase, state)
         case None =>
           if version.datasetId != owner.datasetId ||
@@ -99,6 +114,7 @@ final class ScheduleImportRepository private (
               "invalid_schedule",
               "schedule owner is inconsistent"
             )
+          validateCatalogAdmission(connection, owner)
           validateVersionTimezone(connection, version)
           ensureControlRow(connection, owner)
           lockControl(connection, owner)
@@ -149,7 +165,7 @@ final class ScheduleImportRepository private (
           ScheduleImportPhase.Staging
     }
 
-  def append(
+  private[toolycity] def append(
       attemptId: UUID,
       records: Vector[ScheduleImportRecord],
       maxTotalRecords: Long,
@@ -176,9 +192,13 @@ final class ScheduleImportRepository private (
     else if records.isEmpty then IO.unit
     else
       transactions.transaction { connection =>
-        val owner =
-          lockAttempt(connection, attemptId, Set("staging"), Set("staging"))
-        lockControl(connection, owner)
+        val owner = lockControlThenAttempt(
+          connection,
+          attemptId,
+          Set("staging"),
+          Set("staging")
+        )
+        validateCatalogAdmission(connection, owner)
         records.foreach(validateRecordEnvelope)
         val distinct = distinctRecords(records)
         val versionId = requestVersionId(connection, attemptId)
@@ -222,14 +242,22 @@ final class ScheduleImportRepository private (
             "schedule import exceeds its configured total limit"
           )
         if added.nonEmpty then
+          val stagingBytes = checkedAdd(
+            addedBytes,
+            Math.multiplyExact(
+              rows.size.toLong,
+              StorageReservationGate.ScheduleRowOverheadBytes
+            )
+          )
           StorageReservationGate.consume(
             connection,
             reservationId,
             "schedule_import",
             attemptId.toString,
             fenceEpoch,
-            Math.multiplyExact(rows.size.toLong, 2L),
-            Math.multiplyExact(addedBytes, 2L)
+            rows.size.toLong,
+            stagingBytes,
+            "staging"
           )
         rows.groupBy(_.table).foreach { (table, tableRows) =>
           val columns = tableRows.head.columns
@@ -260,7 +288,7 @@ final class ScheduleImportRepository private (
           }
       }
 
-  def complete(
+  private[toolycity] def complete(
       attemptId: UUID,
       allowEmpty: Boolean,
       materializationPageRows: Int,
@@ -276,7 +304,7 @@ final class ScheduleImportRepository private (
         )
       )
     else
-      prepare(attemptId, allowEmpty).flatMap {
+      prepare(attemptId, allowEmpty, reservationId, fenceEpoch).flatMap {
         case CompleteResult.Ready(versionId)       => IO.pure(Some(versionId))
         case CompleteResult.Materialize(versionId) =>
           materialize(
@@ -286,7 +314,9 @@ final class ScheduleImportRepository private (
             fenceEpoch,
             beforeMaterializationPage
           ) *> finalizeReady(
-            attemptId
+            attemptId,
+            reservationId,
+            fenceEpoch
           ).as(Some(versionId))
       }
 
@@ -343,7 +373,7 @@ final class ScheduleImportRepository private (
         )
     }
 
-  def fail(attemptId: UUID, code: String): IO[Unit] =
+  private[toolycity] def fail(attemptId: UUID, code: String): IO[Unit] =
     val safeCode =
       if Set(
           "provider_error",
@@ -381,7 +411,10 @@ final class ScheduleImportRepository private (
       }
     }
 
-  def activate(versionId: ScheduleVersionId, serviceDate: LocalDate): IO[Unit] =
+  private[toolycity] def activate(
+      versionId: ScheduleVersionId,
+      serviceDate: LocalDate
+  ): IO[Unit] =
     transactions.transaction { connection =>
       val owner = ScheduleImportOwner(
         versionId.datasetId.providerId,
@@ -424,6 +457,7 @@ final class ScheduleImportRepository private (
           "invalid_schedule",
           "schedule version is not eligible for the requested service date"
         )
+      validateVersionCatalogAdmission(connection, versionId)
       val previous = queryOne(
         connection,
         """SELECT active_version_id, active_attempt_id, revision FROM toolycity.schedule_dataset_control
@@ -477,7 +511,8 @@ final class ScheduleImportRepository private (
           connection,
           """SELECT attempt_id FROM toolycity.schedule_import_attempt
             |WHERE provider_id = ? AND dataset_id = ? AND state = 'ready'
-            |AND content_version_id = ? ORDER BY completed_at, attempt_id LIMIT 1""".stripMargin
+            |AND admission_purpose = 'production' AND content_version_id = ?
+            |ORDER BY completed_at, attempt_id LIMIT 1""".stripMargin
         ) { statement =>
           statement.setString(1, versionId.datasetId.providerId.value)
           statement.setString(2, versionId.datasetId.value)
@@ -590,15 +625,17 @@ final class ScheduleImportRepository private (
 
   private def prepare(
       attemptId: UUID,
-      allowEmpty: Boolean
+      allowEmpty: Boolean,
+      reservationId: UUID,
+      fenceEpoch: Long
   ): IO[CompleteResult] = transactions.transaction { connection =>
-    val owner = lockAttempt(
+    val owner = lockControlThenAttempt(
       connection,
       attemptId,
       Set("staging"),
       Set("staging", "materializing", "complete")
     )
-    lockControl(connection, owner)
+    validateCatalogAdmission(connection, owner)
     val (phase, versionId, identity, recordCount) = queryOne(
       connection,
       """SELECT phase, content_version_id, content_identity, record_count
@@ -616,6 +653,14 @@ final class ScheduleImportRepository private (
         "schedule import attempt is unavailable"
       )
     )
+    if phase != "complete" then
+      StorageReservationGate.assertActive(
+        connection,
+        reservationId,
+        "schedule_import",
+        attemptId.toString,
+        fenceEpoch
+      )
     if phase == "complete" then
       val id = versionId.getOrElse(
         throw ScheduleImportFailure(
@@ -644,7 +689,12 @@ final class ScheduleImportRepository private (
         connection,
         """SELECT version_id FROM toolycity.schedule_version
           |WHERE provider_id = ? AND dataset_id = ? AND content_identity = ?
-          |AND visibility_state IN ('ready', 'active', 'superseded')""".stripMargin
+          |AND visibility_state IN ('ready', 'active', 'superseded')
+          |AND NOT EXISTS (
+          |  SELECT 1 FROM toolycity.schedule_import_attempt AS attempt
+          |  WHERE attempt.attempt_id = schedule_version.materializing_attempt_id
+          |    AND attempt.admission_purpose = 'controlled_validation'
+          |)""".stripMargin
       ) { statement =>
         statement.setString(1, owner.providerId.value)
         statement.setString(2, owner.datasetId.value)
@@ -728,9 +778,13 @@ final class ScheduleImportRepository private (
       beforePage: IO[Unit]
   ): IO[Unit] =
     def page: IO[Boolean] = transactions.transaction { connection =>
-      val owner =
-        lockAttempt(connection, attemptId, Set("staging"), Set("materializing"))
-      lockControl(connection, owner)
+      val owner = lockControlThenAttempt(
+        connection,
+        attemptId,
+        Set("staging"),
+        Set("materializing")
+      )
+      validateCatalogAdmission(connection, owner)
       val lastRowId = scalarLong(
         connection,
         """SELECT last_row_id FROM toolycity.schedule_import_materialization
@@ -762,6 +816,15 @@ final class ScheduleImportRepository private (
             attemptId.toString,
             fenceEpoch
           )
+          val insertedRows = scalarLong(
+            connection,
+            s"""SELECT count(*) FROM toolycity.${step.sourceTable}
+              |WHERE attempt_id = ? AND row_id > ? AND row_id <= ?""".stripMargin
+          ) { statement =>
+            statement.setObject(1, attemptId)
+            statement.setLong(2, lastRowId)
+            statement.setLong(3, boundary)
+          }
           execute(
             connection,
             s"""INSERT INTO toolycity.${step.targetTable}
@@ -776,6 +839,51 @@ final class ScheduleImportRepository private (
             statement.setLong(2, lastRowId)
             statement.setLong(3, boundary)
           }
+          val (totalSqlRows, totalEstimatedBytes) = queryOne(
+            connection,
+            """SELECT sql_row_count, estimated_bytes
+              |FROM toolycity.schedule_import_attempt WHERE attempt_id = ?""".stripMargin
+          )(_.setObject(1, attemptId))(result =>
+            (result.getLong(1), result.getLong(2))
+          ).getOrElse(
+            throw ScheduleImportFailure(
+              "interrupted",
+              "schedule import attempt is unavailable"
+            )
+          )
+          val materializedPayloadBytes =
+            if totalSqlRows <= 0L then 0L
+            else
+              val rowCount = insertedRows.toLong
+              val base = Math.multiplyExact(
+                totalEstimatedBytes / totalSqlRows,
+                rowCount
+              )
+              val remainderBytes = Math.multiplyExact(
+                totalEstimatedBytes % totalSqlRows,
+                rowCount
+              )
+              checkedAdd(
+                base,
+                (remainderBytes + totalSqlRows - 1L) / totalSqlRows
+              )
+          val materializedBytes = checkedAdd(
+            materializedPayloadBytes,
+            Math.multiplyExact(
+              insertedRows.toLong,
+              StorageReservationGate.ScheduleRowOverheadBytes
+            )
+          )
+          StorageReservationGate.consume(
+            connection,
+            reservationId,
+            "schedule_import",
+            attemptId.toString,
+            fenceEpoch,
+            insertedRows.toLong,
+            materializedBytes,
+            "materialization"
+          )
           execute(
             connection,
             """UPDATE toolycity.schedule_import_materialization
@@ -802,11 +910,26 @@ final class ScheduleImportRepository private (
       case false => IO.unit
     }
 
-  private def finalizeReady(attemptId: UUID): IO[Unit] =
+  private def finalizeReady(
+      attemptId: UUID,
+      reservationId: UUID,
+      fenceEpoch: Long
+  ): IO[Unit] =
     transactions.transaction { connection =>
-      val owner =
-        lockAttempt(connection, attemptId, Set("staging"), Set("materializing"))
-      lockControl(connection, owner)
+      val owner = lockControlThenAttempt(
+        connection,
+        attemptId,
+        Set("staging"),
+        Set("materializing")
+      )
+      validateCatalogAdmission(connection, owner)
+      StorageReservationGate.assertActive(
+        connection,
+        reservationId,
+        "schedule_import",
+        attemptId.toString,
+        fenceEpoch
+      )
       verifyMaterialized(connection, attemptId)
       val contentIdentity = queryOne(
         connection,
@@ -824,7 +947,9 @@ final class ScheduleImportRepository private (
           |SET content_identity = ?, visibility_state = 'ready'
           |WHERE materializing_attempt_id = ? AND visibility_state = 'staging'""".stripMargin
       ) { statement =>
-        statement.setBytes(1, contentIdentity)
+        if owner.purpose == AdmissionPurpose.ControlledValidation then
+          statement.setNull(1, java.sql.Types.VARBINARY)
+        else statement.setBytes(1, contentIdentity)
         statement.setObject(2, attemptId)
         if statement.executeUpdate() != 1 then
           throw ScheduleImportFailure(
@@ -962,6 +1087,10 @@ final class ScheduleImportRepository private (
       connection: Connection,
       attemptId: UUID
   ): Array[Byte] =
+    if connection.getAutoCommit then
+      throw new IllegalStateException(
+        "content identity requires a transaction for bounded JDBC fetching"
+      )
     val digest = MessageDigest.getInstance("SHA-256")
     val metadata = queryOne(
       connection,
@@ -987,10 +1116,13 @@ final class ScheduleImportRepository private (
       connection.prepareStatement(
         """SELECT record_kind, source_id, record_identity
         |FROM toolycity.schedule_import_record_identity
-        |WHERE attempt_id = ? ORDER BY record_kind COLLATE "C", source_id COLLATE "C" """.stripMargin
+        |WHERE attempt_id = ? ORDER BY record_kind COLLATE "C", source_id COLLATE "C" """.stripMargin,
+        ResultSet.TYPE_FORWARD_ONLY,
+        ResultSet.CONCUR_READ_ONLY
       )
     ) { statement =>
       statement.setObject(1, attemptId)
+      statement.setFetchSize(ScheduleImportRepository.ContentIdentityFetchSize)
       Using.resource(statement.executeQuery()) { result =>
         while result.next() do
           updateDigest(digest, result.getString(1))
@@ -1086,6 +1218,38 @@ final class ScheduleImportRepository private (
         "schedule import attempt is not in a writable phase"
       )
     ownerFrom(connection, row._1, row._2, attemptId)
+
+  /** Schedule lifecycle transactions take the dataset control row before an
+    * attempt row, then may enter the storage order (budget row, reservation).
+    * Storage-only controller operations never acquire lifecycle rows afterward.
+    */
+  private def lockControlThenAttempt(
+      connection: Connection,
+      attemptId: UUID,
+      allowedStates: Set[String],
+      allowedPhases: Set[String]
+  ): ScheduleImportOwner =
+    val identity = findAttempt(connection, attemptId).getOrElse(
+      throw ScheduleImportFailure(
+        "interrupted",
+        "schedule import attempt is unavailable"
+      )
+    )
+    val owner = ownerFrom(connection, identity._1, identity._2, attemptId)
+    ensureControlRow(connection, owner)
+    lockControl(connection, owner)
+    val lockedOwner = lockAttempt(
+      connection,
+      attemptId,
+      allowedStates,
+      allowedPhases
+    )
+    if lockedOwner != owner then
+      throw ScheduleImportFailure(
+        "content_conflict",
+        "attempt ownership changed while acquiring its lock"
+      )
+    lockedOwner
 
   private def ownerFrom(
       connection: Connection,
@@ -1318,6 +1482,107 @@ final class ScheduleImportRepository private (
         "invalid_schedule",
         "schedule version timezone does not match its catalog dataset"
       )
+
+  private def validateCatalogAdmission(
+      connection: Connection,
+      owner: ScheduleImportOwner
+  ): Unit =
+    if owner.feedId == null || owner.purpose == null then
+      throw ScheduleImportFailure(
+        "invalid_schedule",
+        "schedule source is no longer admitted"
+      )
+    val admitted = scalarLong(
+      connection,
+      """SELECT count(*)
+        |FROM toolycity.catalog_provider AS provider
+        |JOIN toolycity.catalog_dataset AS dataset
+        |  ON dataset.provider_id = provider.provider_id
+        |JOIN toolycity.catalog_feed AS feed
+        |  ON feed.provider_id = provider.provider_id
+        |JOIN toolycity.catalog_feed_identity_scope AS identity_scope
+        |  ON identity_scope.provider_id = feed.provider_id
+        | AND identity_scope.feed_id = feed.feed_id
+        |JOIN toolycity.catalog_feed_identity_scope_dataset AS scope_dataset
+        |  ON scope_dataset.provider_id = identity_scope.provider_id
+        | AND scope_dataset.feed_id = identity_scope.feed_id
+        | AND scope_dataset.scope_id = identity_scope.scope_id
+        | AND scope_dataset.namespace_kind = identity_scope.namespace_kind
+        | AND scope_dataset.namespace_value = identity_scope.namespace_value
+        |JOIN toolycity.catalog_feed_capability AS capability
+        |  ON capability.provider_id = feed.provider_id
+        | AND capability.feed_id = feed.feed_id
+        |WHERE provider.provider_id = ? AND dataset.dataset_id = ?
+        |  AND feed.feed_id = ?
+        |  AND dataset.source_format IN ('gtfs_schedule', 'json')
+        |  AND provider.operational_state NOT IN ('unavailable', 'disabled')
+        |  AND provider.region_coverage_kind = 'provider_wide'
+        |  AND provider.network_coverage_kind = 'provider_wide'
+        |  AND feed.feed_kind = 'static_schedule'
+        |  AND feed.source_format IN ('gtfs_schedule', 'json')
+        |  AND feed.update_semantics = 'not_applicable'
+        |  AND identity_scope.namespace_kind = 'dataset'
+        |  AND identity_scope.namespace_value = dataset.dataset_id
+        |  AND scope_dataset.dataset_id = dataset.dataset_id
+        |  AND capability.capability = 'static_schedule'
+        |  AND capability.support = 'supported'
+        |  AND capability.region_coverage_kind = 'provider_wide'
+        |  AND capability.mode_coverage_kind = 'provider_wide'
+        |  AND ((? = 'production' AND provider.certification = 'verified')
+        |    OR (? = 'controlled_validation'
+        |      AND provider.certification IN ('proposed', 'verified')))""".stripMargin
+    ) { statement =>
+      statement.setString(1, owner.providerId.value)
+      statement.setString(2, owner.datasetId.value)
+      statement.setString(3, owner.feedId.value)
+      val purpose = encodePurpose(owner.purpose)
+      statement.setString(4, purpose)
+      statement.setString(5, purpose)
+    }
+    if admitted != 1L then
+      throw ScheduleImportFailure(
+        "invalid_schedule",
+        "schedule source is no longer admitted"
+      )
+
+  private def validateVersionCatalogAdmission(
+      connection: Connection,
+      versionId: ScheduleVersionId
+  ): Unit =
+    val feed = queryOne(
+      connection,
+      """SELECT attempt.feed_id
+        |FROM toolycity.schedule_version AS version
+        |JOIN toolycity.schedule_import_attempt AS attempt
+        |  ON attempt.attempt_id = version.materializing_attempt_id
+        |WHERE version.provider_id = ? AND version.dataset_id = ?
+        |  AND version.version_id = ? AND attempt.admission_purpose = 'production'""".stripMargin
+    ) { statement =>
+      statement.setString(1, versionId.datasetId.providerId.value)
+      statement.setString(2, versionId.datasetId.value)
+      statement.setString(3, versionId.value)
+    }(_.getString(1)).getOrElse(
+      throw ScheduleImportFailure(
+        "invalid_schedule",
+        "schedule version is not available for production"
+      )
+    )
+    val owner = ScheduleImportOwner(
+      versionId.datasetId.providerId,
+      versionId.datasetId,
+      FeedId
+        .from(versionId.datasetId.providerId, feed)
+        .fold(
+          _ =>
+            throw ScheduleImportFailure(
+              "invalid_schedule",
+              "schedule feed identity is invalid"
+            ),
+          identity
+        ),
+      AdmissionPurpose.Production
+    )
+    validateCatalogAdmission(connection, owner)
 
   private def decodePhase(phase: String, state: String): ScheduleImportPhase =
     (state, phase) match
@@ -1897,6 +2162,8 @@ private object MaterializationStep:
   )
 
 object ScheduleImportRepository:
+  private val ContentIdentityFetchSize = 1000
+
   def apply(
       transactions: JdbcTransactionRunner,
       schedules: ScheduleRepository

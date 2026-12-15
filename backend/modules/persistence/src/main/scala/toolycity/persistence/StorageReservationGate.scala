@@ -7,6 +7,13 @@ import scala.util.Using
 
 /** Enforces the durable reservation at the same commit point as each writer. */
 object StorageReservationGate:
+  val ScheduleRowOverheadBytes = 12L
+
+  // Storage-state transactions always lock budget_state before reservations.
+  // Schedule lifecycle transactions first lock dataset control, then attempt,
+  // and only then enter this storage order. Storage-only paths never acquire
+  // dataset or attempt locks after taking the budget row.
+
   def assertActive(
       connection: Connection,
       reservationId: UUID,
@@ -14,6 +21,7 @@ object StorageReservationGate:
       ownerId: String,
       fenceEpoch: Long
   ): Unit =
+    lockBudget(connection)
     val updated = Using.resource(
       connection.prepareStatement(
         """UPDATE toolycity.storage_reservation
@@ -43,36 +51,49 @@ object StorageReservationGate:
       ownerId: String,
       fenceEpoch: Long,
       rows: Long,
-      bytes: Long
+      bytes: Long,
+      phase: String = "staging"
   ): Unit =
     if reservationId == null || operationKind == null || ownerId == null ||
       fenceEpoch <= 0L || rows < 0L || bytes < 0L ||
-      (rows == 0L && bytes == 0L)
+      (rows == 0L && bytes == 0L) ||
+      !Set("staging", "materialization", "realtime").contains(phase)
     then
       throw new IllegalArgumentException("storage reservation use is invalid")
 
+    lockBudget(connection)
+    val phaseRows = s"${phase}_consumed_rows"
+    val phaseBytes = s"${phase}_consumed_bytes"
     val updated = Using.resource(
       connection.prepareStatement(
-        """UPDATE toolycity.storage_reservation
+        s"""UPDATE toolycity.storage_reservation
           |SET consumed_rows = consumed_rows + ?,
           |    consumed_bytes = consumed_bytes + ?,
+          |    $phaseRows = $phaseRows + ?,
+          |    $phaseBytes = $phaseBytes + ?,
           |    heartbeat_at = clock_timestamp(),
           |    expires_at = clock_timestamp() + interval '45 minutes'
           |WHERE reservation_id = ? AND operation_kind = ? AND owner_id = ?
           |  AND fence_epoch = ? AND state = 'active'
           |  AND expires_at > clock_timestamp()
           |  AND consumed_rows <= reserved_rows - ?
-          |  AND consumed_bytes <= reserved_bytes - ?""".stripMargin
+          |  AND consumed_bytes <= reserved_bytes - ?
+          |  AND $phaseRows <= reserved_rows - ?
+          |  AND $phaseBytes <= reserved_bytes - ?""".stripMargin
       )
     ) { statement =>
       statement.setLong(1, rows)
       statement.setLong(2, bytes)
-      statement.setObject(3, reservationId)
-      statement.setString(4, operationKind)
-      statement.setString(5, ownerId)
-      statement.setLong(6, fenceEpoch)
-      statement.setLong(7, rows)
-      statement.setLong(8, bytes)
+      statement.setLong(3, rows)
+      statement.setLong(4, bytes)
+      statement.setObject(5, reservationId)
+      statement.setString(6, operationKind)
+      statement.setString(7, ownerId)
+      statement.setLong(8, fenceEpoch)
+      statement.setLong(9, rows)
+      statement.setLong(10, bytes)
+      statement.setLong(11, rows)
+      statement.setLong(12, bytes)
       statement.executeUpdate()
     }
     if updated != 1 then
@@ -83,10 +104,9 @@ object StorageReservationGate:
     val budgetUpdated = Using.resource(
       connection.prepareStatement(
         """UPDATE toolycity.storage_budget_state
-          |SET consumed_since_sample_bytes = consumed_since_sample_bytes + ?,
-          |    last_consumed_at = clock_timestamp(),
+          |SET committed_growth_watermark = committed_growth_watermark + ?,
           |    updated_at = clock_timestamp()
-          |WHERE singleton AND consumed_since_sample_bytes <= ?""".stripMargin
+          |WHERE singleton AND committed_growth_watermark <= ?""".stripMargin
       )
     ) { statement =>
       statement.setLong(1, bytes)
@@ -105,7 +125,8 @@ object StorageReservationGate:
     val values = Using.resource(
       connection.prepareStatement(
         """SELECT sampled_at, observed_bytes, postgres_bytes, available_bytes,
-          |consumed_since_sample_bytes, total_budget_bytes,
+          |committed_growth_watermark, covered_growth_watermark,
+          |total_budget_bytes,
           |postgres_budget_bytes, free_space_reserve_bytes,
           |COALESCE((SELECT sum(reserved_bytes - consumed_bytes)
           |  FROM toolycity.storage_reservation
@@ -136,7 +157,8 @@ object StorageReservationGate:
           result.getLong(6),
           result.getLong(7),
           result.getLong(8),
-          result.getBigDecimal(9).longValueExact()
+          result.getLong(9),
+          result.getBigDecimal(10).longValueExact()
         )
       finally result.close()
     }
@@ -145,15 +167,17 @@ object StorageReservationGate:
       observed,
       postgres,
       available,
-      consumed,
+      committed,
+      covered,
       totalBudget,
       postgresBudget,
       freeReserve,
       outstanding
     ) = values
-    val projected = BigInt(observed) + consumed + outstanding
-    val projectedPostgres = BigInt(postgres) + consumed + outstanding
-    val freeAfter = BigInt(available) - consumed - outstanding
+    val uncovered = BigInt(committed) - covered
+    val projected = BigInt(observed) + uncovered + outstanding
+    val projectedPostgres = BigInt(postgres) + uncovered + outstanding
+    val freeAfter = BigInt(available) - uncovered - outstanding
     val normalTarget = BigInt(totalBudget) * 6 / 10
     val warningLimit = BigInt(totalBudget) * 7 / 10
     val elevatedLimit = BigInt(totalBudget) * 8 / 10
@@ -177,3 +201,16 @@ object StorageReservationGate:
       throw new IllegalStateException(
         s"storage pressure denies $operationKind"
       )
+
+  private def lockBudget(connection: Connection): Unit =
+    Using.resource(
+      connection.prepareStatement(
+        "SELECT singleton FROM toolycity.storage_budget_state WHERE singleton FOR UPDATE"
+      )
+    ) { statement =>
+      val result = statement.executeQuery()
+      try
+        if !result.next() then
+          throw new IllegalStateException("storage budget state is unavailable")
+      finally result.close()
+    }

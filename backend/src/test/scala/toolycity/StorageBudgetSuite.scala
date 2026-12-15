@@ -388,6 +388,7 @@ class StorageBudgetSuite extends ScalaCheckSuite:
       .toOption
       .get
       .copy(
+        coveredGrowthWatermark = Some(0L),
         allocatedBytesByService = Map(
           "postgres" -> math.min(total, 4_000_000_000L)
         ),

@@ -11,22 +11,26 @@ import toolycity.persistence.ScheduleRepository
 import toolycity.persistence.ScheduleImportRepository
 import toolycity.persistence.RealtimeRepository
 import toolycity.persistence.RetentionRepository
+import toolycity.persistence.PersistenceTelemetry
 
 final class Database private (
     transactions: JdbcTransactionRunner,
-    timeoutSeconds: Int
+    timeoutSeconds: Int,
+    admissionTelemetry: StorageAdmissionTelemetry,
+    persistenceTelemetry: PersistenceTelemetry
 ):
   val catalog: CatalogRepository = CatalogRepository(transactions)
   val schedules: ScheduleRepository = ScheduleRepository(transactions, catalog)
   val scheduleImports: ScheduleImportRepository =
     ScheduleImportRepository(transactions, schedules)
   val storageAdmission: StorageAdmissionController =
-    StorageAdmissionController(transactions)
+    StorageAdmissionController(transactions, admissionTelemetry)
   val realtime: RealtimeRepository =
     RealtimeRepository(transactions, storageAdmission)
-  val retention: RetentionRepository = RetentionRepository(transactions)
+  val retention: RetentionRepository =
+    RetentionRepository(transactions, persistenceTelemetry)
 
-  def transaction[A](work: Connection => A): IO[A] =
+  private[toolycity] def transaction[A](work: Connection => A): IO[A] =
     transactions.transaction(work)
 
   def ready: IO[Boolean] = transaction { connection =>
@@ -54,7 +58,12 @@ final class Database private (
   }.handleError(_ => false)
 
 object Database:
-  def resource(config: DatabaseConfig): Resource[IO, Database] =
+  def resource(
+      config: DatabaseConfig,
+      persistenceTelemetry: PersistenceTelemetry = PersistenceTelemetry.noop,
+      admissionTelemetry: StorageAdmissionTelemetry =
+        StorageAdmissionTelemetry.noop
+  ): Resource[IO, Database] =
     val target = config.target
     JdbcTransactionRunner
       .resource(
@@ -62,9 +71,17 @@ object Database:
         poolName = "toolycity-postgres",
         maxPoolSize = config.maxPoolSize,
         connectionTimeoutMillis = target.timeoutSeconds * 1000L,
-        validationTimeoutMillis = 500L
+        validationTimeoutMillis = 500L,
+        telemetry = persistenceTelemetry
       )
-      .map(new Database(_, target.timeoutSeconds))
+      .map(
+        new Database(
+          _,
+          target.timeoutSeconds,
+          admissionTelemetry,
+          persistenceTelemetry
+        )
+      )
 
   def migrate(
       target: DatabaseTarget,

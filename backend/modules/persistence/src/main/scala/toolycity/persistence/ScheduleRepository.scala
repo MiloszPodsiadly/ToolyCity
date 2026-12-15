@@ -15,16 +15,14 @@ final class ScheduleRepository private (
     transactions: JdbcTransactionRunner,
     catalog: CatalogRepository
 ):
-  def putVersion(version: ScheduleVersion): IO[Unit] =
+  private[persistence] def putVersion(version: ScheduleVersion): IO[Unit] =
     transactions.transaction(connection => putVersion(connection, version))
 
-  def putVersion(connection: Connection, version: ScheduleVersion): Unit =
-    requireVersion(version.id)
-    val datasetZone = catalogZone(connection, version.datasetId)
-    if version.timeZone.exists(_ != datasetZone.orNull) then
-      throw ScheduleDataInvalid()
-    requireMicrosecondPrecision(version.publishedAt)
-    requireMicrosecondPrecision(version.retrievedAt)
+  private[persistence] def putVersion(
+      connection: Connection,
+      version: ScheduleVersion
+  ): Unit =
+    val datasetZone = validateVersion(connection, version)
     execute(
       connection,
       """INSERT INTO toolycity.schedule_version
@@ -45,6 +43,19 @@ final class ScheduleRepository private (
           statement.setNull(8, Types.DATE)
       setOptionalString(statement, 9, datasetZone.map(_.getId))
     }
+
+  private[persistence] def validateVersion(
+      connection: Connection,
+      version: ScheduleVersion
+  ): Option[ZoneId] =
+    if version == null then throw ScheduleDataInvalid()
+    requireVersion(version.id)
+    val datasetZone = catalogZone(connection, version.datasetId)
+    if version.timeZone.exists(_ != datasetZone.orNull) then
+      throw ScheduleDataInvalid()
+    requireMicrosecondPrecision(version.publishedAt)
+    requireMicrosecondPrecision(version.retrievedAt)
+    datasetZone
 
   def findVersion(id: ScheduleVersionId): IO[Option[ScheduleVersion]] =
     transactions.transaction(connection => findVersion(connection, id))
@@ -83,14 +94,14 @@ final class ScheduleRepository private (
       )
     }.headOption
 
-  def putAgency(
+  private[persistence] def putAgency(
       versionId: ScheduleVersionId,
       agency: Agency
   ): IO[Unit] = transactions.transaction(connection =>
     putAgency(connection, versionId, agency)
   )
 
-  def putAgency(
+  private[persistence] def putAgency(
       connection: Connection,
       versionId: ScheduleVersionId,
       agency: Agency
@@ -147,14 +158,14 @@ final class ScheduleRepository private (
       valid(Agency.from(id, optional(result, 1), zone))
     }.headOption
 
-  def putOperator(
+  private[persistence] def putOperator(
       versionId: ScheduleVersionId,
       operator: Operator
   ): IO[Unit] = transactions.transaction(connection =>
     putOperator(connection, versionId, operator)
   )
 
-  def putOperator(
+  private[persistence] def putOperator(
       connection: Connection,
       versionId: ScheduleVersionId,
       operator: Operator
@@ -195,12 +206,15 @@ final class ScheduleRepository private (
       statement.setString(4, id.value)
     }(result => valid(Operator.from(id, optional(result, 1)))).headOption
 
-  def putRoute(versionId: ScheduleVersionId, route: Route): IO[Unit] =
+  private[persistence] def putRoute(
+      versionId: ScheduleVersionId,
+      route: Route
+  ): IO[Unit] =
     transactions.transaction(connection =>
       putRoute(connection, versionId, route)
     )
 
-  def putRoute(
+  private[persistence] def putRoute(
       connection: Connection,
       versionId: ScheduleVersionId,
       route: Route
@@ -276,14 +290,14 @@ final class ScheduleRepository private (
       )
     }.headOption
 
-  def putStopArea(
+  private[persistence] def putStopArea(
       versionId: ScheduleVersionId,
       stopArea: StopArea
   ): IO[Unit] = transactions.transaction(connection =>
     putStopArea(connection, versionId, stopArea)
   )
 
-  def putStopArea(
+  private[persistence] def putStopArea(
       connection: Connection,
       versionId: ScheduleVersionId,
       stopArea: StopArea
@@ -327,10 +341,13 @@ final class ScheduleRepository private (
       valid(StopArea.from(id, optional(result, 1), readPosition(result, 2, 3)))
     }.headOption
 
-  def putStop(versionId: ScheduleVersionId, stop: Stop): IO[Unit] =
+  private[persistence] def putStop(
+      versionId: ScheduleVersionId,
+      stop: Stop
+  ): IO[Unit] =
     transactions.transaction(connection => putStop(connection, versionId, stop))
 
-  def putStop(
+  private[persistence] def putStop(
       connection: Connection,
       versionId: ScheduleVersionId,
       stop: Stop
@@ -476,10 +493,13 @@ final class ScheduleRepository private (
         )
       }
 
-  def putCalendar(calendar: ServiceCalendar): IO[Unit] =
+  private[persistence] def putCalendar(calendar: ServiceCalendar): IO[Unit] =
     transactions.transaction(connection => putCalendar(connection, calendar))
 
-  def putCalendar(connection: Connection, calendar: ServiceCalendar): Unit =
+  private[persistence] def putCalendar(
+      connection: Connection,
+      calendar: ServiceCalendar
+  ): Unit =
     val versionId = calendar.scheduleVersionId
     requireVersion(versionId)
     requireNamespace(versionId.datasetId, calendar.serviceId.namespace)
@@ -596,10 +616,13 @@ final class ScheduleRepository private (
         valid(ServiceCalendar.from(versionId, serviceId, weekly, exceptions))
       )
 
-  def putShape(shape: RouteShape): IO[Unit] =
+  private[persistence] def putShape(shape: RouteShape): IO[Unit] =
     transactions.transaction(connection => putShape(connection, shape))
 
-  def putShape(connection: Connection, shape: RouteShape): Unit =
+  private[persistence] def putShape(
+      connection: Connection,
+      shape: RouteShape
+  ): Unit =
     val versionId = shape.scheduleVersionId
     requireVersion(versionId)
     requireNamespace(versionId.datasetId, shape.id.namespace)
@@ -701,10 +724,10 @@ final class ScheduleRepository private (
         throw ScheduleDataInvalid()
       Some(valid(RouteShape.from(id, versionId, points)))
 
-  def putTrip(trip: Trip): IO[Unit] =
+  private[persistence] def putTrip(trip: Trip): IO[Unit] =
     transactions.transaction(connection => putTrip(connection, trip))
 
-  def putTrip(connection: Connection, trip: Trip): Unit =
+  private[persistence] def putTrip(connection: Connection, trip: Trip): Unit =
     val versionId = trip.scheduleVersionId
     requireVersion(versionId)
     Vector(

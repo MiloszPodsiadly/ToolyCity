@@ -37,7 +37,8 @@ final case class StorageMeasurement(
     coverageStatus: String,
     inventoryStatus: String,
     spaceAvailability: StorageSpaceAvailability,
-    hostStorage: HostStorageMeasurement
+    hostStorage: HostStorageMeasurement,
+    coveredGrowthWatermark: Option[Long] = None
 )
 
 object StorageMeasurement:
@@ -91,6 +92,10 @@ object StorageMeasurement:
         .map(_ => "storage sample timestamp is missing")
       sampledAt <- parseTimestamp(sampledAtText)
       _ <- validateFreshness(sampledAt, now)
+      coveredGrowthWatermark <- optionalLong(
+        cursor,
+        "covered_growth_watermark"
+      )
       projectName <- cursor
         .get[String]("project_name")
         .left
@@ -211,7 +216,8 @@ object StorageMeasurement:
           hostStorageStatus,
           hostStorageBytes,
           hostStorageReason
-        )
+        ),
+        coveredGrowthWatermark
       )
       _ <- validate(measurement, measuredCount, expectedCount)
     yield measurement
@@ -257,6 +263,18 @@ object StorageMeasurement:
             case None        => Left(s"$key must be an integer or null")
       }
 
+  private def optionalLong(
+      cursor: HCursor,
+      key: String
+  ): Either[String, Option[Long]] =
+    cursor.get[Json](key) match
+      case Left(_)                    => Right(None)
+      case Right(json) if json.isNull => Right(None)
+      case Right(json)                =>
+        json.asNumber.flatMap(_.toLong) match
+          case Some(value) => Right(Some(value))
+          case None        => Left(s"$key must be an integer or null")
+
   private def validate(
       measurement: StorageMeasurement,
       measuredCount: Int,
@@ -273,6 +291,8 @@ object StorageMeasurement:
 
     if measurement.allocatedBytes.values.exists(_ < 0) then
       Left("allocated byte counts must be non-negative")
+    else if measurement.coveredGrowthWatermark.exists(_ < 0) then
+      Left("covered growth watermark must be non-negative")
     else if measurement.allocatedBytesByService.values.exists(_ < 0) ||
       measurement.allocatedBytesByService.keys.exists(name =>
         !Set("postgres", "kafka", "redis", "logs").contains(name)

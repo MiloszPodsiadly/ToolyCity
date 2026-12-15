@@ -90,6 +90,8 @@ final class StorageBudget private (
     else if measurement.completeness != MeasurementCompleteness.Complete ||
       measurement.inventoryStatus != "complete"
     then Left("complete storage evidence is required for growth")
+    else if measurement.coveredGrowthWatermark.isEmpty then
+      Left("storage growth coverage is unavailable")
     else if measurement.spaceAvailability.status != "available" ||
       measurement.spaceAvailability.availableBytes.isEmpty ||
       measurement.spaceAvailability.coveredVolumes !=
@@ -131,13 +133,12 @@ final class StorageBudget private (
         pendingAndGrowth <- checkedSum(
           consumedSinceSample,
           outstandingReservations,
-          request.estimatedBytes,
-          allocation.reserve
+          request.estimatedBytes
         )
         freeAfter = available - pendingAndGrowth
         status = this.status(Some(total))
         _ <- Either.cond(
-          freeAfter >= 0L,
+          freeAfter >= allocation.reserve,
           (),
           "filesystem free-space reserve would be breached"
         )
