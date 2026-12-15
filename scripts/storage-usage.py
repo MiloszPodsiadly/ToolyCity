@@ -12,6 +12,7 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -22,6 +23,10 @@ MAX_SNAPSHOT_BYTES = 64 * 1024
 MAX_SOURCES = 128
 MAX_BIND_ENTRIES = 50_000
 MAX_BIND_SCAN_SECONDS = 15
+MAX_COLLECTION_SECONDS = 120
+DEFAULT_REFRESH_SECONDS = 180
+MIN_REFRESH_SECONDS = 150
+MAX_REFRESH_SECONDS = 240
 SCHEMA = "toolycity.storage-usage.v2"
 SCHEMA_VERSION = 2
 KNOWN_CONFIGURATION_BIND = (
@@ -39,16 +44,41 @@ class InvalidMeasurement(Exception):
     pass
 
 
+class CollectionDeadlineExceeded(SourceUnavailable):
+    pass
+
+
+_collection_deadline = None
+
+
+def collection_remaining():
+    if _collection_deadline is None:
+        return None
+    remaining = _collection_deadline - time.monotonic()
+    if remaining <= 0:
+        raise CollectionDeadlineExceeded("storage collection exceeded its time limit")
+    return remaining
+
+
 def command(*args, input_text=None, timeout=15):
-    return subprocess.run(
-        args,
-        cwd=ROOT,
-        timeout=timeout,
-        check=True,
-        text=True,
-        input=input_text,
-        capture_output=True,
-    ).stdout.strip()
+    remaining = collection_remaining()
+    bounded_timeout = min(timeout, remaining) if remaining is not None else timeout
+    try:
+        return subprocess.run(
+            args,
+            cwd=ROOT,
+            timeout=bounded_timeout,
+            check=True,
+            text=True,
+            input=input_text,
+            capture_output=True,
+        ).stdout.strip()
+    except subprocess.TimeoutExpired as error:
+        if remaining is not None and remaining <= timeout:
+            raise CollectionDeadlineExceeded(
+                "storage collection exceeded its time limit"
+            ) from error
+        raise SourceUnavailable("storage source query exceeded its time limit") from None
 
 
 def digest(value):
@@ -205,6 +235,7 @@ def allocated_bind_path(path, seen):
     entries = 0
     started = time.monotonic()
     while pending:
+        collection_remaining()
         entries += 1
         if entries > MAX_BIND_ENTRIES or time.monotonic() - started > MAX_BIND_SCAN_SECONDS:
             raise SourceUnavailable("bind mount scan exceeded its bounded scope")
@@ -670,12 +701,15 @@ def measure(readers):
     invalid = {}
     for name, read in readers.items():
         try:
+            collection_remaining()
             value = read()
             if not isinstance(value, int) or value < 0 or value > LONG_MAX:
                 raise InvalidMeasurement("byte count is outside the supported range")
             measured[name] = value
         except InvalidMeasurement as error:
             invalid[name] = str(error)
+        except CollectionDeadlineExceeded:
+            raise
         except (
             OSError,
             ValueError,
@@ -962,6 +996,8 @@ def resolve_backend_image(compose, config, project, by_service):
 
 
 def classify_with_image(image_id, result):
+    remaining = collection_remaining()
+    timeout = min(30, remaining) if remaining is not None else 30
     try:
         classified = subprocess.run(
             [
@@ -969,7 +1005,7 @@ def classify_with_image(image_id, result):
                 image_id, "storage-status",
             ],
             cwd=ROOT,
-            timeout=30,
+            timeout=timeout,
             check=False,
             text=True,
             input=json.dumps(result, separators=(",", ":")),
@@ -1014,22 +1050,7 @@ def publish_snapshot(path, result):
         raise SourceUnavailable("storage snapshot could not be published") from error
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--env-file", type=Path, default=ROOT / ".env")
-    parser.add_argument("--project-name")
-    parser.add_argument(
-        "--output", type=Path,
-        default=ROOT / ".local/storage/measurement.json",
-        help="atomic snapshot path mounted read-only in the backend",
-    )
-    parser.add_argument(
-        "--classify",
-        action="store_true",
-        help="classify the measurement with the image used by this Compose backend",
-    )
-    args = parser.parse_args()
-
+def collect_snapshot(args):
     compose = [
         "docker", "compose",
         "--env-file", "infrastructure/docker/images.env",
@@ -1089,14 +1110,85 @@ def main():
             result["classification"] = classify_with_image(image_id, result)
         publish_snapshot(args.output, result)
     except InvalidMeasurement as error:
-        raise SystemExit(f"storage collection failed: {error}") from None
+        raise InvalidMeasurement(str(error)) from None
     except SourceUnavailable as error:
-        raise SystemExit(f"storage collection failed: {error}") from None
+        raise SourceUnavailable(str(error)) from None
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
-        raise SystemExit(f"storage collection failed: {type(error).__name__}") from None
+        raise SourceUnavailable(type(error).__name__) from None
 
-    print(json.dumps(result, indent=2))
+    return result
+
+
+def collect_once(args):
+    global _collection_deadline
+    previous_deadline = _collection_deadline
+    _collection_deadline = time.monotonic() + MAX_COLLECTION_SECONDS
+    try:
+        result = collect_snapshot(args)
+        print(json.dumps(result, indent=2))
+        return result
+    finally:
+        _collection_deadline = previous_deadline
+
+
+def _wait_for_refresh(seconds):
+    time.sleep(seconds)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--env-file", type=Path, default=ROOT / ".env")
+    parser.add_argument("--project-name")
+    parser.add_argument(
+        "--output", type=Path,
+        default=ROOT / ".local/storage/measurement.json",
+        help="atomic snapshot path mounted read-only in the backend",
+    )
+    parser.add_argument(
+        "--classify",
+        action="store_true",
+        help="classify the measurement with the image used by this Compose backend",
+    )
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="refresh the storage snapshot in the foreground until stopped",
+    )
+    parser.add_argument(
+        "--interval-seconds",
+        type=int,
+        default=DEFAULT_REFRESH_SECONDS,
+        help="foreground refresh interval (150 to 240 seconds)",
+    )
+    args = parser.parse_args(argv)
+    if args.watch and not MIN_REFRESH_SECONDS <= args.interval_seconds <= MAX_REFRESH_SECONDS:
+        parser.error(
+            f"--interval-seconds must be between {MIN_REFRESH_SECONDS} and {MAX_REFRESH_SECONDS}"
+        )
+
+    if not args.watch:
+        try:
+            collect_once(args)
+            return 0
+        except (InvalidMeasurement, SourceUnavailable) as error:
+            print(f"storage collection failed: {error}", file=sys.stderr)
+            return 1
+
+    next_refresh = time.monotonic()
+    try:
+        while True:
+            try:
+                collect_once(args)
+            except (InvalidMeasurement, SourceUnavailable) as error:
+                print(f"storage collection failed: {error}", file=sys.stderr)
+            next_refresh += args.interval_seconds
+            now = time.monotonic()
+            if next_refresh <= now:
+                next_refresh = now + args.interval_seconds
+            _wait_for_refresh(next_refresh - now)
+    except KeyboardInterrupt:
+        return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

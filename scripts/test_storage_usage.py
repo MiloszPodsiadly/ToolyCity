@@ -275,6 +275,45 @@ class StorageMeasurementTests(unittest.TestCase):
                     output, {"payload": "x" * storage_usage.MAX_SNAPSHOT_BYTES}
                 )
 
+    def test_one_shot_mode_remains_the_default(self):
+        with patch.object(storage_usage, "collect_once") as collect:
+            self.assertEqual(storage_usage.main([]), 0)
+        collect.assert_called_once()
+
+    def test_watch_mode_runs_foreground_and_stops_cleanly(self):
+        with patch.object(storage_usage, "collect_once") as collect, patch.object(
+            storage_usage, "_wait_for_refresh", side_effect=KeyboardInterrupt
+        ) as wait:
+            self.assertEqual(
+                storage_usage.main(["--watch", "--interval-seconds", "180"]),
+                0,
+            )
+        collect.assert_called_once()
+        self.assertEqual(wait.call_count, 1)
+        self.assertGreaterEqual(wait.call_args.args[0], 179)
+        self.assertLessEqual(wait.call_args.args[0], 180)
+
+    def test_watch_mode_keeps_running_after_a_bounded_failure(self):
+        with patch.object(
+            storage_usage,
+            "collect_once",
+            side_effect=[storage_usage.SourceUnavailable("unavailable"), None],
+        ) as collect, patch.object(
+            storage_usage, "_wait_for_refresh", side_effect=[None, KeyboardInterrupt]
+        ):
+            self.assertEqual(
+                storage_usage.main(["--watch", "--interval-seconds", "180"]),
+                0,
+            )
+        self.assertEqual(collect.call_count, 2)
+
+    def test_watch_interval_must_leave_room_for_collection(self):
+        with patch.object(storage_usage, "collect_once") as collect:
+            with self.assertRaises(SystemExit) as error:
+                storage_usage.main(["--watch", "--interval-seconds", "120"])
+        self.assertEqual(error.exception.code, 2)
+        collect.assert_not_called()
+
     def test_missing_volume_and_command_failure_remain_unavailable(self):
         with patch.object(
             storage_usage,
