@@ -64,7 +64,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
       )
 
       for
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database.copy(maxPoolSize = 4)).use {
           db =>
             for
@@ -518,8 +518,45 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 None,
                 now
               )
+              crossNamespaceSnapshot = snapshot(
+                authorityScope,
+                datasetId,
+                feedId,
+                authorityNamespace,
+                Some(
+                  right(
+                    VehicleId
+                      .from(authorityNamespace, "cross-namespace-vehicle")
+                  )
+                ),
+                Some(now),
+                None,
+                now,
+                Some(
+                  right(GeoPosition.from(38.0, 20.0).toEither.left.map(_.head))
+                ),
+                Some(PositionEvidence.Observed),
+                Some(
+                  unresolvedTrip(
+                    namespaceB,
+                    "cross-namespace-trip",
+                    Some(right(DirectionId.from(namespaceB, "outbound")))
+                  )
+                ),
+                Some(right(StopId.from(namespaceB, "cross-namespace-stop"))),
+                None,
+                None,
+                None,
+                Some("cross-namespace-entity"),
+                None,
+                now
+              )
               _ <- db.realtime.writeSnapshot(namespaceBSnapshot)
               _ <- db.realtime.writeSnapshot(authoritySnapshot)
+              crossNamespaceWrite <- db.realtime.writeSnapshot(
+                crossNamespaceSnapshot
+              )
+              _ = assertEquals(crossNamespaceWrite.storedObservations, 1)
               identityCollisions <- db.transaction(connection =>
                 queryLong(
                   connection,
@@ -668,7 +705,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
       )
 
       for
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           for
             _ <- db.catalog.registerProviderMetadata(metadata)
@@ -699,6 +736,119 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
             }
             _ = assert(rejected)
             _ = assertEquals(observations, 0L)
+          yield ()
+        }
+      yield ()
+    }
+  }
+
+  test("realtime writes recheck exact cross-namespace reference roles") {
+    IntegrationServices.postgres.use { fixture =>
+      val (
+        metadata,
+        _,
+        datasetId,
+        _,
+        feedId,
+        _,
+        namespaceB,
+        authorityNamespace
+      ) =
+        scopeFixture()
+      val now = instantNow()
+      val authorityScope = admittedScope(
+        metadata,
+        feedId,
+        datasetId,
+        authorityNamespace
+      )
+      val candidate = snapshot(
+        authorityScope,
+        datasetId,
+        feedId,
+        authorityNamespace,
+        Some(
+          right(VehicleId.from(authorityNamespace, "revoked-reference-vehicle"))
+        ),
+        Some(now),
+        None,
+        now,
+        Some(right(GeoPosition.from(52.21, 21.01).toEither.left.map(_.head))),
+        Some(PositionEvidence.Observed),
+        Some(
+          unresolvedTrip(
+            namespaceB,
+            "revoked-reference-trip",
+            Some(
+              right(DirectionId.from(namespaceB, "revoked-reference-direction"))
+            )
+          )
+        ),
+        Some(right(StopId.from(namespaceB, "revoked-reference-stop"))),
+        None,
+        None,
+        None,
+        Some("revoked-reference-entity"),
+        None,
+        now
+      )
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          for
+            _ <- db.catalog.registerProviderMetadata(metadata)
+            _ <- IO.blocking {
+              val admin = fixture.database.target.dataSource(fixture.admin)
+              Using.resource(admin.getConnection()) { connection =>
+                Using.resource(
+                  connection.prepareStatement(
+                    """DELETE FROM toolycity.catalog_feed_identity_scope_role AS identity_role
+                      |USING toolycity.catalog_feed_identity_scope AS identity_scope
+                      |WHERE identity_scope.provider_id = ? AND identity_scope.feed_id = ?
+                      |  AND identity_scope.namespace_kind = 'dataset'
+                      |  AND identity_scope.namespace_value = ?
+                      |  AND identity_role.provider_id = identity_scope.provider_id
+                      |  AND identity_role.feed_id = identity_scope.feed_id
+                      |  AND identity_role.scope_id = identity_scope.scope_id
+                      |  AND identity_role.reference_role = 'route'""".stripMargin
+                  )
+                ) { statement =>
+                  statement.setString(1, datasetId.providerId.value)
+                  statement.setString(2, feedId.value)
+                  statement.setString(3, namespaceB.value)
+                  assertEquals(statement.executeUpdate(), 1)
+                }
+              }
+            }
+            write <- db.realtime.writeSnapshot(candidate).attempt
+            observations <- db.transaction(connection =>
+              queryLong(
+                connection,
+                "SELECT count(*) FROM toolycity.realtime_vehicle_observations"
+              )
+            )
+            latestState <- db.transaction(connection =>
+              queryLong(
+                connection,
+                "SELECT count(*) FROM toolycity.realtime_latest_vehicle_state"
+              )
+            )
+            consumedRows <- db.transaction(connection =>
+              queryLong(
+                connection,
+                "SELECT COALESCE(sum(realtime_consumed_rows), 0) FROM toolycity.storage_reservation"
+              )
+            )
+            rejected = write.left.toOption.exists {
+              case failure: RealtimePersistenceRejected =>
+                failure.kind == RealtimePersistenceRejectionKind.MissingAdmittedScope
+              case _ => false
+            }
+            _ = assert(rejected)
+            _ = assertEquals(observations, 0L)
+            _ = assertEquals(latestState, 0L)
+            _ = assertEquals(consumedRows, 0L)
           yield ()
         }
       yield ()
@@ -754,7 +904,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
       )
 
       for
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           for
             _ <- db.catalog.registerProviderMetadata(metadata)
@@ -965,7 +1115,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         right(FeedSnapshot.vehiclePositions(scope, batch, None, now))
 
       for
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           for
             _ <- db.catalog.registerProviderMetadata(metadata)
@@ -1156,7 +1306,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
       )
 
       for
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           for
             _ <- db.catalog.registerProviderMetadata(metadata)
@@ -1259,7 +1409,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         finally connection.rollback(savepoint)
 
       for
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- IO.blocking {
           val app = fixture.database.target.dataSource(
             fixture.database.credentials
@@ -1494,6 +1644,128 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
   }
 
   test(
+    "retention advances past protected realtime partitions in bounded sweeps"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, _, datasetId, _, feedId, namespace, _, _) = scopeFixture()
+      val today = LocalDate.now(ZoneOffset.UTC)
+      val snapshotTime = instantNow()
+      val now = snapshotTime.plus(java.time.Duration.ofDays(25))
+      val protectedDays = Vector(today.plusDays(12), today.plusDays(13))
+      val emptyDays = Vector(
+        today.plusDays(14),
+        today.plusDays(15),
+        today.plusDays(16),
+        today.plusDays(17)
+      )
+      def partitionName(day: LocalDate): String =
+        s"realtime_vehicle_observations_${day.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)}"
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- IO.blocking {
+          val migrator = fixture.database.target.dataSource(fixture.migrator)
+          Using.resource(migrator.getConnection()) { connection =>
+            emptyDays.foreach { day =>
+              val name = partitionName(day)
+              val start = day.atStartOfDay().toInstant(ZoneOffset.UTC)
+              val end = day.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC)
+              Using.resource(connection.createStatement()) { statement =>
+                statement.execute(
+                  s"""CREATE TABLE toolycity."$name" PARTITION OF toolycity.realtime_vehicle_observations
+                     |FOR VALUES FROM ('$start') TO ('$end')""".stripMargin
+                )
+              }
+            }
+          }
+        }
+        _ <- Database.resource(fixture.database).use { db =>
+          db.catalog.registerProviderMetadata(metadata) *>
+            protectedDays.traverse_ { day =>
+              val receivedAt = day.atTime(12, 0).toInstant(ZoneOffset.UTC)
+              val vehicle = right(
+                VehicleId.from(namespace, s"protected-${day.getDayOfMonth}")
+              )
+              val position = right(
+                GeoPosition.from(52.21, 21.01).toEither.left.map(_.head)
+              )
+              db.realtime
+                .writeSnapshot(
+                  snapshot(
+                    admittedScope(metadata, feedId, datasetId, namespace),
+                    datasetId,
+                    feedId,
+                    namespace,
+                    Some(vehicle),
+                    Some(receivedAt),
+                    None,
+                    receivedAt,
+                    Some(position),
+                    Some(PositionEvidence.Observed),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(s"protected-partition-${day.getDayOfMonth}"),
+                    None,
+                    now
+                  )
+                )
+                .void
+            } *> Vector
+              .fill(3)(())
+              .traverse { _ =>
+                db.transaction { connection =>
+                  Using.resource(
+                    connection.prepareStatement(
+                      "SELECT partitions_deleted, work_remains FROM toolycity.cleanup_empty_realtime_partition_batch(?, 2)"
+                    )
+                  ) { statement =>
+                    statement.setObject(1, now.atOffset(ZoneOffset.UTC))
+                    Using.resource(statement.executeQuery()) { result =>
+                      assert(result.next())
+                      (result.getInt(1), result.getBoolean(2))
+                    }
+                  }
+                }
+              }
+              .flatMap { passes =>
+                db.transaction { connection =>
+                  Using.resource(
+                    connection.prepareStatement(
+                      "SELECT to_regclass(?), to_regclass(?), to_regclass(?), to_regclass(?), to_regclass(?), to_regclass(?)"
+                    )
+                  ) { statement =>
+                    (protectedDays ++ emptyDays).zipWithIndex.foreach {
+                      (day, index) =>
+                        statement.setString(
+                          index + 1,
+                          s"toolycity.${partitionName(day)}"
+                        )
+                    }
+                    Using.resource(statement.executeQuery()) { result =>
+                      assert(result.next())
+                      Vector.tabulate(6)(index =>
+                        Option(result.getString(index + 1))
+                      )
+                    }
+                  }
+                }.map { remaining =>
+                  assertEquals(passes.map(_._1).sum, 4)
+                  assert(passes(0)._2)
+                  assert(passes(1)._2)
+                  assert(!passes(2)._2)
+                  assert(remaining.take(2).forall(_.nonEmpty))
+                  assert(remaining.drop(2).forall(_.isEmpty))
+                }
+              }
+        }
+      yield ()
+    }
+  }
+
+  test(
     "retention drops only old empty partitions and serializes concurrent inserts"
   ) {
     IntegrationServices.postgres.use { fixture =>
@@ -1527,7 +1799,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         }
 
       for
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         writerStarted <- Deferred[IO, Unit]
         allowWriterCommit <- Deferred[IO, Unit]
         _ <- Database.resource(fixture.database).use { db =>
@@ -1739,7 +2011,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
       val policy = RetentionPolicy(batchRows = 1)
 
       for
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           for
             _ <- db.catalog.registerProviderMetadata(metadata)
@@ -2030,7 +2302,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
 
       for
         metrics <- IntegrationServices.runtimeMetrics
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database, metrics, metrics).use { db =>
           for
             _ <- db.catalog.registerProviderMetadata(metadata)
@@ -2322,12 +2594,13 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
     val identityScopeB = right(
       FeedIdentityScope.from(
         namespaceB,
-        Set(datasetB),
+        Set(dataset, datasetB),
         Set(
           SourceReferenceRole.Vehicle,
           SourceReferenceRole.Trip,
           SourceReferenceRole.Stop,
-          SourceReferenceRole.Route
+          SourceReferenceRole.Route,
+          SourceReferenceRole.Direction
         )
       )
     )
@@ -2335,12 +2608,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
       FeedIdentityScope.from(
         authorityNamespace,
         Set(dataset, datasetB),
-        Set(
-          SourceReferenceRole.Vehicle,
-          SourceReferenceRole.Trip,
-          SourceReferenceRole.Stop,
-          SourceReferenceRole.Route
-        )
+        Set(SourceReferenceRole.Vehicle)
       )
     )
     val capability = right(
@@ -2587,7 +2855,8 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
 
   private def unresolvedTrip(
       namespace: SourceNamespace,
-      tripValue: String
+      tripValue: String,
+      directionId: Option[DirectionId] = None
   ): TripReference =
     val tripId = right(TripId.from(namespace, tripValue))
     val routeId = right(RouteId.from(namespace, "source-route-hint"))
@@ -2599,7 +2868,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         Some(right(SourceReferenceValue.from("Route label"))),
         None,
         None,
-        None,
+        directionId,
         Some(right(SourceReferenceValue.from("Block 7"))),
         SourceTripRelationship.Unknown(None)
       )

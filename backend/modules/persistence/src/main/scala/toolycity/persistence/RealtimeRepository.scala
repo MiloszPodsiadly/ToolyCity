@@ -41,6 +41,11 @@ final case class LatestVehiclePosition(
     evidence: PositionEvidence
 )
 
+private final case class IdentityRequirement(
+    namespace: SourceNamespace,
+    role: SourceReferenceRole
+)
+
 final class RealtimeRepository private (
     transactions: JdbcTransactionRunner,
     admission: RealtimeStorageAdmission
@@ -82,9 +87,15 @@ final class RealtimeRepository private (
                 val scopeId = admittedScopeId(
                   connection,
                   snapshot.scope,
-                  Some(updateMode),
-                  requiredIdentityRoles(records)
+                  Some(updateMode)
                 )
+                requiredIdentityRoles(records).foreach { requirement =>
+                  requireIdentityAuthorization(
+                    connection,
+                    snapshot.scope,
+                    requirement
+                  )
+                }
                 var positionsApplied = 0
                 var statusesApplied = 0
                 var staleWrites = 0
@@ -202,8 +213,15 @@ final class RealtimeRepository private (
         val scopeId = admittedScopeId(
           connection,
           scope,
-          None,
-          Set("vehicle")
+          None
+        )
+        requireIdentityAuthorization(
+          connection,
+          scope,
+          IdentityRequirement(
+            scope.identityNamespace,
+            SourceReferenceRole.Vehicle
+          )
         )
         query(
           connection,
@@ -269,8 +287,7 @@ final class RealtimeRepository private (
   private def admittedScopeId(
       connection: Connection,
       scope: FeedSnapshotScope,
-      updateMode: Option[SnapshotUpdateMode],
-      requiredRoles: Set[String]
+      updateMode: Option[SnapshotUpdateMode]
   ): Long =
     val updateSemanticsCondition = updateMode match
       case Some(SnapshotUpdateMode.Full) =>
@@ -279,17 +296,6 @@ final class RealtimeRepository private (
         "AND feed.update_semantics IN ('delta_only', 'full_and_delta')"
       case None =>
         "AND feed.update_semantics IN ('full_only', 'delta_only', 'full_and_delta')"
-    val roleConditions = requiredRoles.toVector.sorted
-      .map { _ =>
-        """AND EXISTS (
-        |  SELECT 1 FROM toolycity.catalog_feed_identity_scope_role AS identity_role
-        |  WHERE identity_role.provider_id = identity_scope.provider_id
-        |    AND identity_role.feed_id = identity_scope.feed_id
-        |    AND identity_role.scope_id = identity_scope.scope_id
-        |    AND identity_role.reference_role = ?
-        |)""".stripMargin
-      }
-      .mkString("\n")
     query(
       connection,
       s"""SELECT identity_scope.scope_id
@@ -342,7 +348,7 @@ final class RealtimeRepository private (
         |      WHERE mode.provider_id = capability.provider_id AND mode.feed_id = capability.feed_id
         |        AND mode.capability = capability.capability AND mode.mode = ?
         |        AND COALESCE(mode.mode_source_code, '') = COALESCE(?, ''))))
-        |  $roleConditions""".stripMargin
+        |""".stripMargin
     ) { statement =>
       val (kind, namespaceValue) = namespace(scope.identityNamespace)
       statement.setString(1, scope.datasetId.value)
@@ -360,25 +366,91 @@ final class RealtimeRepository private (
       setOptionalString(statement, 13, scope.mode.map(modeCode(_)._1))
       setOptionalString(statement, 14, scope.mode.map(modeCode(_)._1))
       setOptionalString(statement, 15, scope.mode.flatMap(modeCode(_)._2))
-      requiredRoles.toVector.sorted.zipWithIndex.foreach { (role, index) =>
-        statement.setString(16 + index, role)
-      }
     }(_.getLong(1)).headOption.getOrElse(
       throw new RealtimePersistenceRejected(MissingAdmittedScope)
     )
 
+  private def requireIdentityAuthorization(
+      connection: Connection,
+      scope: FeedSnapshotScope,
+      requirement: IdentityRequirement
+  ): Unit =
+    val (kind, namespaceValue) = namespace(requirement.namespace)
+    val admitted = query(
+      connection,
+      """SELECT identity_scope.scope_id
+        |FROM toolycity.catalog_feed_identity_scope AS identity_scope
+        |JOIN toolycity.catalog_provider AS provider
+        |  ON provider.provider_id = identity_scope.provider_id
+        |JOIN toolycity.catalog_feed AS feed
+        |  ON feed.provider_id = identity_scope.provider_id
+        | AND feed.feed_id = identity_scope.feed_id
+        |JOIN toolycity.catalog_feed_identity_scope_dataset AS scope_dataset
+        |  ON scope_dataset.provider_id = identity_scope.provider_id
+        | AND scope_dataset.feed_id = identity_scope.feed_id
+        | AND scope_dataset.scope_id = identity_scope.scope_id
+        | AND scope_dataset.namespace_kind = identity_scope.namespace_kind
+        | AND scope_dataset.namespace_value = identity_scope.namespace_value
+        |JOIN toolycity.catalog_feed_identity_scope_role AS identity_role
+        |  ON identity_role.provider_id = identity_scope.provider_id
+        | AND identity_role.feed_id = identity_scope.feed_id
+        | AND identity_role.scope_id = identity_scope.scope_id
+        |WHERE identity_scope.provider_id = ?
+        |  AND identity_scope.feed_id = ?
+        |  AND identity_scope.namespace_kind = ?
+        |  AND identity_scope.namespace_value = ?
+        |  AND scope_dataset.dataset_id = ?
+        |  AND identity_role.reference_role = ?""".stripMargin
+    ) { statement =>
+      statement.setString(1, scope.datasetId.providerId.value)
+      statement.setString(2, scope.feedId.value)
+      statement.setString(3, kind)
+      statement.setString(4, namespaceValue)
+      statement.setString(5, scope.datasetId.value)
+      statement.setString(6, requirement.role.toString.toLowerCase)
+    }(_.getLong(1)).headOption
+    if admitted.isEmpty then
+      throw new RealtimePersistenceRejected(MissingAdmittedScope)
+
   private def requiredIdentityRoles(
       records: Vector[AdmittedFeedRecord[VehicleObservation]]
-  ): Set[String] =
-    records.foldLeft(Set.empty[String]) { (required, record) =>
+  ): Set[IdentityRequirement] =
+    records.foldLeft(Set.empty[IdentityRequirement]) { (required, record) =>
       val observation = record.value
       var roles = required
-      if observation.vehicleId.nonEmpty then roles += "vehicle"
-      if observation.stopId.nonEmpty then roles += "stop"
+      observation.vehicleId.foreach(id =>
+        roles += IdentityRequirement(id.namespace, SourceReferenceRole.Vehicle)
+      )
+      observation.stopId.foreach(id =>
+        roles += IdentityRequirement(id.namespace, SourceReferenceRole.Stop)
+      )
       observation.tripReference.foreach { reference =>
-        roles += "trip"
-        if reference.source.routeId.nonEmpty then roles += "route"
-        if reference.source.directionId.nonEmpty then roles += "direction"
+        val source = reference.source
+        roles += IdentityRequirement(source.namespace, SourceReferenceRole.Trip)
+        source.tripId.foreach(id =>
+          roles += IdentityRequirement(id.namespace, SourceReferenceRole.Trip)
+        )
+        source.routeId.foreach(id =>
+          roles += IdentityRequirement(id.namespace, SourceReferenceRole.Route)
+        )
+        source.directionId.foreach(id =>
+          roles += IdentityRequirement(
+            id.namespace,
+            SourceReferenceRole.Direction
+          )
+        )
+        source.newOccurrenceTripId.foreach(id =>
+          roles += IdentityRequirement(id.namespace, SourceReferenceRole.Trip)
+        )
+        reference.status match
+          case TripReferenceStatus.Resolved(key) =>
+            roles += IdentityRequirement(
+              SourceNamespace.forDataset(key.trip.datasetId),
+              SourceReferenceRole.Trip
+            )
+          case TripReferenceStatus.Unresolved(_) |
+              TripReferenceStatus.Ambiguous(_, _) =>
+            ()
       }
       roles
     }

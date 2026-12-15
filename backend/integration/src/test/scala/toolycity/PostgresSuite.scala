@@ -47,9 +47,9 @@ class PostgresSuite extends CatsEffectSuite:
             )
             _ <- assertNoMigrationArtifacts(admin)
             _ <- executeAsAdmin(admin, "CREATE EXTENSION postgis")
-            first <- Database.migrate(target, fixture.migrator)
-            second <- Database.migrate(target, fixture.migrator)
-            _ = assertEquals((first, second), (11, 0))
+            first <- IntegrationServices.migrate(fixture)
+            second <- IntegrationServices.migrate(fixture)
+            _ = assertEquals((first, second), (13, 0))
             after <- database.ready
             _ = assertEquals(after, true)
             _ <- Database

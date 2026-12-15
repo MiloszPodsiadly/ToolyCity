@@ -53,8 +53,8 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         throughV8 <- IO.blocking(migrateTo(target, fixture.migrator, "8"))
         _ = assertEquals(throughV8, 7)
         _ <- IO.blocking(insertExistingRegion(admin))
-        finalMigrations <- Database.migrate(target, fixture.migrator)
-        _ = assertEquals(finalMigrations, 3)
+        finalMigrations <- IntegrationServices.migrate(fixture)
+        _ = assertEquals(finalMigrations, 5)
         upgradedChecksum <- IO.blocking(migrationChecksum(admin, "1"))
         _ = assertEquals(upgradedChecksum, originalChecksum)
         regionPreserved <- IO.blocking(
@@ -63,7 +63,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         _ = assert(regionPreserved)
         ready <- Database.resource(fixture.database).use(_.ready)
         _ = assert(ready)
-        secondStart <- Database.migrate(target, fixture.migrator)
+        secondStart <- IntegrationServices.migrate(fixture)
         _ = assertEquals(secondStart, 0)
       yield ()
     }
@@ -91,7 +91,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       val firstAttempt = UUID.randomUUID()
       val deduplicatedAttempt = UUID.randomUUID()
       for
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           db.catalog.registerProviderMetadata(metadata) *>
             IO.defer {
@@ -398,9 +398,10 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         scheduleRecords(validationVersion, namespace, "Transit")
       val productionRecords =
         scheduleRecords(productionVersion, namespace, "Transit")
+      val validationAttempt = UUID.randomUUID()
 
       for
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           db.catalog.registerProviderMetadata(metadata) *>
             IO.defer {
@@ -411,7 +412,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
               )
               for
                 validationImported <- service.importSchedule(
-                  UUID.randomUUID(),
+                  validationAttempt,
                   validationRequest,
                   validationVersion,
                   acquisition(
@@ -436,6 +437,92 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                 productionVisible <- db.schedules.findVersion(
                   productionVersion.id
                 )
+                _ <- IO.blocking {
+                  val admin = fixture.database.target.dataSource(fixture.admin)
+                  Using.resource(admin.getConnection()) { connection =>
+                    Using.resource(
+                      connection.prepareStatement(
+                        "UPDATE toolycity.schedule_import_attempt SET completed_at = ? WHERE attempt_id = ?"
+                      )
+                    ) { statement =>
+                      statement.setObject(
+                        1,
+                        Instant
+                          .now()
+                          .minusSeconds(10)
+                          .atZone(ZoneId.of("UTC"))
+                          .toOffsetDateTime
+                      )
+                      statement.setObject(2, validationAttempt)
+                      assertEquals(statement.executeUpdate(), 1)
+                    }
+                  }
+                }
+                cleanedValidation <- cats.Monad[IO].tailRecM(0) { pass =>
+                  db.retention
+                    .cleanup(
+                      RetentionPolicy(
+                        completedStagingAge = 1.second,
+                        batchRows = 1
+                      ),
+                      Instant
+                        .now()
+                        .truncatedTo(
+                          java.time.temporal.ChronoUnit.MICROS
+                        )
+                    ) *> db
+                    .transaction { connection =>
+                      queryLong(
+                        connection,
+                        """SELECT
+                        |  (SELECT count(*) FROM toolycity.schedule_import_staged_agency WHERE attempt_id = ?)
+                        |+ (SELECT count(*) FROM toolycity.schedule_import_staged_operator WHERE attempt_id = ?)
+                        |+ (SELECT count(*) FROM toolycity.schedule_import_staged_route WHERE attempt_id = ?)
+                        |+ (SELECT count(*) FROM toolycity.schedule_import_staged_stop_area WHERE attempt_id = ?)
+                        |+ (SELECT count(*) FROM toolycity.schedule_import_staged_stop WHERE attempt_id = ?)
+                        |+ (SELECT count(*) FROM toolycity.schedule_import_staged_calendar WHERE attempt_id = ?)
+                        |+ (SELECT count(*) FROM toolycity.schedule_import_staged_calendar_weekly WHERE attempt_id = ?)
+                        |+ (SELECT count(*) FROM toolycity.schedule_import_staged_calendar_exception WHERE attempt_id = ?)
+                        |+ (SELECT count(*) FROM toolycity.schedule_import_staged_shape WHERE attempt_id = ?)
+                        |+ (SELECT count(*) FROM toolycity.schedule_import_staged_shape_point WHERE attempt_id = ?)
+                        |+ (SELECT count(*) FROM toolycity.schedule_import_staged_trip WHERE attempt_id = ?)
+                        |+ (SELECT count(*) FROM toolycity.schedule_import_staged_stop_time WHERE attempt_id = ?)
+                        |+ (SELECT count(*) FROM toolycity.schedule_import_staged_frequency WHERE attempt_id = ?)
+                      |+ (SELECT count(*) FROM toolycity.schedule_import_record_identity WHERE attempt_id = ?)
+                        |+ (SELECT count(*) FROM toolycity.schedule_import_materialization WHERE attempt_id = ?)""".stripMargin
+                      ) { statement =>
+                        (1 to 15).foreach(
+                          statement.setObject(_, validationAttempt)
+                        )
+                      }
+                    }
+                    .map { remaining =>
+                      if remaining == 0 then Left(pass)
+                      else if pass >= 100 then
+                        throw new IllegalStateException(
+                          "controlled-validation staging cleanup did not finish in bounded passes"
+                        )
+                      else Right(pass + 1)
+                    }
+                }
+                validationLifecycle <- db.transaction(connection =>
+                  queryLong(
+                    connection,
+                    """SELECT count(*) FROM toolycity.schedule_version
+                      |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?
+                    |  AND visibility_state = 'ready' AND content_identity IS NULL""".stripMargin
+                  ) { statement =>
+                    statement.setString(1, datasetId.providerId.value)
+                    statement.setString(2, datasetId.value)
+                    statement.setString(3, validationVersion.id.value)
+                  }
+                )
+                validationReadableAfterCleanup <- db.schedules.findVersion(
+                  validationVersion.id
+                )
+                validationActivationAfterCleanup <- service
+                  .activate(validationVersion.id, activationDate)
+                  .attempt
                 violations = Vector(
                   Option.when(validationImported != validationVersion.id)(
                     "controlled import result changed"
@@ -454,6 +541,18 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                   ),
                   Option.when(productionVisible.isEmpty)(
                     "production version was not persisted"
+                  ),
+                  Option.when(cleanedValidation == 0)(
+                    "controlled-validation staging was not removed"
+                  ),
+                  Option.when(validationLifecycle != 1L)(
+                    "controlled version lifecycle changed during staging cleanup"
+                  ),
+                  Option.when(validationReadableAfterCleanup.nonEmpty)(
+                    "cleaned controlled version became readable"
+                  ),
+                  Option.when(validationActivationAfterCleanup.isRight)(
+                    "cleaned controlled version became activatable"
                   )
                 ).flatten
                 _ = assertEquals(violations, Vector.empty)
@@ -474,7 +573,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       val records = scheduleRecords(pendingVersion, namespace, "Transit")
       val attemptId = UUID.randomUUID()
       for
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           db.catalog.registerProviderMetadata(metadata) *>
             IO.blocking {
@@ -630,7 +729,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       )
       for
         metrics <- IntegrationServices.runtimeMetrics
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database, metrics, metrics).use { db =>
           db.catalog.registerProviderMetadata(metadata) *>
             IO.defer {
@@ -990,7 +1089,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       )
       val attemptId = UUID.randomUUID()
       for
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           db.catalog.registerProviderMetadata(metadata) *> {
             for
@@ -1134,7 +1233,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       )
 
       for
-        _ <- Database.migrate(fixture.database.target, fixture.migrator)
+        _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           db.catalog.registerProviderMetadata(metadata) *>
             (for

@@ -31,7 +31,7 @@ class RuntimeSuite extends CatsEffectSuite:
       val messaging = MessagingConfig(broker, cacheConfig)
       val config = postgres.database
       val app = RuntimeChecks.server(config, messaging)
-      val migrate = Database.migrate(config.target, postgres.migrator)
+      val migrate = IntegrationServices.migrate(postgres)
       val redisUnavailable = Resource.make(IO.blocking {
         DockerClientFactory
           .instance()
@@ -69,7 +69,7 @@ class RuntimeSuite extends CatsEffectSuite:
             .live(http, server) *> RuntimeChecks.awaitReady(http, server, 503)
         )
         first <- migrate
-        _ = assertEquals(first, 11)
+        _ = assertEquals(first, 13)
         _ <- app.use { server =>
           for
             _ <- RuntimeChecks.awaitReady(http, server, 200)
