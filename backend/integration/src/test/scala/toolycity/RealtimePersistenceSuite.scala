@@ -1,8 +1,8 @@
 package toolycity
 
-import cats.effect.{Deferred, IO}
+import cats.effect.{Deferred, IO, Resource}
 import cats.syntax.all.*
-import java.sql.{PreparedStatement, SQLException, Types}
+import java.sql.{Connection, PreparedStatement, SQLException, Types}
 import java.time.*
 import java.time.temporal.ChronoUnit
 import java.util.UUID
@@ -737,6 +737,237 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
             _ = assert(rejected)
             _ = assertEquals(observations, 0L)
           yield ()
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "realtime catalog revocation commits first and rejects the blocked write"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, providerId, datasetId, _, feedId, namespace, _, _) =
+        scopeFixture()
+      val candidate = authorizationCandidate(
+        metadata,
+        datasetId,
+        feedId,
+        namespace,
+        "revocation-wins-vehicle",
+        "revocation-wins-entity"
+      )
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          db.catalog.registerProviderMetadata(metadata) *>
+            Resource
+              .make(
+                IO.blocking(
+                  beginProviderRevocation(fixture, providerId.value)
+                )
+              ) { case (connection, _) =>
+                IO.blocking {
+                  if !connection.isClosed then
+                    try connection.rollback()
+                    finally connection.close()
+                }
+              }
+              .use { case (revocation, revokerPid) =>
+                db.realtime.writeSnapshot(candidate).attempt.start.flatMap {
+                  writer =>
+                    val coordinated = for
+                      blockedWriter <- awaitAppBlockedBy(
+                        fixture,
+                        revokerPid,
+                        "lock_realtime_snapshot_scope",
+                        5.seconds
+                      )
+                      _ = assert(
+                        blockedWriter.nonEmpty,
+                        "realtime writer did not wait on the uncommitted revocation"
+                      )
+                      _ <- IO.blocking(revocation.commit())
+                      result <- writer.joinWithNever
+                      state <- authorizationPersistenceState(
+                        db,
+                        providerId,
+                        datasetId,
+                        namespace,
+                        "revocation-wins-vehicle",
+                        "revocation-wins-entity"
+                      )
+                      rejection = result.left.toOption.collect {
+                        case error: RealtimePersistenceRejected => error.kind
+                      }
+                      _ = assertEquals(
+                        rejection,
+                        Some(
+                          RealtimePersistenceRejectionKind.MissingAdmittedScope
+                        )
+                      )
+                      _ = assertEquals(state, (0L, 0L, 0L, 0L, 0L))
+                    yield ()
+                    coordinated.guarantee(
+                      IO.blocking(revocation.rollback()) *>
+                        writer.join.attempt.void
+                    )
+                }
+              }
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "realtime authorization locks let the protected write precede revocation"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, providerId, datasetId, _, feedId, namespace, _, _) =
+        scopeFixture()
+      val firstWrite = authorizationCandidate(
+        metadata,
+        datasetId,
+        feedId,
+        namespace,
+        "write-wins-vehicle",
+        "write-wins-first-entity"
+      )
+      val staleWrite = authorizationCandidate(
+        metadata,
+        datasetId,
+        feedId,
+        namespace,
+        "write-wins-stale-vehicle",
+        "write-wins-stale-entity"
+      )
+      val lockKey = UUID.randomUUID().getLeastSignificantBits & Long.MaxValue
+      val suffix = UUID.randomUUID().toString.replace("-", "")
+      val triggerName = s"tc_realtime_auth_barrier_$suffix"
+      val functionName = s"tc_realtime_auth_barrier_fn_$suffix"
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          db.catalog.registerProviderMetadata(metadata) *>
+            Resource
+              .make(
+                IO.blocking(
+                  installRealtimeInsertBarrier(
+                    fixture,
+                    triggerName,
+                    functionName,
+                    lockKey
+                  )
+                )
+              )(_ =>
+                IO.blocking(
+                  dropRealtimeInsertBarrier(
+                    fixture,
+                    triggerName,
+                    functionName
+                  )
+                )
+              )
+              .use { _ =>
+                Resource
+                  .make(IO.blocking(acquireBarrierLock(fixture, lockKey))) {
+                    connection =>
+                      IO.blocking(releaseBarrierLock(connection, lockKey))
+                  }
+                  .use { barrier =>
+                    db.realtime
+                      .writeSnapshot(firstWrite)
+                      .attempt
+                      .start
+                      .flatMap { writer =>
+                        val coordinated = Resource
+                          .make(IO.blocking(openAdminConnection(fixture))) {
+                            connection => IO.blocking(connection.close())
+                          }
+                          .use { revoker =>
+                            for
+                              barrierPid <- IO.blocking(databasePid(barrier))
+                              writerPid <- awaitAppBlockedBy(
+                                fixture,
+                                barrierPid,
+                                "INSERT INTO toolycity.realtime_vehicle_observations",
+                                5.seconds
+                              )
+                              _ = assert(
+                                writerPid.nonEmpty,
+                                "writer did not reach the protected realtime insert"
+                              )
+                              revokerPid <- IO.blocking(databasePid(revoker))
+                              revokerFiber <- IO
+                                .blocking(
+                                  updateProviderDisabled(
+                                    revoker,
+                                    providerId.value
+                                  )
+                                )
+                                .start
+                              revocationBlocked <- awaitPidBlockedBy(
+                                fixture,
+                                revokerPid,
+                                writerPid.get,
+                                "UPDATE toolycity.catalog_provider",
+                                5.seconds
+                              )
+                              _ = assert(
+                                revocationBlocked,
+                                "catalog revocation was not blocked by the protected writer"
+                              )
+                              _ <- IO.blocking(
+                                releaseBarrierLock(barrier, lockKey)
+                              )
+                              firstResult <- writer.joinWithNever
+                              _ = assert(firstResult.isRight)
+                              _ <- revokerFiber.joinWithNever
+                              beforeStale <- authorizationPersistenceState(
+                                db,
+                                providerId,
+                                datasetId,
+                                namespace,
+                                "write-wins-vehicle",
+                                "write-wins-first-entity"
+                              )
+                              staleResult <- db.realtime
+                                .writeSnapshot(staleWrite)
+                                .attempt
+                              afterStale <- authorizationPersistenceState(
+                                db,
+                                providerId,
+                                datasetId,
+                                namespace,
+                                "write-wins-stale-vehicle",
+                                "write-wins-stale-entity"
+                              )
+                              staleRejection = staleResult.left.toOption
+                                .collect {
+                                  case error: RealtimePersistenceRejected =>
+                                    error.kind
+                                }
+                              _ = assertEquals(
+                                staleRejection,
+                                Some(
+                                  RealtimePersistenceRejectionKind.MissingAdmittedScope
+                                )
+                              )
+                              _ = assertEquals(
+                                beforeStale,
+                                (1L, 1L, 0L, 1L, 1L)
+                              )
+                              _ = assertEquals(afterStale, (0L, 0L, 0L, 1L, 0L))
+                            yield ()
+                          }
+                        coordinated.guarantee(
+                          IO.blocking(releaseBarrierLock(barrier, lockKey)) *>
+                            writer.join.attempt.void
+                        )
+                      }
+                  }
+              }
         }
       yield ()
     }
@@ -2728,6 +2959,40 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
       }
     }
 
+  private def authorizationCandidate(
+      metadata: ProviderMetadata,
+      dataset: DatasetId,
+      feed: FeedId,
+      namespace: SourceNamespace,
+      vehicleValue: String,
+      entityValue: String
+  ): FeedSnapshot[VehicleObservation] =
+    val now = instantNow()
+    val vehicle = right(VehicleId.from(namespace, vehicleValue))
+    val position = right(
+      GeoPosition.from(52.21, 21.01).toEither.left.map(_.head)
+    )
+    snapshot(
+      admittedScope(metadata, feed, dataset, namespace),
+      dataset,
+      feed,
+      namespace,
+      Some(vehicle),
+      Some(now),
+      None,
+      now,
+      Some(position),
+      Some(PositionEvidence.Observed),
+      None,
+      None,
+      None,
+      None,
+      None,
+      Some(entityValue),
+      Some(s"$entityValue-source"),
+      now
+    )
+
   private def snapshot(
       scope: FeedSnapshotScope,
       dataset: DatasetId,
@@ -3166,6 +3431,254 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         case false => IO.sleep(25.millis) *> poll
       }
     poll
+
+  private def openAdminConnection(
+      fixture: IntegrationServices.Postgres
+  ): Connection =
+    fixture.database.target.dataSource(fixture.admin).getConnection()
+
+  private def databasePid(connection: Connection): Int =
+    Using.resource(connection.prepareStatement("SELECT pg_backend_pid()")) {
+      statement =>
+        Using.resource(statement.executeQuery()) { result =>
+          if !result.next() then
+            throw new IllegalStateException("database returned no backend pid")
+          result.getInt(1)
+        }
+    }
+
+  private def updateProviderDisabled(
+      connection: Connection,
+      providerId: String
+  ): Unit =
+    Using.resource(
+      connection.prepareStatement(
+        "UPDATE toolycity.catalog_provider SET operational_state = 'disabled' WHERE provider_id = ?"
+      )
+    ) { statement =>
+      statement.setString(1, providerId)
+      assertEquals(statement.executeUpdate(), 1)
+    }
+
+  private def beginProviderRevocation(
+      fixture: IntegrationServices.Postgres,
+      providerId: String
+  ): (Connection, Int) =
+    val connection = openAdminConnection(fixture)
+    connection.setAutoCommit(false)
+    try
+      val pid = databasePid(connection)
+      updateProviderDisabled(connection, providerId)
+      (connection, pid)
+    catch
+      case error =>
+        try connection.close()
+        catch case closeError => error.addSuppressed(closeError)
+        throw error
+
+  private def installRealtimeInsertBarrier(
+      fixture: IntegrationServices.Postgres,
+      triggerName: String,
+      functionName: String,
+      lockKey: Long
+  ): Unit =
+    val connection = openAdminConnection(fixture)
+    try
+      Using.resource(connection.createStatement()) { statement =>
+        statement.execute(
+          s"""CREATE FUNCTION toolycity.$functionName() RETURNS trigger
+             |LANGUAGE plpgsql AS $$barrier$$
+             |BEGIN
+             |  PERFORM pg_advisory_xact_lock($lockKey);
+             |  RETURN NEW;
+             |END
+             |$$barrier$$""".stripMargin
+        )
+        statement.execute(
+          s"""CREATE TRIGGER $triggerName
+             |BEFORE INSERT ON toolycity.realtime_vehicle_observations
+             |FOR EACH ROW EXECUTE FUNCTION toolycity.$functionName()""".stripMargin
+        )
+      }
+    finally connection.close()
+
+  private def dropRealtimeInsertBarrier(
+      fixture: IntegrationServices.Postgres,
+      triggerName: String,
+      functionName: String
+  ): Unit =
+    val connection = openAdminConnection(fixture)
+    try
+      Using.resource(connection.createStatement()) { statement =>
+        statement.execute(
+          s"DROP TRIGGER IF EXISTS $triggerName ON toolycity.realtime_vehicle_observations"
+        )
+        statement.execute(
+          s"DROP FUNCTION IF EXISTS toolycity.$functionName()"
+        )
+      }
+    finally connection.close()
+
+  private def acquireBarrierLock(
+      fixture: IntegrationServices.Postgres,
+      lockKey: Long
+  ): Connection =
+    val connection = openAdminConnection(fixture)
+    try
+      Using.resource(
+        connection.prepareStatement("SELECT pg_advisory_lock(?)")
+      ) { statement =>
+        statement.setLong(1, lockKey)
+        Using.resource(statement.executeQuery()) { result =>
+          if !result.next() then
+            throw new IllegalStateException("barrier lock was not acquired")
+        }
+      }
+      connection
+    catch
+      case error =>
+        try connection.close()
+        catch case closeError => error.addSuppressed(closeError)
+        throw error
+
+  private def releaseBarrierLock(
+      connection: Connection,
+      lockKey: Long
+  ): Unit =
+    if !connection.isClosed then
+      Using.resource(
+        connection.prepareStatement("SELECT pg_advisory_unlock(?)")
+      ) { statement =>
+        statement.setLong(1, lockKey)
+        Using.resource(statement.executeQuery())(_ => ())
+      }
+
+  private def awaitAppBlockedBy(
+      fixture: IntegrationServices.Postgres,
+      blockerPid: Int,
+      queryFragment: String,
+      timeout: FiniteDuration
+  ): IO[Option[Int]] =
+    val deadline = System.nanoTime() + timeout.toNanos
+    def poll: IO[Option[Int]] =
+      IO.blocking {
+        Using.resource(openAdminConnection(fixture)) { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """SELECT activity.pid FROM pg_stat_activity AS activity
+                |WHERE activity.datname = current_database()
+                |  AND activity.usename = 'toolycity_app'
+                |  AND activity.state = 'active'
+                |  AND activity.wait_event_type = 'Lock'
+                |  AND ? = ANY(pg_blocking_pids(activity.pid))
+                |  AND activity.query ILIKE ?
+                |ORDER BY activity.pid LIMIT 1""".stripMargin
+            )
+          ) { statement =>
+            statement.setInt(1, blockerPid)
+            statement.setString(2, s"%$queryFragment%")
+            Using.resource(statement.executeQuery()) { result =>
+              Option.when(result.next())(result.getInt(1))
+            }
+          }
+        }
+      }.flatMap {
+        case found @ Some(_)                       => IO.pure(found)
+        case None if System.nanoTime() >= deadline => IO.pure(None)
+        case None => IO.sleep(10.millis) *> poll
+      }
+    poll
+
+  private def awaitPidBlockedBy(
+      fixture: IntegrationServices.Postgres,
+      blockedPid: Int,
+      blockerPid: Int,
+      queryFragment: String,
+      timeout: FiniteDuration
+  ): IO[Boolean] =
+    val deadline = System.nanoTime() + timeout.toNanos
+    def poll: IO[Boolean] =
+      IO.blocking {
+        Using.resource(openAdminConnection(fixture)) { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """SELECT EXISTS (
+                |  SELECT 1 FROM pg_stat_activity AS activity
+                |  WHERE activity.pid = ?
+                |    AND activity.state = 'active'
+                |    AND activity.wait_event_type = 'Lock'
+                |    AND ? = ANY(pg_blocking_pids(activity.pid))
+                |    AND activity.query ILIKE ?
+                |)""".stripMargin
+            )
+          ) { statement =>
+            statement.setInt(1, blockedPid)
+            statement.setInt(2, blockerPid)
+            statement.setString(3, s"%$queryFragment%")
+            Using.resource(statement.executeQuery()) { result =>
+              result.next() && result.getBoolean(1)
+            }
+          }
+        }
+      }.flatMap {
+        case true                                   => IO.pure(true)
+        case false if System.nanoTime() >= deadline => IO.pure(false)
+        case false => IO.sleep(10.millis) *> poll
+      }
+    poll
+
+  private def authorizationPersistenceState(
+      db: Database,
+      provider: ProviderId,
+      dataset: DatasetId,
+      namespace: SourceNamespace,
+      vehicleId: String,
+      entityId: String
+  ): IO[(Long, Long, Long, Long, Long)] =
+    val (kind, namespaceValue) = namespace match
+      case id: DatasetId           => ("dataset", id.value)
+      case id: IdentityAuthorityId => ("identity_authority", id.value)
+    db.transaction { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          """SELECT
+            |  (SELECT count(*) FROM toolycity.realtime_vehicle_observations
+            |    WHERE feed_entity_id = ?),
+            |  (SELECT count(*) FROM toolycity.realtime_latest_vehicle_state
+            |    WHERE provider_id = ? AND namespace_kind = ?
+            |      AND namespace_value = ? AND vehicle_id = ?),
+            |  (SELECT count(*) FROM toolycity.realtime_trip_instances
+            |    WHERE provider_id = ? AND dataset_id = ?),
+            |  (SELECT COALESCE(sum(realtime_consumed_rows), 0)
+            |    FROM toolycity.storage_reservation),
+            |  (SELECT count(*) FROM toolycity.realtime_vehicle_identity
+            |    WHERE provider_id = ? AND namespace_kind = ?
+            |      AND namespace_value = ? AND vehicle_id = ?)""".stripMargin
+        )
+      ) { statement =>
+        statement.setString(1, entityId)
+        statement.setString(2, provider.value)
+        statement.setString(3, kind)
+        statement.setString(4, namespaceValue)
+        statement.setString(5, vehicleId)
+        statement.setString(6, provider.value)
+        statement.setString(7, dataset.value)
+        statement.setString(8, provider.value)
+        statement.setString(9, kind)
+        statement.setString(10, namespaceValue)
+        statement.setString(11, vehicleId)
+        Using.resource(statement.executeQuery()) { result =>
+          assert(result.next())
+          (
+            result.getLong(1),
+            result.getLong(2),
+            result.getLong(3),
+            result.getLong(4),
+            result.getLong(5)
+          )
+        }
+      }
+    }
 
   private def queryLongs(
       connection: java.sql.Connection,

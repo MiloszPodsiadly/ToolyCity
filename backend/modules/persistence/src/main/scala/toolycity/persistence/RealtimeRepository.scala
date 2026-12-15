@@ -84,13 +84,25 @@ final class RealtimeRepository private (
                   estimatedBytes,
                   "realtime"
                 )
-                val scopeId = admittedScopeId(
+                val requirements =
+                  requiredIdentityRoles(records).toVector.sortBy {
+                    requirement =>
+                      val (kind, value) = namespace(requirement.namespace)
+                      (
+                        kind,
+                        value,
+                        requirement.role.toString.toLowerCase(
+                          java.util.Locale.ROOT
+                        )
+                      )
+                  }
+                val scopeId = lockAndAdmitSnapshotScope(
                   connection,
                   snapshot.scope,
                   Some(updateMode)
                 )
-                requiredIdentityRoles(records).foreach { requirement =>
-                  requireIdentityAuthorization(
+                requirements.foreach { requirement =>
+                  lockIdentityAuthorization(
                     connection,
                     snapshot.scope,
                     requirement
@@ -410,6 +422,64 @@ final class RealtimeRepository private (
       statement.setString(6, requirement.role.toString.toLowerCase)
     }(_.getLong(1)).headOption
     if admitted.isEmpty then
+      throw new RealtimePersistenceRejected(MissingAdmittedScope)
+
+  private def lockAndAdmitSnapshotScope(
+      connection: Connection,
+      scope: FeedSnapshotScope,
+      updateMode: Option[SnapshotUpdateMode]
+  ): Long =
+    val (kind, namespaceValue) = namespace(scope.identityNamespace)
+    val encodedUpdateMode = updateMode.map {
+      case SnapshotUpdateMode.Full  => "full"
+      case SnapshotUpdateMode.Delta => "delta"
+    }
+    val scopeId = query(
+      connection,
+      """SELECT toolycity.lock_realtime_snapshot_scope(
+        |  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        |)""".stripMargin
+    ) { statement =>
+      statement.setString(1, scope.datasetId.providerId.value)
+      statement.setString(2, scope.datasetId.value)
+      statement.setString(3, scope.feedId.value)
+      statement.setString(4, kind)
+      statement.setString(5, namespaceValue)
+      setOptionalString(statement, 6, scope.region.map(_.value))
+      setOptionalString(statement, 7, scope.network.map(_.value))
+      setOptionalString(statement, 8, scope.mode.map(modeCode(_)._1))
+      setOptionalString(statement, 9, scope.mode.flatMap(modeCode(_)._2))
+      setOptionalString(statement, 10, encodedUpdateMode)
+    } { result =>
+      Option.when(result.getObject(1) != null)(result.getLong(1))
+    }.headOption.flatten
+    scopeId.getOrElse(
+      throw new RealtimePersistenceRejected(MissingAdmittedScope)
+    )
+
+  private def lockIdentityAuthorization(
+      connection: Connection,
+      scope: FeedSnapshotScope,
+      requirement: IdentityRequirement
+  ): Unit =
+    val (kind, namespaceValue) = namespace(requirement.namespace)
+    val authorized = query(
+      connection,
+      """SELECT toolycity.lock_realtime_identity_authorization(
+        |  ?, ?, ?, ?, ?, ?
+        |)""".stripMargin
+    ) { statement =>
+      statement.setString(1, scope.datasetId.providerId.value)
+      statement.setString(2, scope.datasetId.value)
+      statement.setString(3, scope.feedId.value)
+      statement.setString(4, kind)
+      statement.setString(5, namespaceValue)
+      statement.setString(
+        6,
+        requirement.role.toString.toLowerCase(java.util.Locale.ROOT)
+      )
+    }(_.getBoolean(1)).headOption.getOrElse(false)
+    if !authorized then
       throw new RealtimePersistenceRejected(MissingAdmittedScope)
 
   private def requiredIdentityRoles(

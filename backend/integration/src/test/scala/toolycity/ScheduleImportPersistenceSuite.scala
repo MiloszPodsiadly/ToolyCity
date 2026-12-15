@@ -54,7 +54,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         _ = assertEquals(throughV8, 7)
         _ <- IO.blocking(insertExistingRegion(admin))
         finalMigrations <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(finalMigrations, 5)
+        _ = assertEquals(finalMigrations, 7)
         upgradedChecksum <- IO.blocking(migrationChecksum(admin, "1"))
         _ = assertEquals(upgradedChecksum, originalChecksum)
         regionPreserved <- IO.blocking(
@@ -371,6 +371,219 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                 _ = assertEquals(replayedDedup, v1.id)
               yield ()
             }
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "bounded staging cleanup reports work across eligible attempts and locks"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, request, providerId, datasetId, namespace) = scopeFixture()
+      val oldestVersion =
+        version(datasetId, "cleanup-oldest", effective, "cleanup-oldest")
+      val laterVersion =
+        version(datasetId, "cleanup-later", futureEffective, "cleanup-later")
+      val oldestAttempt = UUID.randomUUID()
+      val laterAttempt = UUID.randomUUID()
+      val cleanupNow =
+        Instant
+          .now()
+          .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+          .plusSeconds(120)
+      val completedBefore = cleanupNow.minusSeconds(1)
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          db.catalog.registerProviderMetadata(metadata) *> IO.defer {
+            val service = ScheduleImportService(
+              db.scheduleImports,
+              db.storageAdmission,
+              ScheduleImportLimits(maxTotalBytes = 3L * 1024L * 1024L * 1024L)
+            )
+            for
+              oldestImported <- service.importSchedule(
+                oldestAttempt,
+                request,
+                oldestVersion,
+                acquisition(
+                  request,
+                  oldestVersion,
+                  scheduleRecords(oldestVersion, namespace, "Oldest")
+                )
+              )
+              laterImported <- service.importSchedule(
+                laterAttempt,
+                request,
+                laterVersion,
+                acquisition(
+                  request,
+                  laterVersion,
+                  scheduleRecords(laterVersion, namespace, "Later")
+                )
+              )
+              _ = assertEquals(oldestImported, oldestVersion.id)
+              _ = assertEquals(laterImported, laterVersion.id)
+              _ <- IO.blocking {
+                val admin = fixture.database.target.dataSource(fixture.admin)
+                Using.resource(admin.getConnection()) { connection =>
+                  Using.resource(
+                    connection.prepareStatement(
+                      "UPDATE toolycity.schedule_import_attempt SET completed_at = ? WHERE attempt_id = ?"
+                    )
+                  ) { statement =>
+                    statement.setObject(
+                      1,
+                      cleanupNow
+                        .minusSeconds(30)
+                        .atZone(ZoneId.of("UTC"))
+                        .toOffsetDateTime
+                    )
+                    statement.setObject(2, oldestAttempt)
+                    assertEquals(statement.executeUpdate(), 1)
+                  }
+                  Using.resource(
+                    connection.prepareStatement(
+                      "UPDATE toolycity.schedule_import_attempt SET completed_at = ? WHERE attempt_id = ?"
+                    )
+                  ) { statement =>
+                    statement.setObject(
+                      1,
+                      cleanupNow
+                        .minusSeconds(20)
+                        .atZone(ZoneId.of("UTC"))
+                        .toOffsetDateTime
+                    )
+                    statement.setObject(2, laterAttempt)
+                    assertEquals(statement.executeUpdate(), 1)
+                  }
+
+                  val stagingTables = Vector(
+                    "schedule_import_staged_calendar_weekly",
+                    "schedule_import_staged_calendar_exception",
+                    "schedule_import_staged_shape_point",
+                    "schedule_import_staged_stop_time",
+                    "schedule_import_staged_frequency",
+                    "schedule_import_staged_route",
+                    "schedule_import_staged_stop",
+                    "schedule_import_staged_trip",
+                    "schedule_import_staged_operator",
+                    "schedule_import_staged_stop_area",
+                    "schedule_import_staged_calendar",
+                    "schedule_import_staged_shape",
+                    "schedule_import_record_identity",
+                    "schedule_import_materialization"
+                  )
+                  stagingTables.foreach { table =>
+                    Using.resource(
+                      connection.prepareStatement(
+                        s"DELETE FROM toolycity.$table WHERE attempt_id = ?"
+                      )
+                    ) { statement =>
+                      statement.setObject(1, oldestAttempt)
+                      statement.executeUpdate()
+                    }
+                  }
+                  Using.resource(
+                    connection.prepareStatement(
+                      "DELETE FROM toolycity.schedule_import_staged_agency WHERE attempt_id = ? AND row_id NOT IN (SELECT row_id FROM toolycity.schedule_import_staged_agency WHERE attempt_id = ? ORDER BY row_id LIMIT 1)"
+                    )
+                  ) { statement =>
+                    statement.setObject(1, oldestAttempt)
+                    statement.setObject(2, oldestAttempt)
+                    statement.executeUpdate()
+                  }
+                }
+              }
+              oldestInitiallyHadRows <- IO.blocking(
+                hasCompletedStagingRows(fixture, oldestAttempt)
+              )
+              laterInitiallyHadRows <- IO.blocking(
+                hasCompletedStagingRows(fixture, laterAttempt)
+              )
+              _ = assert(oldestInitiallyHadRows && laterInitiallyHadRows)
+              firstBatch <- IO.blocking(
+                runCompletedStagingBatch(
+                  fixture,
+                  cleanupNow,
+                  completedBefore,
+                  1
+                )
+              )
+              _ = assertEquals(firstBatch, (1, true))
+              oldestAfterFirst <- IO.blocking(
+                hasCompletedStagingRows(fixture, oldestAttempt)
+              )
+              laterAfterFirst <- IO.blocking(
+                hasCompletedStagingRows(fixture, laterAttempt)
+              )
+              _ = assert(!oldestAfterFirst)
+              _ = assert(laterAfterFirst)
+              repositoryReportsLockedWork <- Resource
+                .make(IO.blocking(lockScheduleAttempt(fixture, laterAttempt))) {
+                  connection =>
+                    IO.blocking {
+                      connection.rollback()
+                      connection.close()
+                    }
+                }
+                .use { _ =>
+                  db.retention
+                    .cleanup(
+                      RetentionPolicy(
+                        completedStagingAge = 1.second,
+                        batchRows = 1
+                      ),
+                      cleanupNow
+                    )
+                    .map(_.workRemains)
+                }
+              _ = assert(repositoryReportsLockedWork)
+              boundedResults <- cats
+                .Monad[IO]
+                .tailRecM(
+                  Vector.empty[(Int, Boolean)]
+                ) { results =>
+                  IO.blocking(
+                    runCompletedStagingBatch(
+                      fixture,
+                      cleanupNow,
+                      completedBefore,
+                      1
+                    )
+                  ).map { batch =>
+                    val next = results :+ batch
+                    if batch._2 then
+                      if next.size >= 500 then
+                        throw new IllegalStateException(
+                          "completed staging cleanup exceeded its bounded test passes"
+                        )
+                      Left(next)
+                    else Right(next)
+                  }
+                }
+              _ = assert(boundedResults.nonEmpty)
+              _ = assert(boundedResults.dropRight(1).forall(_._2))
+              _ = assertEquals(boundedResults.last._2, false)
+              _ = assertEquals(boundedResults.last._1, 1)
+              laterAfterCleanup <- IO.blocking(
+                hasCompletedStagingRows(fixture, laterAttempt)
+              )
+              retainedOldestTrip <- db.schedules.findTrip(
+                oldestVersion.id,
+                tripId(namespace)
+              )
+              retainedLaterTrip <- db.schedules.findTrip(
+                laterVersion.id,
+                tripId(namespace)
+              )
+              _ = assert(!laterAfterCleanup)
+              _ = assert(retainedOldestTrip.nonEmpty)
+              _ = assert(retainedLaterTrip.nonEmpty)
+            yield ()
+          }
         }
       yield ()
     }
@@ -1884,6 +2097,77 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         result.getLong(1)
       }
     }
+
+  private def runCompletedStagingBatch(
+      fixture: IntegrationServices.Postgres,
+      now: Instant,
+      completedBefore: Instant,
+      limit: Int
+  ): (Int, Boolean) =
+    val admin = fixture.database.target.dataSource(fixture.admin)
+    Using.resource(admin.getConnection()) { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          "SELECT rows_deleted, work_remains FROM toolycity.cleanup_completed_schedule_staging_batch(?, ?, ?)"
+        )
+      ) { statement =>
+        statement.setObject(1, now.atZone(ZoneId.of("UTC")).toOffsetDateTime)
+        statement.setObject(
+          2,
+          completedBefore.atZone(ZoneId.of("UTC")).toOffsetDateTime
+        )
+        statement.setInt(3, limit)
+        Using.resource(statement.executeQuery()) { result =>
+          assert(result.next())
+          (result.getInt(1), result.getBoolean(2))
+        }
+      }
+    }
+
+  private def hasCompletedStagingRows(
+      fixture: IntegrationServices.Postgres,
+      attemptId: UUID
+  ): Boolean =
+    val admin = fixture.database.target.dataSource(fixture.admin)
+    Using.resource(admin.getConnection()) { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          "SELECT toolycity.completed_schedule_staging_has_rows(?)"
+        )
+      ) { statement =>
+        statement.setObject(1, attemptId)
+        Using.resource(statement.executeQuery()) { result =>
+          assert(result.next())
+          result.getBoolean(1)
+        }
+      }
+    }
+
+  private def lockScheduleAttempt(
+      fixture: IntegrationServices.Postgres,
+      attemptId: UUID
+  ): Connection =
+    val admin = fixture.database.target.dataSource(fixture.admin)
+    val connection = admin.getConnection()
+    connection.setAutoCommit(false)
+    try
+      Using.resource(
+        connection.prepareStatement(
+          "SELECT attempt_id FROM toolycity.schedule_import_attempt WHERE attempt_id = ? FOR UPDATE"
+        )
+      ) { statement =>
+        statement.setObject(1, attemptId)
+        Using.resource(statement.executeQuery()) { result =>
+          if !result.next() then
+            throw new IllegalStateException("test schedule attempt was missing")
+        }
+      }
+      connection
+    catch
+      case error =>
+        try connection.close()
+        catch case closeError => error.addSuppressed(closeError)
+        throw error
 
   private def readShapeGeometry(
       connection: Connection,

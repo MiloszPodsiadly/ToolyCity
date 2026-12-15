@@ -146,7 +146,9 @@ lazy val root = (project in file("."))
           "db/migration/V9__persistence_admission_hardening.sql",
           "db/migration/V10__storage_growth_coverage.sql",
           "db/migration/V12__persistent_storage_identity.sql",
-          "db/migration/V13__retention_progress_and_validation_staging.sql"
+          "db/migration/V13__retention_progress_and_validation_staging.sql",
+          "db/migration/V14__completed_staging_global_progress.sql",
+          "db/migration/V15__atomic_realtime_authorization.sql"
         )
       )
       requireEntries(domainJar, Set("toolycity/domain/ProviderMetadata.class"))

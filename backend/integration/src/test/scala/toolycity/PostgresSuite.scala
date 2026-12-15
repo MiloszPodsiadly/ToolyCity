@@ -4,6 +4,8 @@ import cats.effect.{IO, Resource}
 import java.sql.Connection
 import javax.sql.DataSource
 import munit.CatsEffectSuite
+import org.flywaydb.core.Flyway
+import org.flywaydb.core.api.MigrationVersion
 import scala.concurrent.duration.*
 import scala.util.Using
 import toolycity.persistence.{
@@ -49,7 +51,7 @@ class PostgresSuite extends CatsEffectSuite:
             _ <- executeAsAdmin(admin, "CREATE EXTENSION postgis")
             first <- IntegrationServices.migrate(fixture)
             second <- IntegrationServices.migrate(fixture)
-            _ = assertEquals((first, second), (13, 0))
+            _ = assertEquals((first, second), (15, 0))
             after <- database.ready
             _ = assertEquals(after, true)
             _ <- Database
@@ -83,6 +85,35 @@ class PostgresSuite extends CatsEffectSuite:
         }
     }
   }
+
+  test("Flyway applies additive fixes cleanly to an existing V13 database") {
+    IntegrationServices.postgres.use { fixture =>
+      for
+        throughV13 <- IO.blocking(
+          migrateToV13(fixture.database.target, fixture.migrator)
+        )
+        _ = assertEquals(throughV13, 13)
+        afterV13 <- IntegrationServices.migrate(fixture)
+        _ = assertEquals(afterV13, 2)
+        ready <- Database.resource(fixture.database).use(_.ready)
+        _ = assert(ready)
+      yield ()
+    }
+  }
+
+  private def migrateToV13(
+      target: DatabaseTarget,
+      credentials: DatabaseCredentials
+  ): Int =
+    val configuration = Flyway
+      .configure()
+      .dataSource(target.dataSource(credentials))
+      .defaultSchema(DatabaseContract.schemaName)
+      .createSchemas(false)
+      .cleanDisabled(true)
+      .validateOnMigrate(true)
+    configuration.target(MigrationVersion.fromVersion("13"))
+    configuration.load().migrate().migrationsExecuted
 
   private def transactionFixture(admin: DataSource): Resource[IO, Unit] =
     def sql(command: String): IO[Unit] =
