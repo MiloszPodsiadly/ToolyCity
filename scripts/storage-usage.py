@@ -1138,28 +1138,47 @@ def publish_snapshot(path, result):
     if len(payload) > MAX_SNAPSHOT_BYTES:
         raise InvalidMeasurement("storage snapshot exceeds the supported size")
     path = Path(path)
+    stage = "prepare directory"
+    temporary_name = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            os.chmod(path.parent, 0o755)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        stage = "inspect destination permissions"
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            mode = 0o644
+        if os.name != "nt" and mode & stat.S_IWOTH:
+            raise InvalidMeasurement(
+                "storage snapshot destination is world-writable"
+            )
+        stage = "create temporary snapshot"
         with tempfile.NamedTemporaryFile(
             mode="wb", prefix=".measurement-", suffix=".tmp",
             dir=path.parent, delete=False,
         ) as temporary:
             temporary_name = temporary.name
             if hasattr(os, "fchmod"):
-                os.fchmod(temporary.fileno(), 0o644)
+                os.fchmod(temporary.fileno(), mode)
+            else:
+                os.chmod(temporary.name, mode)
+            stage = "write and sync snapshot"
             temporary.write(payload)
             temporary.flush()
             os.fsync(temporary.fileno())
+        stage = "replace snapshot"
         os.replace(temporary_name, path)
+    except InvalidMeasurement:
+        raise
     except OSError as error:
         try:
-            if "temporary_name" in locals():
+            if temporary_name is not None:
                 os.unlink(temporary_name)
         except OSError:
             pass
-        raise SourceUnavailable("storage snapshot could not be published") from error
+        errno = error.errno if error.errno is not None else "unknown"
+        raise SourceUnavailable(
+            f"storage snapshot publication failed at {stage} (errno={errno})"
+        ) from None
 
 
 def mark_inventory_changed(result, reason):
@@ -1195,14 +1214,20 @@ def snapshot_inventory(compose, project):
 
 
 def collect_snapshot(args):
+    def repository_path(path):
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            candidate = ROOT / candidate
+        return candidate.resolve()
+
     compose = [
         "docker", "compose",
         "--file", str(ROOT / "compose.yaml"),
-        "--env-file", "infrastructure/docker/images.env",
-        "--env-file", str(args.env_file.resolve()),
+        "--env-file", str(ROOT / "infrastructure/docker/images.env"),
+        "--env-file", str(repository_path(args.env_file)),
     ]
     for override in getattr(args, "compose_override", []):
-        compose += ["--file", str(override.resolve())]
+        compose += ["--file", str(repository_path(override))]
     if args.project_name:
         compose += ["--project-name", args.project_name]
 
@@ -1353,7 +1378,7 @@ def collect_snapshot(args):
         if args.classify:
             image_id = resolve_backend_image(compose, config, project, by_service)
             result["classification"] = classify_with_image(image_id, result)
-        publish_snapshot(args.output, result)
+        publish_snapshot(repository_path(args.output), result)
     except InvalidMeasurement as error:
         raise InvalidMeasurement(str(error)) from None
     except SourceUnavailable as error:

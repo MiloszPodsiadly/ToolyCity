@@ -329,11 +329,40 @@ class StorageMeasurementTests(unittest.TestCase):
             output = Path(directory) / "measurement.json"
             storage_usage.publish_snapshot(output, {"schema": storage_usage.SCHEMA})
             self.assertIn(storage_usage.SCHEMA, output.read_text())
+            if storage_usage.os.name != "nt":
+                self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o644)
+                output.chmod(0o640)
+                storage_usage.publish_snapshot(
+                    output, {"schema": storage_usage.SCHEMA}
+                )
+                self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o640)
             self.assertEqual(list(Path(directory).glob(".measurement-*.tmp")), [])
             with self.assertRaises(storage_usage.InvalidMeasurement):
                 storage_usage.publish_snapshot(
                     output, {"payload": "x" * storage_usage.MAX_SNAPSHOT_BYTES}
                 )
+
+    def test_snapshot_publication_failure_preserves_existing_file_and_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "measurement.json"
+            output.write_text('{"previous":true}\n')
+            if storage_usage.os.name != "nt":
+                output.chmod(0o640)
+            with patch.object(
+                storage_usage.os,
+                "replace",
+                side_effect=OSError(13, "permission denied"),
+            ):
+                with self.assertRaises(storage_usage.SourceUnavailable) as error:
+                    storage_usage.publish_snapshot(
+                        output, {"schema": storage_usage.SCHEMA}
+                    )
+
+            self.assertIn("replace snapshot (errno=13)", str(error.exception))
+            self.assertEqual(output.read_text(), '{"previous":true}\n')
+            if storage_usage.os.name != "nt":
+                self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o640)
+            self.assertEqual(list(Path(directory).glob(".measurement-*.tmp")), [])
 
     def test_one_shot_mode_remains_the_default(self):
         with patch.object(storage_usage, "collect_once") as collect:

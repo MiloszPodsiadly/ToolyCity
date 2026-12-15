@@ -76,9 +76,17 @@ jobs:
           set -euo pipefail
           project="toolycity-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           env_file="$RUNNER_TEMP/${project}.env"
+          storage_dir="$RUNNER_TEMP/${project}-storage"
+          measurement_path="$storage_dir/measurement.json"
+          install -d -m 0755 "$storage_dir"
+          test "$(stat -c '%u' "$storage_dir")" = "$(id -u)"
+          test -w "$storage_dir" && test -x "$storage_dir"
+          printf 'Isolated evidence directory owner/mode: %s\n' "$(stat -c '%u:%g %a' "$storage_dir")"
           printf 'TOOLYCITY_CI_PROJECT=%s\n' "$project" >> "$GITHUB_ENV"
           printf 'TOOLYCITY_CI_ENV_FILE=%s\n' "$env_file" >> "$GITHUB_ENV"
-          printf 'TOOLYCITY_DB_NAME=toolycity\nTOOLYCITY_HTTP_PORT=8080\nTOOLYCITY_TEST_STORAGE_PATH=%s/.local/storage\n' "$GITHUB_WORKSPACE" > "$env_file"
+          printf 'TOOLYCITY_CI_STORAGE_DIR=%s\n' "$storage_dir" >> "$GITHUB_ENV"
+          printf 'TOOLYCITY_CI_MEASUREMENT_PATH=%s\n' "$measurement_path" >> "$GITHUB_ENV"
+          printf 'TOOLYCITY_DB_NAME=toolycity\nTOOLYCITY_HTTP_PORT=8080\nTOOLYCITY_TEST_STORAGE_PATH=%s\n' "$storage_dir" > "$env_file"
           for name in TOOLYCITY_POSTGRES_ADMIN_PASSWORD TOOLYCITY_MIGRATION_PASSWORD TOOLYCITY_DB_PASSWORD TOOLYCITY_REDIS_PASSWORD; do
             value="$(openssl rand -hex 32)"
             printf '::add-mask::%s\n' "$value"
@@ -90,10 +98,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          compose=(docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file infrastructure/docker/images.env --env-file "$TOOLYCITY_CI_ENV_FILE" --file compose.yaml --file backend/integration/compose.storage-test.yaml)
+          compose=(docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file "$GITHUB_WORKSPACE/infrastructure/docker/images.env" --env-file "$TOOLYCITY_CI_ENV_FILE" --file "$GITHUB_WORKSPACE/compose.yaml" --file "$GITHUB_WORKSPACE/backend/integration/compose.storage-test.yaml")
           "${compose[@]}" config --quiet
           "${compose[@]}" pull postgres kafka redis
-          source infrastructure/docker/images.env
+          source "$GITHUB_WORKSPACE/infrastructure/docker/images.env"
           docker pull "$JAVA_BUILDER_IMAGE"
           docker pull "$JAVA_RUNTIME_IMAGE"
           for image in "$POSTGIS_IMAGE" "$KAFKA_IMAGE" "$REDIS_IMAGE" "$JAVA_BUILDER_IMAGE" "$JAVA_RUNTIME_IMAGE"; do
@@ -120,7 +128,9 @@ jobs:
               db/migration/V1__grant_foundation_access.sql \
               db/migration/V11__bounded_retention_cleanup.sql \
               db/migration/V12__persistent_storage_identity.sql \
-              db/migration/V13__retention_progress_and_validation_staging.sql; do
+              db/migration/V13__retention_progress_and_validation_staging.sql \
+              db/migration/V14__completed_staging_global_progress.sql \
+              db/migration/V15__atomic_realtime_authorization.sql; do
               matches=0
               for archive in "$artifact_dir"/*.jar; do
                 if jar tf "$archive" | grep -Fxq "$entry"; then
@@ -193,18 +203,27 @@ jobs:
           fi
           test "$ready" = "true"
           test "$(docker inspect --format '{{.State.Health.Status}}' "$backend_id")" = "healthy"
-          python3 scripts/storage-usage.py \
+          python3 "$GITHUB_WORKSPACE/scripts/storage-usage.py" \
             --project-name "$TOOLYCITY_CI_PROJECT" \
             --env-file "$TOOLYCITY_CI_ENV_FILE" \
-            --compose-override backend/integration/compose.storage-test.yaml \
-            --output .local/storage/measurement.json
+            --compose-override "$GITHUB_WORKSPACE/backend/integration/compose.storage-test.yaml" \
+            --output "$TOOLYCITY_CI_MEASUREMENT_PATH"
+          test "$(stat -c '%u' "$TOOLYCITY_CI_STORAGE_DIR")" = "$(id -u)"
+          test "$(stat -c '%a' "$TOOLYCITY_CI_STORAGE_DIR")" = "755"
+          host_snapshot_sha="$(sha256sum "$TOOLYCITY_CI_MEASUREMENT_PATH" | cut -d' ' -f1)"
+          backend_snapshot_sha="$(docker exec --user 10001:10001 "$backend_id" cat /run/toolycity/storage/measurement.json | sha256sum | cut -d' ' -f1)"
+          test "$host_snapshot_sha" = "$backend_snapshot_sha"
           port_mapping="$("${compose[@]}" port postgres 5432)"
+          set -a
           source "$TOOLYCITY_CI_ENV_FILE"
+          set +a
           export TOOLYCITY_DB_HOST=127.0.0.1
           export TOOLYCITY_DB_PORT="${port_mapping##*:}"
           export TOOLYCITY_STORAGE_PROJECT_NAME="$TOOLYCITY_CI_PROJECT"
-          export TOOLYCITY_STORAGE_MEASUREMENT_PATH="$PWD/.local/storage/measurement.json"
-          sbt "integration/Test/runMain toolycity.CollectorAdmissionVerification"
+          export TOOLYCITY_STORAGE_ENV_FILE="$TOOLYCITY_CI_ENV_FILE"
+          export TOOLYCITY_STORAGE_MEASUREMENT_PATH="$TOOLYCITY_CI_MEASUREMENT_PATH"
+          export TOOLYCITY_REPOSITORY_ROOT="$GITHUB_WORKSPACE"
+          (cd "$GITHUB_WORKSPACE/backend" && sbt "integration/Test/runMain toolycity.CollectorAdmissionVerification")
           curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/health/live > /dev/null
           metrics="$(curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/metrics)"
           for dependency in postgres kafka redis; do
@@ -217,7 +236,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -n "${TOOLYCITY_CI_ENV_FILE:-}" && -n "${TOOLYCITY_CI_PROJECT:-}" && -f "$TOOLYCITY_CI_ENV_FILE" ]]; then
-            docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file infrastructure/docker/images.env --env-file "$TOOLYCITY_CI_ENV_FILE" ps --all
+            docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file "$GITHUB_WORKSPACE/infrastructure/docker/images.env" --env-file "$TOOLYCITY_CI_ENV_FILE" --file "$GITHUB_WORKSPACE/compose.yaml" --file "$GITHUB_WORKSPACE/backend/integration/compose.storage-test.yaml" ps --all
           fi
       - name: Clean up isolated Compose project
         if: always() && matrix.job.id == 'integration'
@@ -225,14 +244,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          down_status=0
           if [[ -n "${TOOLYCITY_CI_ENV_FILE:-}" && -n "${TOOLYCITY_CI_PROJECT:-}" && -f "$TOOLYCITY_CI_ENV_FILE" ]]; then
             set +e
-            docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file infrastructure/docker/images.env --env-file "$TOOLYCITY_CI_ENV_FILE" down --volumes --remove-orphans
+            docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file "$GITHUB_WORKSPACE/infrastructure/docker/images.env" --env-file "$TOOLYCITY_CI_ENV_FILE" --file "$GITHUB_WORKSPACE/compose.yaml" --file "$GITHUB_WORKSPACE/backend/integration/compose.storage-test.yaml" down --volumes --remove-orphans
             down_status=$?
             rm -f -- "$TOOLYCITY_CI_ENV_FILE"
             remove_status=$?
-            if [[ "$down_status" -ne 0 ]]; then
-              exit "$down_status"
-            fi
+          else
+            remove_status=0
+          fi
+          storage_status=0
+          if [[ -n "${TOOLYCITY_CI_STORAGE_DIR:-}" && -n "${TOOLYCITY_CI_PROJECT:-}" && "$TOOLYCITY_CI_STORAGE_DIR" == "$RUNNER_TEMP/$TOOLYCITY_CI_PROJECT-storage" ]]; then
+            rm -rf -- "$TOOLYCITY_CI_STORAGE_DIR" || storage_status=$?
+          fi
+          if [[ "$down_status" -ne 0 ]]; then
+            exit "$down_status"
+          elif [[ "$remove_status" -ne 0 ]]; then
             exit "$remove_status"
+          else
+            exit "$storage_status"
           fi

@@ -111,8 +111,11 @@ object CollectorAdmissionVerification extends IOApp.Simple:
     sys.env
       .get("TOOLYCITY_STORAGE_MEASUREMENT_PATH")
       .map(Paths.get(_))
+      .filter(_.isAbsolute)
       .toRight(
-        new IllegalStateException("storage measurement path is not configured")
+        new IllegalStateException(
+          "absolute storage measurement path is not configured"
+        )
       )
 
   private def storageIdentityState(
@@ -151,9 +154,17 @@ object CollectorAdmissionVerification extends IOApp.Simple:
     }
 
   private def runProductionCollector: IO[Unit] = IO.blocking {
+    val root = Paths.get(requiredEnvironment("TOOLYCITY_REPOSITORY_ROOT"))
+    if !root.isAbsolute then
+      throw new IllegalStateException("repository root must be absolute")
     val project = requiredEnvironment("TOOLYCITY_STORAGE_PROJECT_NAME")
     val envFile = requiredEnvironment("TOOLYCITY_STORAGE_ENV_FILE")
     val output = requiredEnvironment("TOOLYCITY_STORAGE_MEASUREMENT_PATH")
+    val overrideFile =
+      root.resolve("backend/integration/compose.storage-test.yaml")
+    val script = root.resolve("scripts/storage-usage.py")
+    if !Paths.get(envFile).isAbsolute || !Paths.get(output).isAbsolute then
+      throw new IllegalStateException("collector paths must be absolute")
     val python = sys.env.getOrElse(
       "TOOLYCITY_STORAGE_PYTHON",
       if System.getProperty("os.name").toLowerCase.contains("win") then "python"
@@ -161,18 +172,18 @@ object CollectorAdmissionVerification extends IOApp.Simple:
     )
     val command = List(
       python,
-      "scripts/storage-usage.py",
+      script.toString,
       "--project-name",
       project,
       "--env-file",
       envFile,
       "--compose-override",
-      "backend/integration/compose.storage-test.yaml",
+      overrideFile.toString,
       "--output",
       output
     )
     val process = new ProcessBuilder(command*)
-      .directory(Paths.get("").toAbsolutePath.toFile)
+      .directory(root.toFile)
       .redirectOutput(ProcessBuilder.Redirect.DISCARD)
       .redirectError(ProcessBuilder.Redirect.DISCARD)
       .start()

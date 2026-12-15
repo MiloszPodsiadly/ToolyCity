@@ -46,7 +46,7 @@ To refresh in the foreground every three minutes, stop it with Ctrl+C:
 python scripts/storage-usage.py --watch --interval-seconds 180
 ```
 
-Each scan is bounded to 120 seconds. Failed or incomplete scans do not replace the last accepted snapshot; storage-growing operations remain closed when evidence is missing, stale or partial. The collector needs the host account to inspect this Compose project and its storage paths through Docker. It does not grant extra permissions to the backend.
+Each scan is bounded to 120 seconds. A successfully collected partial or invalid result may atomically replace the snapshot, but it cannot admit storage-growing operations. If publication fails or no trustworthy result can be produced, the existing file is not refreshed and expires normally. The collector needs the host account to inspect this Compose project and its storage paths through Docker. It does not grant extra permissions to the backend.
 
 The 50 GB ceiling is a design limit with a 30 GB normal target: 16 GB for PostgreSQL, 8 GB for Kafka, 2 GB for Redis, 4 GB for logs and monitoring, and 20 GB reserved for WAL, staging and overhead. These allocations and service retention settings do not enforce a project-wide disk quota. On Windows with Docker Desktop, per-project physical quota enforcement and complete allocation coverage are **NOT VERIFIED**; Docker's shared virtual disk is not a ToolyCity quota. A physical quota test is not run on this host. The 50 GB acceptance gate remains open until a bounded test succeeds on a supported isolated filesystem.
 
