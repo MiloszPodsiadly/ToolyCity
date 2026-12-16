@@ -1,6 +1,7 @@
 package toolycity.provider
 
 import fs2.Stream
+import java.time.ZoneId
 import toolycity.domain.*
 
 sealed trait ScheduleRecord
@@ -21,6 +22,7 @@ final class ScheduleRequest private (
   def providerId: ProviderId = sourceScope.providerId
   def feedId: FeedId = sourceScope.feedId
   def datasetId: DatasetId = sourceScope.datasetId
+  def datasetTimeZone: Option[ZoneId] = sourceScope.datasetTimeZone
   def identityNamespace: SourceNamespace = sourceScope.identityNamespace
   def purpose: AdmissionPurpose = sourceScope.purpose
 

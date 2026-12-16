@@ -3,12 +3,15 @@ package toolycity
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
+import com.google.transit.realtime.GtfsRealtime
 import java.io.{ByteArrayOutputStream, DataOutputStream}
 import java.sql.{Connection, PreparedStatement}
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.{DayOfWeek, Instant, LocalDate, ZoneId}
 import java.util.UUID
+import java.util.zip.{ZipEntry, ZipOutputStream}
+import scala.jdk.CollectionConverters.*
 import javax.sql.DataSource
 import munit.CatsEffectSuite
 import org.flywaydb.core.Flyway
@@ -17,6 +20,7 @@ import org.http4s.implicits.*
 import scala.concurrent.duration.*
 import scala.util.Using
 import toolycity.domain.*
+import toolycity.gtfs.*
 import toolycity.persistence.*
 import toolycity.provider.*
 
@@ -270,7 +274,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                 ).parSequence
                 _ = assert(
                   concurrentImports.forall(_.isRight),
-                  concurrentImports.flatMap(_.left.toOption.map(_.toString))
+                  concurrentImports.flatMap(_.swap.toOption.map(_.toString))
                 )
                 _ = assertEquals(first, v1.id)
                 _ <- IO.blocking {
@@ -593,7 +597,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
     "controlled-validation imports cannot be activated, read, or deduplicated into production"
   ) {
     IntegrationServices.postgres.use { fixture =>
-      val (metadata, request, _, datasetId, namespace) = scopeFixture()
+      val (metadata, request, providerId, datasetId, namespace) = scopeFixture()
       val validationRequest = right(
         ScheduleRequest.from(
           metadata,
@@ -1596,6 +1600,342 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
     }
   }
 
+  test(
+    "GTFS archive imports by content identity and activates only explicitly"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, request, providerId, datasetId, namespace) = scopeFixture()
+      val attemptId = UUID.randomUUID()
+      val receivedAt = Instant.parse("2026-02-01T10:00:00Z")
+      val originalBytes = gtfsArchive("Original agency")
+      val revisedBytes = gtfsArchive("Revised agency")
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          db.catalog.registerProviderMetadata(metadata) *>
+            IO.defer {
+              val importService = ScheduleImportService(
+                db.scheduleImports,
+                db.storageAdmission,
+                ScheduleImportLimits(maxTotalBytes = 3L * 1024L * 1024L * 1024L)
+              )
+              GtfsScheduleImportService
+                .resource(
+                  importService,
+                  db.schedules
+                )
+                .use { gtfsService =>
+                  for {
+                    first <- gtfsService.importSchedule(
+                      attemptId,
+                      gtfsInput(request, originalBytes),
+                      receivedAt
+                    )
+                    activeBefore <- gtfsService.activeVersion(
+                      datasetId,
+                      activationDate
+                    )
+                    _ = assertEquals(activeBefore, None)
+                    storedVersion <- db.schedules.findVersion(first)
+                    _ = assertEquals(
+                      storedVersion.flatMap(_.sourceVersionLabel),
+                      Some("same-source-label")
+                    )
+                    _ = assertEquals(
+                      storedVersion.flatMap(_.retrievedAt),
+                      Some(receivedAt)
+                    )
+                    agency <- db.schedules.findAgency(
+                      first,
+                      right(AgencyId.from(namespace, "agency"))
+                    )
+                    route <- db.schedules.findRoute(
+                      first,
+                      right(RouteId.from(namespace, "route"))
+                    )
+                    tramRoute <- db.schedules.findRoute(
+                      first,
+                      right(RouteId.from(namespace, "tram-route"))
+                    )
+                    stop <- db.schedules.findStop(
+                      first,
+                      right(StopId.from(namespace, "stop-a"))
+                    )
+                    station <- db.schedules.findStopArea(
+                      first,
+                      right(StopAreaId.from(namespace, "station"))
+                    )
+                    weekdayCalendar <- db.schedules.findCalendar(
+                      first,
+                      right(ServiceId.from(namespace, "weekday"))
+                    )
+                    exceptionCalendar <- db.schedules.findCalendar(
+                      first,
+                      right(ServiceId.from(namespace, "special"))
+                    )
+                    shape <- db.schedules.findShape(
+                      first,
+                      right(ShapeId.from(namespace, "shape"))
+                    )
+                    tramShape <- db.schedules.findShape(
+                      first,
+                      right(ShapeId.from(namespace, "tram-shape"))
+                    )
+                    trip <- db.schedules.findTrip(
+                      first,
+                      right(TripId.from(namespace, "trip"))
+                    )
+                    tramTrip <- db.schedules.findTrip(
+                      first,
+                      right(TripId.from(namespace, "tram-trip"))
+                    )
+                    _ = assert(
+                      agency.nonEmpty && route.nonEmpty && tramRoute.nonEmpty
+                    )
+                    _ = assert(stop.nonEmpty && station.nonEmpty)
+                    _ = assert(
+                      weekdayCalendar.nonEmpty && exceptionCalendar.nonEmpty &&
+                        shape.nonEmpty && tramShape.nonEmpty && trip.nonEmpty &&
+                        tramTrip.nonEmpty
+                    )
+                    _ = assertEquals(route.get.mode, TransportMode.Bus)
+                    _ = assertEquals(tramRoute.get.mode, TransportMode.Tram)
+                    _ = assertEquals(
+                      stop.get.parentAreaId.map(_.value),
+                      Some("station")
+                    )
+                    _ = assert(
+                      weekdayCalendar.get.runsOn(
+                        right(ServiceDate.from(LocalDate.parse("2026-06-15")))
+                      )
+                    )
+                    _ = assert(
+                      exceptionCalendar.get.runsOn(
+                        right(ServiceDate.from(LocalDate.parse("2026-06-14")))
+                      )
+                    )
+                    _ = assert(
+                      !exceptionCalendar.get.runsOn(
+                        right(ServiceDate.from(LocalDate.parse("2026-06-15")))
+                      )
+                    )
+                    _ = assertEquals(trip.get.frequencyWindows.size, 1)
+                    _ = assertEquals(
+                      trip.get.frequencyWindows.head.semantics,
+                      FrequencySemantics.ExactHeadwaySchedule
+                    )
+                    _ = assertEquals(
+                      trip.get.stopTimes.map(_.stopId.value),
+                      Vector("stop-a", "stop-b", "stop-a")
+                    )
+                    _ = assertEquals(
+                      tramTrip.get.frequencyWindows.head.semantics,
+                      FrequencySemantics.HeadwayBased
+                    )
+                    _ = assertEquals(
+                      tramTrip.get.stopTimes(1).arrival.map(_.seconds),
+                      Some(87000L)
+                    )
+                    retry <- gtfsService.importSchedule(
+                      UUID.randomUUID(),
+                      gtfsInput(request, originalBytes),
+                      receivedAt.plusSeconds(60)
+                    )
+                    _ = assertEquals(retry, first)
+                    revised <- gtfsService.importSchedule(
+                      UUID.randomUUID(),
+                      gtfsInput(request, revisedBytes),
+                      receivedAt.plusSeconds(120)
+                    )
+                    _ = assertNotEquals(revised, first)
+                    activeAfterRevision <- gtfsService.activeVersion(
+                      datasetId,
+                      activationDate
+                    )
+                    _ = assertEquals(activeAfterRevision, None)
+                    _ <- gtfsService.activate(first, activationDate)
+                    active <- gtfsService.activeVersion(
+                      datasetId,
+                      activationDate
+                    )
+                    _ = assertEquals(active, Some(first))
+                    realtimeFeedId = right(
+                      FeedId.from(providerId, "trip-updates")
+                    )
+                    realtimeScope <- IO.fromEither(
+                      RealtimeFeedScope
+                        .from(
+                          metadata,
+                          realtimeFeedId,
+                          datasetId,
+                          realtimeIdentityNamespace(providerId),
+                          TransitCapability.TripUpdates,
+                          purpose = AdmissionPurpose.ControlledValidation
+                        )
+                        .left
+                        .map(error => new IllegalStateException(error.toString))
+                    )
+                    realtimeReceivedAt = Instant.parse("2026-06-15T08:30:00Z")
+                    realtimeRequest <- IO.fromEither(
+                      TripUpdatesRequest
+                        .from(realtimeScope, realtimeReceivedAt)
+                        .left
+                        .map(error => new IllegalStateException(error.toString))
+                    )
+                    realtimeInput <- IO.fromEither(
+                      GtfsRealtimeInput
+                        .from(
+                          realtimeRequest,
+                          Resource.pure(
+                            Stream.emits[IO, Byte](
+                              realtimeTripUpdateBytes.toVector
+                            )
+                          )
+                        )
+                        .left
+                        .map(error => new IllegalStateException(error.toString))
+                    )
+                    parsedRealtime <- GtfsRealtimeParser.parse(realtimeInput)
+                    rawSnapshot <- IO.fromEither(
+                      parsedRealtime.left
+                        .map(error =>
+                          new IllegalStateException(error.diagnostic.toString)
+                        )
+                        .flatMap {
+                          case GtfsRealtimeSnapshot.TripUpdates(snapshot) =>
+                            Right(snapshot)
+                          case _ =>
+                            Left(
+                              new IllegalStateException(
+                                "unexpected realtime capability"
+                              )
+                            )
+                        }
+                    )
+                    realtimeResolver <- IO.fromEither(
+                      GtfsRealtimeScheduleResolution(
+                        importService,
+                        db.schedules
+                      ).left
+                        .map(error => new IllegalStateException(error.toString))
+                    )
+                    resolvedRealtime <- realtimeResolver.tripUpdates(
+                      rawSnapshot
+                    )
+                    resolvedSnapshot <- IO.fromEither(
+                      resolvedRealtime.left
+                        .map(error => new IllegalStateException(error.toString))
+                    )
+                    rawRecord = rawSnapshot.result
+                      .asInstanceOf[AdmittedFeedSnapshotResult.Records[
+                        TripUpdate
+                      ]]
+                      .upserts
+                      .head
+                    resolvedRecord = resolvedSnapshot.result
+                      .asInstanceOf[AdmittedFeedSnapshotResult.Records[
+                        TripUpdate
+                      ]]
+                      .upserts
+                      .head
+                    reference = resolvedRecord.value.tripReference.get
+                    _ = assert(
+                      reference.status
+                        .isInstanceOf[TripReferenceStatus.Resolved]
+                    )
+                    _ = assertEquals(
+                      reference.status
+                        .asInstanceOf[TripReferenceStatus.Resolved]
+                        .key
+                        .trip
+                        .scheduleVersionId,
+                      first
+                    )
+                    _ = assertEquals(
+                      reference.source.tripId.map(_.value),
+                      Some("trip")
+                    )
+                    _ = assertEquals(
+                      reference.source.startTime.map(_.seconds),
+                      Some(25800L)
+                    )
+                    _ = assertEquals(
+                      rawRecord.value.stopUpdates.head.departure.get.prediction,
+                      Some(
+                        TimePrediction
+                          .UnresolvedDelay(SignedDelay.fromSeconds(-30))
+                      )
+                    )
+                    resolvedEvent =
+                      resolvedRecord.value.stopUpdates.head.departure.get
+                    _ = assertEquals(
+                      resolvedEvent.scheduledTime,
+                      Some(Instant.parse("2026-06-15T05:25:00Z"))
+                    )
+                    _ = assertEquals(
+                      resolvedEvent.prediction.map {
+                        case TimePrediction
+                              .DelayFromSchedule(delay, occurrence) =>
+                          (delay.seconds, occurrence.scheduledAt)
+                        case other => fail(s"unexpected prediction: $other")
+                      },
+                      Some((-30L, Instant.parse("2026-06-15T05:25:00Z")))
+                    )
+                    _ = assertEquals(
+                      resolvedSnapshot.publishedAt,
+                      rawSnapshot.publishedAt
+                    )
+                    _ = assertEquals(
+                      resolvedSnapshot.receivedAt,
+                      rawSnapshot.receivedAt
+                    )
+                    malformed <- gtfsService
+                      .importSchedule(
+                        UUID.randomUUID(),
+                        gtfsInput(
+                          request,
+                          "invalid zip".getBytes(StandardCharsets.UTF_8)
+                        ),
+                        receivedAt.plusSeconds(180)
+                      )
+                      .attempt
+                    _ = assert(malformed.isLeft)
+                    activeAfterMalformed <- gtfsService.activeVersion(
+                      datasetId,
+                      activationDate
+                    )
+                    _ = assertEquals(activeAfterMalformed, Some(first))
+                    lateInvalidAttempt = UUID.randomUUID()
+                    lateInvalidArchive <- gtfsService
+                      .importSchedule(
+                        lateInvalidAttempt,
+                        gtfsInput(
+                          request,
+                          gtfsArchive(
+                            "Invalid final reference",
+                            invalidFinalStopReference = true
+                          )
+                        ),
+                        receivedAt.plusSeconds(240)
+                      )
+                      .attempt
+                    _ = assert(lateInvalidArchive.isLeft)
+                    lateInvalidState <- attemptState(db, lateInvalidAttempt)
+                    _ = assertEquals(lateInvalidState, Some("failed"))
+                    activeAfterLateInvalid <- gtfsService.activeVersion(
+                      datasetId,
+                      activationDate
+                    )
+                    _ = assertEquals(activeAfterLateInvalid, Some(first))
+                  } yield ()
+                }
+            }
+        }
+      yield ()
+    }
+  }
+
   private def scopeFixture(): (
       ProviderMetadata,
       ScheduleRequest,
@@ -1635,6 +1975,44 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         FeedUpdateSemantics.NotApplicable
       )
     )
+    val realtimeRoles = Set(
+      SourceReferenceRole.Direction,
+      SourceReferenceRole.Route,
+      SourceReferenceRole.Stop,
+      SourceReferenceRole.Trip,
+      SourceReferenceRole.Vehicle
+    )
+    val identityNamespace = realtimeIdentityNamespace(providerId)
+    val realtimeFeed = right(
+      FeedDescriptor.from(
+        right(FeedId.from(providerId, "trip-updates")),
+        FeedKind.TripUpdates,
+        SourceFormat.GtfsRealtime,
+        Vector(
+          right(
+            FeedIdentityScope.from(
+              identityNamespace,
+              Set(datasetId),
+              realtimeRoles
+            )
+          ),
+          right(
+            FeedIdentityScope.from(namespace, Set(datasetId), realtimeRoles)
+          )
+        ),
+        Vector(
+          right(
+            CapabilityDeclaration.from(
+              TransitCapability.TripUpdates,
+              CapabilitySupport.Supported,
+              DeclaredCoverage.ProviderWide,
+              DeclaredCoverage.ProviderWide
+            )
+          )
+        ),
+        FeedUpdateSemantics.FullOnly
+      )
+    )
     val metadata = right(
       ProviderMetadata.from(
         providerId,
@@ -1646,7 +2024,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
           )
         ),
         Vector(dataset),
-        Vector(feed),
+        Vector(feed, realtimeFeed),
         ProviderCertification.Verified,
         ProviderOperationalState.Healthy
       )
@@ -1661,6 +2039,160 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       )
     )
     (metadata, request, providerId, datasetId, namespace)
+
+  private def realtimeIdentityNamespace(
+      providerId: ProviderId
+  ): SourceNamespace =
+    SourceNamespace.forIdentityAuthority(
+      right(IdentityAuthorityId.from(providerId, "realtime-identity"))
+    )
+
+  private def realtimeTripUpdateBytes: Array[Byte] =
+    val trip = GtfsRealtime.TripDescriptor
+      .newBuilder()
+      .setTripId("trip")
+      .setRouteId("route")
+      .setStartDate("20260615")
+      .setStartTime("07:10:00")
+      .build()
+    val departure = GtfsRealtime.TripUpdate.StopTimeEvent
+      .newBuilder()
+      .setDelay(-30)
+      .build()
+    val stop = GtfsRealtime.TripUpdate.StopTimeUpdate
+      .newBuilder()
+      .setStopSequence(2)
+      .setStopId("stop-b")
+      .setDeparture(departure)
+      .build()
+    val update = GtfsRealtime.TripUpdate
+      .newBuilder()
+      .setTrip(trip)
+      .addStopTimeUpdate(stop)
+      .build()
+    val entity = GtfsRealtime.FeedEntity
+      .newBuilder()
+      .setId("trip-update-entity")
+      .setTripUpdate(update)
+      .build()
+    GtfsRealtime.FeedMessage
+      .newBuilder()
+      .setHeader(
+        GtfsRealtime.FeedHeader
+          .newBuilder()
+          .setGtfsRealtimeVersion("2.0")
+          .setTimestamp(Instant.parse("2026-06-15T08:29:00Z").getEpochSecond)
+          .setFeedVersion("same-source-label")
+      )
+      .addAllEntity(Vector(entity).asJava)
+      .build()
+      .toByteArray
+
+  private def gtfsInput(
+      request: ScheduleRequest,
+      bytes: Array[Byte]
+  ): GtfsScheduleInput[IO] =
+    val source = ReplayableZipInput
+      .from[IO](() =>
+        Resource.pure(
+          Stream.chunk(fs2.Chunk.array(bytes)).covary[IO]
+        )
+      )
+      .fold(
+        error => throw new IllegalArgumentException(error.toString),
+        identity
+      )
+    GtfsScheduleInput
+      .from(request, source)
+      .fold(
+        error => throw new IllegalArgumentException(error.toString),
+        identity
+      )
+
+  private def gtfsArchive(
+      agencyName: String,
+      invalidFinalStopReference: Boolean = false
+  ): Array[Byte] =
+    val finalStopId =
+      if invalidFinalStopReference then "missing-stop" else "stop-a"
+    val tables = Vector(
+      (
+        "stop_times.txt",
+        "stop_sequence,departure_time,stop_id,trip_id,arrival_time\n" +
+          "3,06:30:00,stop-a,trip,06:30:00\n" +
+          "2,06:15:00,stop-b,trip,06:15:00\n" +
+          "1,06:00:00,stop-a,trip,06:00:00\n" +
+          "2,24:10:00,stop-a,tram-trip,24:10:00\n" +
+          "1,23:50:00,stop-c,tram-trip,23:50:00\n" +
+          "3,24:20:00,stop-b,tram-trip,24:20:00\n" +
+          s"1,09:00:00,$finalStopId,special-trip,09:00:00\n"
+      ),
+      (
+        "trips.txt",
+        "trip_headsign,shape_id,trip_id,service_id,route_id\n" +
+          "Central,shape,trip,weekday,route\n" +
+          "Tram,tram-shape,tram-trip,weekday,tram-route\n" +
+          "Sunday,shape,special-trip,special,route\n"
+      ),
+      (
+        "agency.txt",
+        "agency_id,agency_name,agency_url,agency_timezone\n" +
+          s"agency,$agencyName,https://example.test,Europe/Warsaw\n"
+      ),
+      (
+        "calendar.txt",
+        "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" +
+          "weekday,1,1,1,1,1,0,0,20260101,20261231\n"
+      ),
+      (
+        "stops.txt",
+        "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station,wheelchair_boarding\n" +
+          "stop-b,Central,52.2400,21.0200,0,station,1\n" +
+          "station,Central Station,52.2400,21.0200,1,,1\n" +
+          "stop-a,Origin,52.2300,21.0100,0,station,1\n" +
+          "stop-c,Tram platform,52.2450,21.0250,0,station,0\n"
+      ),
+      (
+        "routes.txt",
+        "route_id,route_type,agency_id,route_short_name,route_long_name\n" +
+          "route,3,agency,7,City bus\n" +
+          "tram-route,0,agency,T1,City tram\n"
+      ),
+      (
+        "shapes.txt",
+        "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n" +
+          "tram-shape,52.2400,21.0200,2\n" +
+          "shape,52.2400,21.0200,2\n" +
+          "shape,52.2300,21.0100,1\n" +
+          "tram-shape,52.2300,21.0100,1\n"
+      ),
+      (
+        "frequencies.txt",
+        "trip_id,start_time,end_time,headway_secs,exact_times\n" +
+          "tram-trip,23:50:00,25:00:00,900,0\n" +
+          "trip,07:00:00,08:00:00,600,1\n"
+      ),
+      (
+        "calendar_dates.txt",
+        "service_id,date,exception_type\n" +
+          "special,20260614,1\n" +
+          "weekday,20260616,2\n"
+      ),
+      (
+        "feed_info.txt",
+        "feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date,feed_version\n" +
+          "Example Transit,https://example.test,en,20260101,20261231,same-source-label\n"
+      )
+    )
+    val output = new ByteArrayOutputStream()
+    val zip = new ZipOutputStream(output)
+    tables.foreach { case (name, content) =>
+      zip.putNextEntry(new ZipEntry(name))
+      zip.write(content.getBytes(StandardCharsets.UTF_8))
+      zip.closeEntry()
+    }
+    zip.close()
+    output.toByteArray
 
   private def migrateTo(
       target: DatabaseTarget,
@@ -2205,7 +2737,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
     }
 
   private def position(latitude: Double, longitude: Double): GeoPosition =
-    right(GeoPosition.from(latitude, longitude).toEither.left.map(_.head))
+    right(GeoPosition.from(latitude, longitude).toEither.swap.map(_.head).swap)
 
   private def agencyId(namespace: SourceNamespace): AgencyId =
     right(AgencyId.from(namespace, "agency-1"))

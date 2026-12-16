@@ -1,0 +1,794 @@
+package toolycity.gtfs
+
+import cats.effect.{IO, Ref}
+import cats.syntax.all.*
+import java.time.{DayOfWeek, Instant, LocalDate, ZoneId}
+import munit.CatsEffectSuite
+import toolycity.domain.*
+import toolycity.provider.*
+
+final class GtfsTripResolverSuite extends CatsEffectSuite:
+  private val zone = ZoneId.of("Europe/Warsaw")
+  private val readTime = Instant.parse("2026-06-15T08:00:00Z")
+  private val roles = Set(
+    SourceReferenceRole.Agency,
+    SourceReferenceRole.Alert,
+    SourceReferenceRole.Direction,
+    SourceReferenceRole.Route,
+    SourceReferenceRole.Stop,
+    SourceReferenceRole.Trip,
+    SourceReferenceRole.Vehicle
+  )
+
+  private final case class ScheduleFixture(
+      datasetId: DatasetId,
+      version: ScheduleVersion,
+      serviceDate: ServiceDate,
+      trip: Trip,
+      calendar: ServiceCalendar,
+      routeId: RouteId,
+      serviceId: ServiceId,
+      stopIds: Vector[StopId]
+  )
+
+  private final case class RequestFixture(
+      scope: FeedSnapshotScope,
+      feedId: FeedId,
+      identityNamespace: SourceNamespace
+  )
+
+  private final class FakeReader(
+      calls: Ref[IO, Vector[String]],
+      active: Map[(DatasetId, LocalDate), ScheduleVersionId],
+      versions: Map[ScheduleVersionId, ScheduleVersion],
+      trips: Map[(ScheduleVersionId, TripId), Trip],
+      calendars: Map[(ScheduleVersionId, ServiceId), ServiceCalendar],
+      failReads: Boolean = false
+  ) extends GtfsScheduleEvidenceReader[IO]:
+    private def read[A](name: String, value: Option[A]): IO[Option[A]] =
+      calls.update(_ :+ name) *>
+        (if failReads then
+           IO.raiseError(new IllegalStateException("read failed"))
+         else IO.pure(value))
+
+    override def activeVersion(
+        datasetId: DatasetId,
+        serviceDate: LocalDate
+    ): IO[Option[ScheduleVersionId]] =
+      read("active", active.get((datasetId, serviceDate)))
+
+    override def findVersion(
+        versionId: ScheduleVersionId
+    ): IO[Option[ScheduleVersion]] = read("version", versions.get(versionId))
+
+    override def findTrip(
+        versionId: ScheduleVersionId,
+        tripId: TripId
+    ): IO[Option[Trip]] = read("trip", trips.get((versionId, tripId)))
+
+    override def findCalendar(
+        versionId: ScheduleVersionId,
+        serviceId: ServiceId
+    ): IO[Option[ServiceCalendar]] =
+      read("calendar", calendars.get((versionId, serviceId)))
+
+  private def right[A](value: Either[DomainError, A]): A =
+    value.fold(error => fail(error.message), identity)
+
+  private def date(value: String): ServiceDate =
+    right(ServiceDate.from(LocalDate.parse(value)))
+
+  private def schedule(
+      datasetId: DatasetId,
+      versionLabel: String,
+      serviceDate: ServiceDate,
+      stopValues: Vector[String] = Vector("stop-a", "stop-b"),
+      stopSeconds: Vector[Long] = Vector(21600L, 22500L),
+      frequencies: Vector[FrequencyWindow] = Vector.empty,
+      calendar: Option[ServiceCalendar] = None
+  ): ScheduleFixture =
+    val namespace = SourceNamespace.forDataset(datasetId)
+    val versionId = right(
+      ScheduleVersionId.from(datasetId, s"version-$versionLabel")
+    )
+    val period = right(
+      EffectivePeriod.from(
+        LocalDate.parse("2026-01-01"),
+        LocalDate.parse("2026-12-31")
+      )
+    )
+    val version = right(
+      ScheduleVersion.from(
+        versionId,
+        Some(versionLabel),
+        None,
+        None,
+        Some(period),
+        Some(zone)
+      )
+    )
+    val routeId = right(RouteId.from(namespace, "route"))
+    val serviceId = right(ServiceId.from(namespace, "service"))
+    val stopIds = stopValues.map(value => right(StopId.from(namespace, value)))
+    val stopTimes = stopIds.zip(stopSeconds).zipWithIndex.map {
+      case ((stopId, seconds), index) =>
+        val serviceTime = right(ServiceTime.fromSeconds(seconds))
+        right(
+          StopTime.from(
+            right(StopSequence.from(index.toLong + 1L)),
+            stopId,
+            Some(serviceTime),
+            Some(serviceTime),
+            Some(TimepointPrecision.Exact)
+          )
+        )
+    }
+    val trip = right(
+      Trip.from(
+        right(TripId.from(namespace, "shared-trip")),
+        versionId,
+        routeId,
+        serviceId,
+        None,
+        None,
+        None,
+        stopTimes,
+        frequencies,
+        Some(zone)
+      )
+    )
+    val weekly = right(
+      WeeklyService.from(
+        serviceDate,
+        serviceDate,
+        Set(serviceDate.value.getDayOfWeek)
+      )
+    )
+    val serviceCalendar = calendar.getOrElse(
+      right(
+        ServiceCalendar.from(versionId, serviceId, Some(weekly), Vector.empty)
+      )
+    )
+    ScheduleFixture(
+      datasetId,
+      version,
+      serviceDate,
+      trip,
+      serviceCalendar,
+      routeId,
+      serviceId,
+      stopIds
+    )
+
+  private def sourceReference(
+      fixture: ScheduleFixture,
+      relationship: SourceTripRelationship = SourceTripRelationship.Scheduled,
+      tripId: Option[TripId] = None,
+      routeId: Option[RouteId] = None,
+      serviceDate: Option[ServiceDate] = None,
+      startTime: Option[ServiceTime] = None,
+      missingTripId: Boolean = false,
+      missingServiceDate: Boolean = false
+  ): TripReference =
+    val source = right(
+      SourceTripReference.from(
+        SourceNamespace.forDataset(fixture.datasetId),
+        if missingTripId then None else tripId.orElse(Some(fixture.trip.id)),
+        routeId.orElse(Some(fixture.routeId)),
+        None,
+        if missingServiceDate then None
+        else serviceDate.orElse(Some(fixture.serviceDate)),
+        startTime,
+        None,
+        None,
+        relationship
+      )
+    )
+    right(
+      TripReference.unresolved(
+        source,
+        TripResolutionReason.MissingScheduleEvidence
+      )
+    )
+
+  private def sourceVersionHint(
+      fixture: ScheduleFixture
+  ): SourceReferenceValue =
+    right(SourceReferenceValue.from(fixture.version.sourceVersionLabel.get))
+
+  private def requestFixture(datasetId: DatasetId): RequestFixture =
+    val providerId = datasetId.providerId
+    val identityAuthority = right(
+      IdentityAuthorityId.from(providerId, s"identity-${datasetId.value}")
+    )
+    val identityNamespace =
+      SourceNamespace.forIdentityAuthority(identityAuthority)
+    val feedId = right(FeedId.from(providerId, s"realtime-${datasetId.value}"))
+    val identityScope = right(
+      FeedIdentityScope.from(identityNamespace, Set(datasetId), roles)
+    )
+    val datasetScope = right(
+      FeedIdentityScope.from(
+        SourceNamespace.forDataset(datasetId),
+        Set(datasetId),
+        roles
+      )
+    )
+    val declaration = right(
+      CapabilityDeclaration.from(
+        TransitCapability.TripUpdates,
+        CapabilitySupport.Supported,
+        DeclaredCoverage.ProviderWide,
+        DeclaredCoverage.ProviderWide
+      )
+    )
+    val feed = right(
+      FeedDescriptor.from(
+        feedId,
+        FeedKind.TripUpdates,
+        SourceFormat.GtfsRealtime,
+        Vector(identityScope, datasetScope),
+        Vector(declaration),
+        FeedUpdateSemantics.FullOnly
+      )
+    )
+    val metadata = right(
+      ProviderMetadata.from(
+        providerId,
+        Some("Synthetic resolver provider"),
+        right(
+          ProviderCoverage.from(
+            DeclaredCoverage.ProviderWide,
+            DeclaredCoverage.ProviderWide
+          )
+        ),
+        Vector(
+          right(
+            DatasetDescriptor.from(
+              datasetId,
+              Some("Synthetic schedule"),
+              SourceFormat.GtfsSchedule,
+              Some(zone),
+              Set.empty
+            )
+          )
+        ),
+        Vector(feed),
+        ProviderCertification.Proposed,
+        ProviderOperationalState.NotMeasured
+      )
+    )
+    val scope = right(
+      RealtimeFeedScope.from(
+        metadata,
+        feedId,
+        datasetId,
+        identityNamespace,
+        TransitCapability.TripUpdates,
+        purpose = AdmissionPurpose.ControlledValidation
+      )
+    )
+    RequestFixture(
+      right(FeedSnapshotScope.from(scope.sourceScope)),
+      feedId,
+      identityNamespace
+    )
+
+  private def reader(
+      calls: Ref[IO, Vector[String]],
+      fixtures: Vector[ScheduleFixture],
+      failReads: Boolean = false
+  ): FakeReader =
+    new FakeReader(
+      calls,
+      fixtures
+        .map(fixture =>
+          (fixture.datasetId, fixture.serviceDate.value) -> fixture.version.id
+        )
+        .toMap,
+      fixtures.map(fixture => fixture.version.id -> fixture.version).toMap,
+      fixtures
+        .map(fixture => (fixture.version.id, fixture.trip.id) -> fixture.trip)
+        .toMap,
+      fixtures
+        .map(fixture =>
+          (fixture.version.id, fixture.serviceId) -> fixture.calendar
+        )
+        .toMap,
+      failReads
+    )
+
+  test("same raw trip ID resolves only inside each dataset's active version") {
+    val serviceDate = date("2026-06-15")
+    val provider = right(ProviderId.from("resolver-scope-provider"))
+    val datasetA = right(DatasetId.from(provider, "city-a"))
+    val datasetB = right(DatasetId.from(provider, "city-b"))
+    val fixtureA = schedule(datasetA, "a", serviceDate)
+    val fixtureB = schedule(datasetB, "b", serviceDate)
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      resolver = GtfsTripResolver[IO](
+        reader(calls, Vector(fixtureA, fixtureB))
+      ).toOption.get
+      resolvedA <- resolver.resolveReferences(
+        requestFixture(datasetA).scope,
+        Vector(sourceReference(fixtureA)),
+        Some(sourceVersionHint(fixtureA))
+      )
+      resolvedB <- resolver.resolveReferences(
+        requestFixture(datasetB).scope,
+        Vector(sourceReference(fixtureB)),
+        Some(sourceVersionHint(fixtureB))
+      )
+    yield
+      val keyA = resolvedA.toOption.get.head.status
+        .asInstanceOf[TripReferenceStatus.Resolved]
+        .key
+      val keyB = resolvedB.toOption.get.head.status
+        .asInstanceOf[TripReferenceStatus.Resolved]
+        .key
+      assertEquals(keyA.trip.datasetId, datasetA)
+      assertEquals(keyB.trip.datasetId, datasetB)
+      assertNotEquals(keyA.trip.scheduleVersionId, keyB.trip.scheduleVersionId)
+  }
+
+  test("route conflict and an unknown publisher version remain unresolved") {
+    val provider = right(ProviderId.from("resolver-hints-provider"))
+    val datasetId = right(DatasetId.from(provider, "schedule"))
+    val fixture = schedule(datasetId, "trusted", date("2026-06-15"))
+    val wrongRoute = right(
+      RouteId.from(SourceNamespace.forDataset(datasetId), "different-route")
+    )
+    val conflictingRoute = sourceReference(fixture, routeId = Some(wrongRoute))
+    val unknownHint =
+      right(SourceReferenceValue.from("unknown-publisher-label"))
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      resolver = GtfsTripResolver[IO](
+        reader(calls, Vector(fixture))
+      ).toOption.get
+      routeResult <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(conflictingRoute),
+        Some(sourceVersionHint(fixture))
+      )
+      versionResult <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(sourceReference(fixture)),
+        Some(unknownHint)
+      )
+    yield
+      assertEquals(
+        routeResult.toOption.get.head.status,
+        TripReferenceStatus.Unresolved(TripResolutionReason.ConflictingHints)
+      )
+      assertEquals(
+        versionResult.toOption.get.head.status,
+        TripReferenceStatus.Unresolved(TripResolutionReason.ConflictingHints)
+      )
+  }
+
+  test("calendar additions and removals govern matching service dates") {
+    val provider = right(ProviderId.from("resolver-calendar-provider"))
+    val datasetId = right(DatasetId.from(provider, "calendar"))
+    val sunday = date("2026-06-14")
+    val monday = date("2026-06-15")
+    val namespace = SourceNamespace.forDataset(datasetId)
+    val versionId = right(ScheduleVersionId.from(datasetId, "version-calendar"))
+    val serviceId = right(ServiceId.from(namespace, "service"))
+    val weekly = right(
+      WeeklyService.from(sunday, monday, Set(DayOfWeek.MONDAY))
+    )
+    val exceptions = Vector(
+      right(ServiceExceptionDate.from(sunday, ServiceException.Added)),
+      right(ServiceExceptionDate.from(monday, ServiceException.Removed))
+    )
+    val calendar = right(
+      ServiceCalendar.from(versionId, serviceId, Some(weekly), exceptions)
+    )
+    val sundayFixture = schedule(
+      datasetId,
+      "calendar",
+      sunday,
+      calendar = Some(calendar)
+    )
+    val mondayFixture = sundayFixture.copy(serviceDate = monday)
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      resolver = GtfsTripResolver[IO](
+        reader(calls, Vector(sundayFixture, mondayFixture))
+      ).toOption.get
+      sundayResult <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(sourceReference(sundayFixture)),
+        Some(sourceVersionHint(sundayFixture))
+      )
+      mondayResult <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(sourceReference(mondayFixture)),
+        Some(sourceVersionHint(mondayFixture))
+      )
+    yield
+      assert(
+        sundayResult.toOption.get.head.status
+          .isInstanceOf[TripReferenceStatus.Resolved]
+      )
+      assertEquals(
+        mondayResult.toOption.get.head.status,
+        TripReferenceStatus.Unresolved(TripResolutionReason.ConflictingHints)
+      )
+  }
+
+  test(
+    "exact and headway frequency relationships preserve their distinct rules"
+  ) {
+    val provider = right(ProviderId.from("resolver-frequency-provider"))
+    val datasetId = right(DatasetId.from(provider, "frequency"))
+    val serviceDate = date("2026-06-15")
+    val start = right(ServiceTime.fromSeconds(36000L))
+    val end = right(ServiceTime.fromSeconds(39600L))
+    val exactWindow = right(
+      FrequencyWindow.from(
+        start,
+        end,
+        600L,
+        FrequencySemantics.ExactHeadwaySchedule
+      )
+    )
+    val exact = schedule(
+      datasetId,
+      "exact",
+      serviceDate,
+      stopSeconds = Vector(36000L, 36900L),
+      frequencies = Vector(exactWindow)
+    )
+    val headwayWindow = right(
+      FrequencyWindow.from(start, end, 600L, FrequencySemantics.HeadwayBased)
+    )
+    val headwayDate = date("2026-06-16")
+    val headway = schedule(
+      datasetId,
+      "headway",
+      headwayDate,
+      stopSeconds = Vector(36000L, 36900L),
+      frequencies = Vector(headwayWindow)
+    )
+    val exactOccurrence = right(ServiceTime.fromSeconds(36600L))
+    val offGridOccurrence = right(ServiceTime.fromSeconds(36660L))
+    val headwayOccurrence = right(ServiceTime.fromSeconds(36300L))
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      resolver = GtfsTripResolver[IO](
+        reader(calls, Vector(exact, headway))
+      ).toOption.get
+      exactOnGrid <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(sourceReference(exact, startTime = Some(exactOccurrence))),
+        Some(sourceVersionHint(exact))
+      )
+      exactOffGrid <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(sourceReference(exact, startTime = Some(offGridOccurrence))),
+        Some(sourceVersionHint(exact))
+      )
+      headwayUnscheduled <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(
+          sourceReference(
+            headway,
+            relationship = SourceTripRelationship.Unscheduled,
+            startTime = Some(headwayOccurrence)
+          )
+        ),
+        Some(sourceVersionHint(headway))
+      )
+      headwayScheduled <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(sourceReference(headway, startTime = Some(headwayOccurrence))),
+        Some(sourceVersionHint(headway))
+      )
+    yield
+      assert(
+        exactOnGrid.toOption.get.head.status
+          .isInstanceOf[TripReferenceStatus.Resolved]
+      )
+      assertEquals(
+        exactOffGrid.toOption.get.head.status,
+        TripReferenceStatus.Unresolved(
+          TripResolutionReason.RelationshipRequiresResolution
+        )
+      )
+      assert(
+        headwayUnscheduled.toOption.get.head.status
+          .isInstanceOf[TripReferenceStatus.Resolved]
+      )
+      assertEquals(
+        headwayScheduled.toOption.get.head.status,
+        TripReferenceStatus.Unresolved(
+          TripResolutionReason.RelationshipRequiresResolution
+        )
+      )
+  }
+
+  test(
+    "missing service dates and schedules are unresolved without fallback dates"
+  ) {
+    val provider = right(ProviderId.from("resolver-missing-provider"))
+    val datasetId = right(DatasetId.from(provider, "missing"))
+    val serviceDate = date("2026-06-15")
+    val fixture = schedule(datasetId, "missing", serviceDate)
+    val missingDate = sourceReference(fixture, missingServiceDate = true)
+    val missingTrip = sourceReference(fixture, missingTripId = true)
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      fake = reader(calls, Vector.empty)
+      resolver = GtfsTripResolver[IO](fake).toOption.get
+      unresolved <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(missingDate, missingTrip),
+        None
+      )
+      readCalls <- calls.get
+    yield
+      assertEquals(
+        unresolved.toOption.get.map(_.status),
+        Vector(
+          TripReferenceStatus.Unresolved(
+            TripResolutionReason.MissingServiceDate
+          ),
+          TripReferenceStatus.Unresolved(
+            TripResolutionReason.InsufficientIdentity
+          )
+        )
+      )
+      assertEquals(readCalls, Vector.empty)
+  }
+
+  test(
+    "added trips remain unresolved while canceled trips retain typed semantics"
+  ) {
+    val provider = right(ProviderId.from("resolver-relations-provider"))
+    val datasetId = right(DatasetId.from(provider, "relations"))
+    val fixture = schedule(datasetId, "relations", date("2026-06-15"))
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      resolver = GtfsTripResolver[IO](
+        reader(calls, Vector(fixture))
+      ).toOption.get
+      added <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(
+          sourceReference(fixture, relationship = SourceTripRelationship.Added)
+        ),
+        Some(sourceVersionHint(fixture))
+      )
+      canceled <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(
+          sourceReference(
+            fixture,
+            relationship = SourceTripRelationship.Canceled
+          )
+        ),
+        Some(sourceVersionHint(fixture))
+      )
+    yield
+      assertEquals(
+        added.toOption.get.head.status,
+        TripReferenceStatus.Unresolved(
+          TripResolutionReason.RelationshipRequiresResolution
+        )
+      )
+      assert(
+        canceled.toOption.get.head.status
+          .isInstanceOf[TripReferenceStatus.Resolved]
+      )
+      assertEquals(
+        canceled.toOption.get.head.source.relationship,
+        SourceTripRelationship.Canceled
+      )
+  }
+
+  test(
+    "repository failures and read limits fail the acquisition without a snapshot"
+  ) {
+    val provider = right(ProviderId.from("resolver-failure-provider"))
+    val datasetId = right(DatasetId.from(provider, "failure"))
+    val fixture = schedule(datasetId, "failure", date("2026-06-15"))
+    val reference = sourceReference(fixture)
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      failingResolver = GtfsTripResolver[IO](
+        reader(calls, Vector(fixture), failReads = true)
+      ).toOption.get
+      readResult <- failingResolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(reference),
+        Some(sourceVersionHint(fixture))
+      )
+      callsAfterFailure <- calls.get
+      _ <- calls.set(Vector.empty)
+      tinyLimits = GtfsLimits
+        .create(
+          GtfsLimits.DefaultValues.copy(maxScheduleEvidenceReads = 1)
+        )
+        .toOption
+        .get
+      boundedResolver = GtfsTripResolver[IO](
+        reader(calls, Vector(fixture)),
+        tinyLimits
+      ).toOption.get
+      boundedResult <- boundedResolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(reference),
+        Some(sourceVersionHint(fixture))
+      )
+      callsAfterLimit <- calls.get
+    yield
+      assertEquals(readResult, Left(GtfsTripResolutionError.ScheduleReadFailed))
+      assert(callsAfterFailure.nonEmpty)
+      assertEquals(
+        boundedResult,
+        Left(GtfsTripResolutionError.ReadLimitExceeded)
+      )
+      assertEquals(callsAfterLimit, Vector.empty)
+  }
+
+  test(
+    "delay enrichment keeps service-day and stop-sequence evidence and preserves partial diagnostics"
+  ) {
+    val provider = right(ProviderId.from("resolver-delay-provider"))
+    val datasetId = right(DatasetId.from(provider, "delay"))
+    val serviceDate = date("2026-03-29")
+    val secondsAfterServiceStart = 26L * 3600L + 15L * 60L
+    val fixture = schedule(
+      datasetId,
+      "dst",
+      serviceDate,
+      stopValues = Vector("stop-a", "stop-a"),
+      stopSeconds =
+        Vector(secondsAfterServiceStart, secondsAfterServiceStart + 900L)
+    )
+    val source = sourceReference(fixture)
+    val request = requestFixture(datasetId)
+    val sourceContext = right(
+      RealtimeSourceContext.from(
+        datasetId,
+        request.identityNamespace,
+        request.feedId
+      )
+    )
+    val metadata = right(
+      ObservationMetadata.from(
+        sourceContext,
+        ObservationIdentityEvidence.NoStableId,
+        None,
+        None,
+        None,
+        readTime
+      )
+    )
+    val unresolvedDelay = right(
+      StopTimeEvent.from(
+        None,
+        Some(TimePrediction.UnresolvedDelay(SignedDelay.fromSeconds(-60L))),
+        Some(right(PredictionUncertainty.fromSeconds(0L)))
+      )
+    )
+    val sequenceStop = right(
+      SourceStopReference.from(
+        Some(fixture.stopIds.head),
+        Some(right(StopSequence.from(1L)))
+      )
+    )
+    val repeatedStop = right(
+      SourceStopReference.from(Some(fixture.stopIds.head), None)
+    )
+    val sequenceUpdate = right(
+      StopTimeUpdate.timed(sequenceStop, Some(unresolvedDelay), None)
+    )
+    val repeatedUpdate = right(
+      StopTimeUpdate.timed(repeatedStop, Some(unresolvedDelay), None)
+    )
+    val first = right(
+      TripUpdate.from(
+        metadata,
+        Some(source),
+        None,
+        Vector(sequenceUpdate),
+        source.source.relationship
+      )
+    )
+    val second = right(
+      TripUpdate.from(
+        metadata,
+        Some(source),
+        None,
+        Vector(repeatedUpdate),
+        source.source.relationship
+      )
+    )
+    val entityKeys = Vector("delay-sequence", "delay-repeated").map { id =>
+      val entityId = right(FeedEntityId.from(request.feedId, id))
+      right(FeedEntityKey.from(request.scope, entityId))
+    }
+    val diagnostics = right(
+      SnapshotDiagnostics.from(
+        Some(1L),
+        None,
+        Set(SnapshotDiagnosticCategory.MalformedRecords)
+      )
+    )
+    val candidates = right(
+      FeedSnapshotResult.records(
+        SnapshotUpdateMode.Full,
+        SnapshotCompleteness.Partial,
+        Vector(
+          right(FeedRecord.from(Some(entityKeys(0)), first)),
+          right(FeedRecord.from(Some(entityKeys(1)), second))
+        ),
+        diagnostics = Some(diagnostics)
+      )
+    )
+    val snapshot = right(
+      FeedSnapshot.tripUpdates(
+        request.scope,
+        candidates,
+        None,
+        readTime,
+        Some(sourceVersionHint(fixture))
+      )
+    )
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      resolver = GtfsTripResolver[IO](
+        reader(calls, Vector(fixture))
+      ).toOption.get
+      output <- resolver.resolveTripUpdates(snapshot)
+    yield
+      val resolved = output.toOption.get
+      val records = resolved.result
+        .asInstanceOf[AdmittedFeedSnapshotResult.Records[TripUpdate]]
+      val resolvedTrip = records.upserts.head.value
+      val prediction = resolvedTrip.stopUpdates.head.arrival.get.prediction.get
+      val expectedScheduled = right(
+        ServiceDay
+          .from(serviceDate, zone)
+          .flatMap(
+            _.instantFor(
+              right(ServiceTime.fromSeconds(secondsAfterServiceStart))
+            )
+          )
+      )
+      assert(
+        records.upserts.head.value.tripReference.get.status
+          .isInstanceOf[TripReferenceStatus.Resolved]
+      )
+      assertEquals(records.completeness, SnapshotCompleteness.Partial)
+      assertEquals(records.diagnostics.get.rejectedRecordCount, Some(1L))
+      assertEquals(
+        prediction,
+        TimePrediction.DelayFromSchedule(
+          SignedDelay.fromSeconds(-60L),
+          prediction.asInstanceOf[TimePrediction.DelayFromSchedule].occurrence
+        )
+      )
+      assertEquals(
+        prediction
+          .asInstanceOf[TimePrediction.DelayFromSchedule]
+          .occurrence
+          .scheduledAt,
+        expectedScheduled
+      )
+      assertEquals(
+        records.upserts(1).value.stopUpdates.head.arrival.get.prediction,
+        Some(TimePrediction.UnresolvedDelay(SignedDelay.fromSeconds(-60L)))
+      )
+  }

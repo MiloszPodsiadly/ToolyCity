@@ -692,6 +692,8 @@ final class AuthorizedSourceScope private[domain] (
 ):
   def providerId: ProviderId = metadata.providerId
   def feedId: FeedId = feed.id
+  def datasetTimeZone: Option[ZoneId] =
+    metadata.datasets.find(_.id == datasetId).flatMap(_.timeZone)
   private[domain] def updateSemantics: FeedUpdateSemantics =
     feed.updateSemantics
 
