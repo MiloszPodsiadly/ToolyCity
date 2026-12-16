@@ -237,12 +237,12 @@ def allocated_bind_path(path, seen):
     total = 0
     pending = [path]
     visited_directories = set()
-    entries = 0
+    entry_count = 0
     started = time.monotonic()
     while pending:
         collection_remaining()
-        entries += 1
-        if entries > MAX_BIND_ENTRIES or time.monotonic() - started > MAX_BIND_SCAN_SECONDS:
+        entry_count += 1
+        if entry_count > MAX_BIND_ENTRIES or time.monotonic() - started > MAX_BIND_SCAN_SECONDS:
             raise SourceUnavailable("bind mount scan exceeded its bounded scope")
         current = pending.pop()
         try:
@@ -267,28 +267,64 @@ def allocated_bind_path(path, seen):
                 continue
             visited_directories.add(identity)
             try:
-                with os.scandir(current) as entries:
-                    pending.extend(Path(entry.path) for entry in entries)
+                with os.scandir(current) as directory_entries:
+                    pending.extend(Path(entry.path) for entry in directory_entries)
             except OSError as error:
                 raise SourceUnavailable("a persistent bind mount is inaccessible") from error
     return total
 
 
 def allocated_log_path(path, seen):
-    if not path or not Path(path).is_file():
+    if not path:
         raise SourceUnavailable("engine log path is inaccessible")
 
-    total = 0
     log_path = Path(path)
-    rotated = sorted(log_path.parent.glob(f"{log_path.name}.*"))
-    if len(rotated) > 32:
-        raise SourceUnavailable("engine log rotation exceeds the measured bound")
-    candidates = (log_path, *rotated)
-    for candidate in candidates:
+    try:
+        entries = _engine_log_entries(log_path)
+    except PermissionError:
+        entries = _privileged_engine_log_entries(log_path)
+
+    total = 0
+    identities = []
+    for identity, blocks in entries:
+        if identity in seen or identity in identities:
+            continue
+        if blocks < 0 or blocks > LONG_MAX // 512:
+            raise InvalidMeasurement("engine log size is outside the supported range")
+        total += blocks * 512
+        if total > LONG_MAX:
+            raise InvalidMeasurement("engine log total exceeds the supported range")
+        identities.append(identity)
+    seen.update(identities)
+    return total
+
+
+def _engine_log_entries(log_path):
+    try:
+        rotated = []
+        with os.scandir(log_path.parent) as directory:
+            for entry in directory:
+                if entry.name.startswith(f"{log_path.name}."):
+                    rotated.append(Path(entry.path))
+                    if len(rotated) > 32:
+                        raise SourceUnavailable(
+                            "engine log rotation exceeds the measured bound"
+                        )
+        rotated.sort()
+    except PermissionError:
+        raise
+    except OSError as error:
+        raise SourceUnavailable("engine log path is inaccessible") from error
+    entries = []
+    for candidate in (log_path, *rotated):
         try:
             details = candidate.stat()
+        except PermissionError:
+            raise
         except OSError as error:
             raise SourceUnavailable("a rotated engine log is inaccessible") from error
+        if not stat.S_ISREG(details.st_mode):
+            raise SourceUnavailable("a rotated engine log is inaccessible")
         if not hasattr(details, "st_blocks"):
             raise SourceUnavailable("the host does not expose allocated file blocks")
         identity = (
@@ -296,15 +332,51 @@ def allocated_log_path(path, seen):
             if details.st_ino
             else candidate.resolve()
         )
-        if identity in seen:
-            continue
-        if details.st_blocks < 0 or details.st_blocks > LONG_MAX // 512:
-            raise InvalidMeasurement("engine log size is outside the supported range")
-        total += details.st_blocks * 512
-        if total > LONG_MAX:
-            raise InvalidMeasurement("engine log total exceeds the supported range")
-        seen.add(identity)
-    return total
+        entries.append((identity, details.st_blocks))
+    return entries
+
+
+def _privileged_engine_log_entries(log_path):
+    container_id = log_path.parent.name
+    if (
+        not log_path.is_absolute()
+        or not re.fullmatch(r"[0-9a-f]{64}", container_id)
+        or log_path.parent.parent.name != "containers"
+        or log_path.name != f"{container_id}-json.log"
+    ):
+        raise SourceUnavailable("engine log metadata is inaccessible")
+
+    try:
+        output = command(
+            "sudo", "-n", "find", str(log_path.parent), "-maxdepth", "1",
+            "-type", "f", "(", "-name", log_path.name, "-o", "-name",
+            f"{log_path.name}.*", ")", "-printf", "%f|%D|%i|%b",
+        )
+    except (OSError, subprocess.SubprocessError, SourceUnavailable):
+        raise SourceUnavailable("engine log metadata is inaccessible") from None
+
+    rows = output.splitlines()
+    if not 1 <= len(rows) <= 33:
+        raise SourceUnavailable("engine log metadata is malformed")
+    entries = []
+    for row in rows:
+        fields = row.split("|")
+        if len(fields) != 4:
+            raise SourceUnavailable("engine log metadata is malformed")
+        name, *numbers = fields
+        if name != log_path.name and not name.startswith(f"{log_path.name}."):
+            raise SourceUnavailable("engine log metadata is malformed")
+        try:
+            device, inode, blocks = (int(value) for value in numbers)
+        except ValueError:
+            raise SourceUnavailable("engine log metadata is malformed") from None
+        if min(device, inode, blocks) < 0:
+            raise SourceUnavailable("engine log metadata is malformed")
+        identity = (device, inode) if inode else log_path.parent / name
+        entries.append((identity, blocks))
+    if not any(row.split("|", 1)[0] == log_path.name for row in rows):
+        raise SourceUnavailable("engine log path is inaccessible")
+    return entries
 
 
 def allocated_logs(containers, seen):

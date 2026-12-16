@@ -185,7 +185,7 @@ object CollectorAdmissionVerification extends IOApp.Simple:
     val process = new ProcessBuilder(command*)
       .directory(root.toFile)
       .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-      .redirectError(ProcessBuilder.Redirect.DISCARD)
+      .redirectError(ProcessBuilder.Redirect.INHERIT)
       .start()
     if !process.waitFor(130, TimeUnit.SECONDS) then
       process.destroyForcibly()

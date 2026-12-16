@@ -67,7 +67,7 @@ jobs:
           docker version
           test "$(uname -m)" = "x86_64"
           test "$(docker info --format '{{.OSType}}/{{.Architecture}}')" = "linux/x86_64"
-          sbt integration/testFull
+          sbt --server integration/testFull
       - name: Create isolated Compose credentials
         if: matrix.job.id == 'integration'
         working-directory: .
@@ -76,10 +76,11 @@ jobs:
           set -euo pipefail
           project="toolycity-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           env_file="$RUNNER_TEMP/${project}.env"
-          storage_dir="$RUNNER_TEMP/${project}-storage"
+          storage_dir="$GITHUB_WORKSPACE/.local/ci-storage/$project"
           measurement_path="$storage_dir/measurement.json"
           install -d -m 0755 "$storage_dir"
           test "$(stat -c '%u' "$storage_dir")" = "$(id -u)"
+          test "$(stat -c '%a' "$storage_dir")" = "755"
           test -w "$storage_dir" && test -x "$storage_dir"
           printf 'Isolated evidence directory owner/mode: %s\n' "$(stat -c '%u:%g %a' "$storage_dir")"
           printf 'TOOLYCITY_CI_PROJECT=%s\n' "$project" >> "$GITHUB_ENV"
@@ -223,7 +224,7 @@ jobs:
           export TOOLYCITY_STORAGE_ENV_FILE="$TOOLYCITY_CI_ENV_FILE"
           export TOOLYCITY_STORAGE_MEASUREMENT_PATH="$TOOLYCITY_CI_MEASUREMENT_PATH"
           export TOOLYCITY_REPOSITORY_ROOT="$GITHUB_WORKSPACE"
-          (cd "$GITHUB_WORKSPACE/backend" && sbt "integration/Test/runMain toolycity.CollectorAdmissionVerification")
+          (cd "$GITHUB_WORKSPACE/backend" && sbt --server "integration/Test/runMain toolycity.CollectorAdmissionVerification")
           curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/health/live > /dev/null
           metrics="$(curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/metrics)"
           for dependency in postgres kafka redis; do
@@ -255,8 +256,9 @@ jobs:
             remove_status=0
           fi
           storage_status=0
-          if [[ -n "${TOOLYCITY_CI_STORAGE_DIR:-}" && -n "${TOOLYCITY_CI_PROJECT:-}" && "$TOOLYCITY_CI_STORAGE_DIR" == "$RUNNER_TEMP/$TOOLYCITY_CI_PROJECT-storage" ]]; then
-            rm -rf -- "$TOOLYCITY_CI_STORAGE_DIR" || storage_status=$?
+          expected_storage_dir="$GITHUB_WORKSPACE/.local/ci-storage/${TOOLYCITY_CI_PROJECT:-}"
+          if [[ -n "${TOOLYCITY_CI_STORAGE_DIR:-}" && -n "${TOOLYCITY_CI_PROJECT:-}" && "$TOOLYCITY_CI_STORAGE_DIR" == "$expected_storage_dir" ]]; then
+            rm -rf -- "$expected_storage_dir" || storage_status=$?
           fi
           if [[ "$down_status" -ne 0 ]]; then
             exit "$down_status"

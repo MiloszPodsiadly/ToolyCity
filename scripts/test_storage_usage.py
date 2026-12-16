@@ -143,6 +143,53 @@ class StorageMeasurementTests(unittest.TestCase):
             with self.assertRaises(storage_usage.SourceUnavailable):
                 storage_usage.allocated_log_path(Path("inaccessible-log"), set())
 
+    def test_inaccessible_engine_logs_use_privileged_metadata_reader(self):
+        container_id = "a" * 64
+        path = Path("/var/lib/docker/containers") / container_id / f"{container_id}-json.log"
+        seen = set()
+        with (
+            patch.object(
+                storage_usage,
+                "_engine_log_entries",
+                side_effect=PermissionError,
+            ),
+            patch.object(
+                storage_usage,
+                "_privileged_engine_log_entries",
+                return_value=[((1, 2), 3)],
+            ) as privileged,
+        ):
+            self.assertEqual(
+                storage_usage.allocated_log_path(path, seen),
+                3 * 512,
+            )
+        privileged.assert_called_once_with(path)
+        self.assertIn((1, 2), seen)
+
+    def test_privileged_log_metadata_is_limited_to_canonical_docker_paths(self):
+        path = Path("/tmp/other-project.log")
+        with patch.object(storage_usage, "command") as run_command:
+            with self.assertRaises(storage_usage.SourceUnavailable):
+                storage_usage._privileged_engine_log_entries(path)
+        run_command.assert_not_called()
+
+    def test_privileged_log_metadata_parses_only_allocated_block_fields(self):
+        container_id = "b" * 64
+        path = (
+            Path(Path.cwd().anchor)
+            / "var"
+            / "lib"
+            / "docker"
+            / "containers"
+            / container_id
+            / f"{container_id}-json.log"
+        )
+        output = f"{path.name}|8|10|4\n{path.name}.1|8|11|6"
+        with patch.object(storage_usage, "command", return_value=output) as run_command:
+            entries = storage_usage._privileged_engine_log_entries(path)
+        self.assertEqual(entries, [((8, 10), 4), ((8, 11), 6)])
+        self.assertEqual(run_command.call_args.args[:3], ("sudo", "-n", "find"))
+
     def test_bind_mount_counts_allocated_blocks_without_following_symlinks(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "snapshot.json"
@@ -153,6 +200,28 @@ class StorageMeasurementTests(unittest.TestCase):
                 patch.object(storage_usage.os.path, "isdir", return_value=False),
             ):
                 self.assertEqual(storage_usage.allocated_bind_path(path, set()), 1536)
+
+    def test_bind_mount_counts_files_inside_a_nonempty_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "storage"
+            nested = root / "nested"
+            nested.mkdir(parents=True)
+            (root / "measurement.json").write_text("snapshot")
+            (nested / "other.json").write_text("other")
+            real_lstat = storage_usage.os.lstat
+
+            def fake_lstat(path):
+                details = real_lstat(path)
+                return SimpleNamespace(
+                    st_dev=details.st_dev,
+                    st_ino=details.st_ino,
+                    st_blocks=2,
+                    st_mode=details.st_mode,
+                )
+
+            with patch.object(storage_usage.os, "lstat", side_effect=fake_lstat):
+                measured = storage_usage.allocated_bind_path(root, set())
+        self.assertEqual(measured, 4 * 2 * 512)
 
     def test_compose_tmpfs_size_is_recorded_as_ram(self):
         parsed = storage_usage.parse_tmpfs_entry(
