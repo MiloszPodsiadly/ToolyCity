@@ -46,6 +46,48 @@ object ScheduledStopOccurrence:
       tripReference: TripReference,
       trip: Trip,
       sourceStop: SourceStopReference,
+      eventKind: ScheduledEventKind
+  ): Either[DomainError, ScheduledStopOccurrence] =
+    if trip == null then
+      Left(
+        InvalidObservation("scheduled stop occurrence fields must be present")
+      )
+    else
+      trip.scheduleTimezone match
+        case Some(scheduleTimezone) =>
+          fromWithTimezoneEvidence(
+            tripReference,
+            trip,
+            sourceStop,
+            eventKind,
+            scheduleTimezone
+          )
+        case None =>
+          Left(
+            InvalidObservation(
+              "scheduled stop occurrence requires an authoritative timezone"
+            )
+          )
+
+  private[domain] def from(
+      tripReference: TripReference,
+      trip: Trip,
+      sourceStop: SourceStopReference,
+      eventKind: ScheduledEventKind,
+      scheduleTimezone: ZoneId
+  ): Either[DomainError, ScheduledStopOccurrence] =
+    fromWithTimezoneEvidence(
+      tripReference,
+      trip,
+      sourceStop,
+      eventKind,
+      scheduleTimezone
+    )
+
+  private[domain] def fromWithTimezoneEvidence(
+      tripReference: TripReference,
+      trip: Trip,
+      sourceStop: SourceStopReference,
       eventKind: ScheduledEventKind,
       scheduleTimezone: ZoneId
   ): Either[DomainError, ScheduledStopOccurrence] =
@@ -54,6 +96,12 @@ object ScheduledStopOccurrence:
     then
       Left(
         InvalidObservation("scheduled stop occurrence fields must be present")
+      )
+    else if !trip.scheduleTimezone.contains(scheduleTimezone) then
+      Left(
+        InvalidObservation(
+          "scheduled stop occurrence timezone does not match the schedule"
+        )
       )
     else
       tripReference.status match

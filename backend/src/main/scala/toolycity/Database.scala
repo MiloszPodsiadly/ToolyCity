@@ -1,31 +1,37 @@
 package toolycity
 
 import cats.effect.{IO, Resource}
-import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 import org.flywaydb.core.Flyway
 import java.sql.Connection
 import scala.util.Using
 import scala.util.control.NonFatal
+import toolycity.persistence.CatalogRepository
+import toolycity.persistence.JdbcTransactionRunner
+import toolycity.persistence.ScheduleRepository
+import toolycity.persistence.ScheduleImportRepository
+import toolycity.persistence.RealtimeRepository
+import toolycity.persistence.RetentionRepository
+import toolycity.persistence.PersistenceTelemetry
 
-final class Database private (pool: HikariDataSource, timeoutSeconds: Int):
-  def transaction[A](work: Connection => A): IO[A] =
-    Resource.fromAutoCloseable(IO.blocking(pool.getConnection())).use {
-      connection =>
-        IO.blocking {
-          connection.setAutoCommit(false)
-          try
-            val result = work(connection)
-            connection.commit()
-            result
-          catch
-            case NonFatal(error) =>
-              try connection.rollback()
-              catch
-                case NonFatal(rollbackError) =>
-                  error.addSuppressed(rollbackError)
-              throw error
-        }
-    }
+final class Database private (
+    transactions: JdbcTransactionRunner,
+    timeoutSeconds: Int,
+    admissionTelemetry: StorageAdmissionTelemetry,
+    persistenceTelemetry: PersistenceTelemetry
+):
+  val catalog: CatalogRepository = CatalogRepository(transactions)
+  val schedules: ScheduleRepository = ScheduleRepository(transactions, catalog)
+  val scheduleImports: ScheduleImportRepository =
+    ScheduleImportRepository(transactions, schedules)
+  val storageAdmission: StorageAdmissionController =
+    StorageAdmissionController(transactions, admissionTelemetry)
+  val realtime: RealtimeRepository =
+    RealtimeRepository(transactions, storageAdmission)
+  val retention: RetentionRepository =
+    RetentionRepository(transactions, persistenceTelemetry)
+
+  private[toolycity] def transaction[A](work: Connection => A): IO[A] =
+    transactions.transaction(work)
 
   def ready: IO[Boolean] = transaction { connection =>
     Using.Manager { use =>
@@ -52,20 +58,30 @@ final class Database private (pool: HikariDataSource, timeoutSeconds: Int):
   }.handleError(_ => false)
 
 object Database:
-  def resource(config: DatabaseConfig): Resource[IO, Database] =
+  def resource(
+      config: DatabaseConfig,
+      persistenceTelemetry: PersistenceTelemetry = PersistenceTelemetry.noop,
+      admissionTelemetry: StorageAdmissionTelemetry =
+        StorageAdmissionTelemetry.noop
+  ): Resource[IO, Database] =
     val target = config.target
-    val open = IO.blocking {
-      val pool = new HikariConfig()
-      pool.setDataSource(target.dataSource(config.credentials))
-      pool.setPoolName("toolycity-postgres")
-      pool.setMaximumPoolSize(config.maxPoolSize)
-      pool.setMinimumIdle(0)
-      pool.setConnectionTimeout(target.timeoutSeconds * 1000L)
-      pool.setValidationTimeout(500L)
-      pool.setInitializationFailTimeout(-1L)
-      new HikariDataSource(pool)
-    }
-    Resource.fromAutoCloseable(open).map(new Database(_, target.timeoutSeconds))
+    JdbcTransactionRunner
+      .resource(
+        target.dataSource(config.credentials),
+        poolName = "toolycity-postgres",
+        maxPoolSize = config.maxPoolSize,
+        connectionTimeoutMillis = target.timeoutSeconds * 1000L,
+        validationTimeoutMillis = 500L,
+        telemetry = persistenceTelemetry
+      )
+      .map(
+        new Database(
+          _,
+          target.timeoutSeconds,
+          admissionTelemetry,
+          persistenceTelemetry
+        )
+      )
 
   def migrate(
       target: DatabaseTarget,
@@ -89,7 +105,8 @@ object Database:
         )
       case NonFatal(error) =>
         new IllegalStateException(
-          s"Database migration failed (${error.getClass.getSimpleName})"
+          s"Database migration failed (${error.getClass.getSimpleName})",
+          error
         )
     }
 

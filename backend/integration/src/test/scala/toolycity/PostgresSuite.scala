@@ -1,11 +1,19 @@
 package toolycity
 
 import cats.effect.{IO, Resource}
-import java.sql.{Connection, SQLException}
+import java.sql.Connection
 import javax.sql.DataSource
 import munit.CatsEffectSuite
+import org.flywaydb.core.Flyway
+import org.flywaydb.core.api.MigrationVersion
 import scala.concurrent.duration.*
 import scala.util.Using
+import toolycity.persistence.{
+  PersistenceError,
+  PersistenceFailureKind,
+  PersistenceTelemetry,
+  TelemetryOutcome
+}
 
 class PostgresSuite extends CatsEffectSuite:
   override val munitIOTimeout = 90.seconds
@@ -18,7 +26,7 @@ class PostgresSuite extends CatsEffectSuite:
       val target = fixture.database.target
       val admin = target.dataSource(fixture.admin)
       Database
-        .resource(fixture.database)
+        .resource(fixture.database.copy(maxPoolSize = 1))
         .use { database =>
           for
             before <- database.ready
@@ -41,11 +49,17 @@ class PostgresSuite extends CatsEffectSuite:
             )
             _ <- assertNoMigrationArtifacts(admin)
             _ <- executeAsAdmin(admin, "CREATE EXTENSION postgis")
-            first <- Database.migrate(target, fixture.migrator)
-            second <- Database.migrate(target, fixture.migrator)
-            _ = assertEquals((first, second), (1, 0))
+            first <- IntegrationServices.migrate(fixture)
+            second <- IntegrationServices.migrate(fixture)
+            _ = assertEquals((first, second), (15, 0))
             after <- database.ready
             _ = assertEquals(after, true)
+            _ <- Database
+              .resource(
+                fixture.database,
+                persistenceTelemetry = throwingPersistenceTelemetry
+              )
+              .use(db => db.transaction(_ => ()))
             _ <- database.transaction(checkPostgis)
             deniedDdl <- database
               .transaction(
@@ -72,6 +86,35 @@ class PostgresSuite extends CatsEffectSuite:
     }
   }
 
+  test("Flyway applies additive fixes cleanly to an existing V13 database") {
+    IntegrationServices.postgres.use { fixture =>
+      for
+        throughV13 <- IO.blocking(
+          migrateToV13(fixture.database.target, fixture.migrator)
+        )
+        _ = assertEquals(throughV13, 13)
+        afterV13 <- IntegrationServices.migrate(fixture)
+        _ = assertEquals(afterV13, 2)
+        ready <- Database.resource(fixture.database).use(_.ready)
+        _ = assert(ready)
+      yield ()
+    }
+  }
+
+  private def migrateToV13(
+      target: DatabaseTarget,
+      credentials: DatabaseCredentials
+  ): Int =
+    val configuration = Flyway
+      .configure()
+      .dataSource(target.dataSource(credentials))
+      .defaultSchema(DatabaseContract.schemaName)
+      .createSchemas(false)
+      .cleanDisabled(true)
+      .validateOnMigrate(true)
+    configuration.target(MigrationVersion.fromVersion("13"))
+    configuration.load().migrate().migrationsExecuted
+
   private def transactionFixture(admin: DataSource): Resource[IO, Unit] =
     def sql(command: String): IO[Unit] =
       IO.blocking(Using.resource(admin.getConnection())(execute(_, command)))
@@ -90,6 +133,29 @@ class PostgresSuite extends CatsEffectSuite:
 
   private def executeAsAdmin(admin: DataSource, sql: String): IO[Unit] =
     IO.blocking(Using.resource(admin.getConnection())(execute(_, sql)))
+
+  private val throwingPersistenceTelemetry: PersistenceTelemetry =
+    new PersistenceTelemetry:
+      def transactionCompleted(
+          outcome: TelemetryOutcome,
+          elapsedNanos: Long
+      ): Unit = throw new IllegalStateException("test telemetry failure")
+
+      def poolSnapshot(
+          active: Int,
+          idle: Int,
+          pending: Int,
+          maximum: Int
+      ): Unit = throw new IllegalStateException("test telemetry failure")
+
+      def sessionLockSnapshot(active: Int, maximum: Int): Unit =
+        throw new IllegalStateException("test telemetry failure")
+
+      def retentionCompleted(
+          outcome: TelemetryOutcome,
+          deletedRows: Long,
+          elapsedNanos: Long
+      ): Unit = throw new IllegalStateException("test telemetry failure")
 
   private def assertNoMigrationArtifacts(admin: DataSource): IO[Unit] =
     IO.blocking {
@@ -125,6 +191,20 @@ class PostgresSuite extends CatsEffectSuite:
 
   private def checkTransactions(database: Database): IO[Unit] =
     for
+      _ <- database.transaction { connection =>
+        assert(!connection.getAutoCommit)
+        connection.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE)
+        connection.setReadOnly(true)
+        execute(connection, "SELECT 1")
+      }
+      _ <- database.transaction { connection =>
+        assert(!connection.getAutoCommit)
+        assert(!connection.isReadOnly)
+        assertEquals(
+          connection.getTransactionIsolation,
+          Connection.TRANSACTION_READ_COMMITTED
+        )
+      }
       _ <- database.transaction(
         execute(_, "INSERT INTO tc001_transaction_test.fixture VALUES (1)")
       )
@@ -200,5 +280,7 @@ class PostgresSuite extends CatsEffectSuite:
       expected: String
   ): Unit =
     result match
-      case Left(sql: SQLException) => assertEquals(sql.getSQLState, expected)
+      case Left(error: PersistenceError) =>
+        assertEquals(error.sqlState, Some(expected))
+        assertEquals(error.kind, PersistenceFailureKind.Authorization)
       case _ => fail("Expected PostgreSQL permission error")

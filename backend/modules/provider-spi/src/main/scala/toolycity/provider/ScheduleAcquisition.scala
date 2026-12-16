@@ -74,6 +74,7 @@ object ScheduleChunk:
       case ScheduleRecord.ShapeValue(value)    => value == null
 
 final class ScheduleAcquisition[F[_]] private (
+    val request: ScheduleRequest,
     val version: ScheduleVersion,
     val chunks: Stream[F, Either[ProviderError, ScheduleChunk]]
 )
@@ -111,7 +112,7 @@ object ScheduleAcquisition:
           case Right(chunk) => validateChunk(request, version, chunk)
         }
         .takeThrough(_.isRight)
-      Right(new ScheduleAcquisition(version, validated))
+      Right(new ScheduleAcquisition(request, version, validated))
 
   private def validateProviderError(
       request: ScheduleRequest,

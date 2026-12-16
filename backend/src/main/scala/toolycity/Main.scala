@@ -10,7 +10,7 @@ import scala.concurrent.duration.*
 object Main extends IOApp:
   def server(
       config: AppConfig,
-      dependencies: Resource[IO, Map[Dependency, IO[Boolean]]]
+      dependencies: RuntimeMetrics => Resource[IO, Map[Dependency, IO[Boolean]]]
   ): Resource[IO, Server] =
     val logger = Slf4jLogger.getLoggerFromName[IO]("toolycity")
 
@@ -18,9 +18,9 @@ object Main extends IOApp:
       _ <- Resource.make(logger.info("Starting ToolyCity"))(_ =>
         logger.info("ToolyCity stopped")
       )
-      checks <- dependencies
       probes <- Resource.eval(ProbeSnapshot.create(config.health.maxSampleAge))
       metrics <- Resource.eval(RuntimeMetrics.create(logger, probes))
+      checks <- dependencies(metrics)
       ready <- Health.monitorUsingSnapshot(
         config.health,
         checks,
@@ -46,7 +46,10 @@ object Main extends IOApp:
         database <- DatabaseConfig.load
         messaging <- MessagingConfig.load
         _ <- validateRuntimeDeadlines(config, database)
-        code <- server(config, dependencies(database, messaging)).useForever
+        code <- server(
+          config,
+          metrics => dependencies(database, messaging, metrics)
+        ).useForever
       yield code
     case "migrate" :: Nil =>
       DatabaseConfig.migration.flatMap { (target, credentials) =>
@@ -95,10 +98,11 @@ object Main extends IOApp:
 
   private[toolycity] def dependencies(
       database: DatabaseConfig,
-      messaging: MessagingConfig
+      messaging: MessagingConfig,
+      metrics: RuntimeMetrics
   ): Resource[IO, Map[Dependency, IO[Boolean]]] =
     for
-      pool <- Database.resource(database)
+      pool <- Database.resource(database, metrics, metrics)
       kafka <- Broker.admin(messaging.broker.toString)
       redis <- Cache.resource(messaging.cache)
     yield Map(

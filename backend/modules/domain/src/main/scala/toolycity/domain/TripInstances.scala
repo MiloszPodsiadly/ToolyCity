@@ -319,7 +319,10 @@ object TripReference:
               case (Some(version), Some(calendar)) =>
                 if version.id != trip.scheduleVersionId ||
                   calendar.scheduleVersionId != version.id ||
-                  calendar.serviceId != trip.serviceId
+                  calendar.serviceId != trip.serviceId ||
+                  version.timeZone.exists(zone =>
+                    trip.scheduleTimezone.exists(_ != zone)
+                  )
                 then unresolved(TripResolutionReason.ConflictingHints)
                 else if version.effectivePeriod.exists(period =>
                     date.value.isBefore(period.start) ||

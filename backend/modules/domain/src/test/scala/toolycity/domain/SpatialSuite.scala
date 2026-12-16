@@ -61,6 +61,18 @@ final class SpatialSuite extends FunSuite:
     assert(ShapeDistance.from(-1.0, DistanceUnit.Metres).isLeft)
   }
 
+  test("nearby search radii are finite, nonnegative and capped in metres") {
+    assertEquals(right(NearbyRadius.fromMetres(0.0)).metres, 0.0)
+    assertEquals(
+      right(NearbyRadius.fromMetres(NearbyRadius.maximumMetres)).metres,
+      NearbyRadius.maximumMetres
+    )
+    assert(NearbyRadius.fromMetres(-1.0).isLeft)
+    assert(NearbyRadius.fromMetres(Double.NaN).isLeft)
+    assert(NearbyRadius.fromMetres(Double.PositiveInfinity).isLeft)
+    assert(NearbyRadius.fromMetres(NearbyRadius.maximumMetres + 1.0).isLeft)
+  }
+
   test(
     "bounding boxes reject reversed axes and unsupported antimeridian crossing"
   ) {

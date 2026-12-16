@@ -1,34 +1,53 @@
 # ToolyCity
 
-ToolyCity is a real-time urban mobility platform for public transport data. Its goal is to bring together verified information from city transport providers and make it useful to passengers through a map, service information and a public API.
+ToolyCity is a real-time urban mobility platform for public transport data. Its backend foundation uses Scala 3, PostgreSQL 19 with PostGIS, Kafka and Redis. Provider integrations and the passenger-facing application are planned for later stages.
 
-The project is currently building its backend foundation. The repository contains a Scala 3 service with health and readiness endpoints, PostgreSQL 19 with PostGIS, Kafka and Redis integrations, database migrations, and a local container environment.
+## Local runtime
 
-The product is being developed around real provider data, bounded storage, clear service health, and integrations that can be added city by city. Transit-provider features and the passenger-facing web application are planned for later stages.
+Create `.env` once from the example. Do not replace an existing `.env` file.
 
-## Getting Started
+```sh
+cp .env.example .env
+```
 
-ToolyCity runs entirely in Docker, including the Scala backend, database migrations, PostgreSQL with PostGIS, Apache Kafka and Redis.
+PowerShell:
 
-### Prerequisites
+```powershell
+Copy-Item .env.example .env
+```
 
-- Docker Compose v2
-- A configured `.env` file based on `.env.example`
+Start the application:
 
-Create the local environment file:
+```sh
+docker compose --env-file infrastructure/docker/images.env --env-file .env up -d --build
+```
 
-Linux:
+Stop it while preserving project data:
 
-    cp .env.example .env
+```sh
+docker compose --env-file infrastructure/docker/images.env --env-file .env down
+```
 
-### Start ToolyCity
+`/health/live` reports whether the backend process is running. `/health/ready` reports dependency and migration readiness. `/metrics` exposes readiness, persistence, import, retention and storage admission metrics. Readiness alone does not permit storage-growing writes; those require a fresh, complete accepted host measurement and available capacity.
 
-    docker compose --env-file infrastructure/docker/images.env --env-file .env up -d --build
-
-### Stop ToolyCity
-
-    docker compose --env-file infrastructure/docker/images.env --env-file .env down
+To check the latest storage evidence at `/metrics`, look for `toolycity_storage_evidence_state{state="accepted"} 1`, `toolycity_storage_last_accepted_measurement_fresh 1` and `toolycity_storage_observed_allocated_bytes_available 1`. A ready backend can still deny a write when its reservation or capacity check fails.
 
 ## Storage measurement
 
-The 50 GB planning allocation is 16 GB PostgreSQL, 8 GB Kafka, 2 GB Redis, 4 GB logs and monitoring, and 20 GB reserve; the normal target is 30 GB. At one Kafka partition and replica, broker retention starts at 64 MiB per partition, plus an active 8 MiB segment, indexes and deletion lag. KRaft metadata has 64 MiB/24-hour retention with 8 MiB segments; `__consumer_offsets` has one partition, one replica and 60-minute retention, while `__transaction_state` has one partition, one replica and 8 MiB segments. These retention settings, compacted internal logs, PostgreSQL `max_wal_size`/per-process `temp_file_limit`, and log rotation are soft limits, not a hard storage cap.
+The host collector writes `.local/storage/measurement.json`, mounted read-only in the backend. Run one collection with Python 3 and Docker Compose access:
+
+```sh
+python scripts/storage-usage.py
+```
+
+To refresh in the foreground every three minutes, stop it with Ctrl+C:
+
+```sh
+python scripts/storage-usage.py --watch --interval-seconds 180
+```
+
+Each scan is bounded to 120 seconds. A successfully collected partial or invalid result may atomically replace the snapshot, but it cannot admit storage-growing operations. If publication fails or no trustworthy result can be produced, the existing file is not refreshed and expires normally. The collector needs the host account to inspect this Compose project and its storage paths through Docker. It does not grant extra permissions to the backend.
+
+The 50 GB ceiling is a design limit with a 30 GB normal target: 16 GB for PostgreSQL, 8 GB for Kafka, 2 GB for Redis, 4 GB for logs and monitoring, and 20 GB reserved for WAL, staging and overhead. These allocations and service retention settings do not enforce a project-wide disk quota. On Windows with Docker Desktop, per-project physical quota enforcement and complete allocation coverage are **NOT VERIFIED**; Docker's shared virtual disk is not a ToolyCity quota. A physical quota test is not run on this host. The 50 GB acceptance gate remains open until a bounded test succeeds on a supported isolated filesystem.
+
+For an opt-in small physical-limit check, use a disposable Linux VM and a dedicated Docker daemon whose data root is on a newly created fixed-size filesystem. Before starting the test, verify the daemon path with `docker info --format '{{.DockerRootDir}}'`, confirm its device with `findmnt`, and record capacity/free bytes with `df -B1`. Use a uniquely named temporary project with empty volumes and a bounded PostgreSQL write test: preserve a committed marker, reach real `ENOSPC` within fixed byte and time limits, verify the failed transaction leaves the marker intact, free only the test allocation, and verify database recovery. Remove only the test-created filesystem, mount and project. A single-volume result does not prove a project-wide cap: every database/WAL/temp path, Kafka/Redis data, container layer, log and diagnostic path must be shown on the capped device. Do not run this procedure on existing Docker data or the shared Docker Desktop disk.

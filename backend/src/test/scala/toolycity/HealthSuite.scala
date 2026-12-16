@@ -14,6 +14,7 @@ import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.time.{Duration as JavaDuration}
 import scala.concurrent.duration.*
+import toolycity.persistence.TelemetryOutcome
 
 class HealthSuite extends CatsEffectSuite:
   private val health = HealthConfig(20.millis, 200.millis)
@@ -153,6 +154,141 @@ class HealthSuite extends CatsEffectSuite:
     yield ()
   }
 
+  test("operational metrics expose bounded persistence and storage state") {
+    val logger = Slf4jLogger.getLoggerFromName[IO]("toolycity-metrics-test")
+    val sampledAt = java.time.Instant.now().minusSeconds(600)
+    val measurement = StorageMeasurement(
+      completeness = MeasurementCompleteness.Complete,
+      observedAllocatedBytes = Some(1234L),
+      allocatedBytes = Map("postgres_volume" -> 1234L),
+      unavailableSources = Map.empty,
+      invalidSources = Map.empty,
+      sampledAt = sampledAt,
+      projectName = "toolycity",
+      storageIdentity = "a" * 64,
+      expectedSources = Set("postgres_volume"),
+      allocatedBytesByService = Map("postgres" -> 1234L),
+      coverageStatus = "complete",
+      inventoryStatus = "complete",
+      spaceAvailability = StorageSpaceAvailability(
+        "available",
+        Some(5000L),
+        1,
+        1,
+        Map.empty
+      ),
+      hostStorage = HostStorageMeasurement(
+        "unavailable",
+        None,
+        "outside test scope"
+      ),
+      coveredGrowthWatermark = Some(0L)
+    )
+
+    for
+      snapshot <- ProbeSnapshot.create(health.maxSampleAge)
+      metrics <- RuntimeMetrics.create(logger, snapshot)
+      _ = metrics.transactionCompleted(TelemetryOutcome.Success, 1_000_000_000L)
+      _ = metrics.transactionCompleted(TelemetryOutcome.Failure, 500_000_000L)
+      _ = metrics.poolSnapshot(2, 1, 1, 4)
+      _ = metrics.sessionLockSnapshot(1, 2)
+      _ = metrics.retentionCompleted(TelemetryOutcome.Success, 5L, 2_000_000L)
+      _ = metrics.retentionCompleted(TelemetryOutcome.Failure, 0L, 1_000_000L)
+      _ = metrics.importCompleted(TelemetryOutcome.Success, 3_000_000_000L)
+      _ = metrics.importCompleted(TelemetryOutcome.Failure, 1_000_000L)
+      _ = metrics.importPhase(ScheduleImportMetricPhase.Begun)
+      _ = metrics.importPhase(ScheduleImportMetricPhase.Staging)
+      _ = metrics.importPhase(ScheduleImportMetricPhase.Materializing)
+      _ = metrics.importPhase(ScheduleImportMetricPhase.Ready)
+      _ = metrics.importPhase(ScheduleImportMetricPhase.Failed)
+      _ = metrics.importBatchCompleted()
+      _ = metrics.measurementAccepted(
+        StorageGrowthKind.RealtimeHistory,
+        measurement,
+        StorageReservationMetrics(300L, 100L, 25L)
+      )
+      _ = metrics.admissionDenied(
+        StorageGrowthKind.RealtimeHistory,
+        StorageAdmissionDenial.MeasurementStale
+      )
+      _ = metrics.admissionDenied(
+        StorageGrowthKind.ScheduleImport,
+        StorageAdmissionDenial.MeasurementIncomplete
+      )
+      _ = metrics.admissionDenied(
+        StorageGrowthKind.ScheduleImport,
+        StorageAdmissionDenial.MeasurementUnavailable
+      )
+      _ <- metrics.request("private-provider-42")(IO.unit)
+      response <- metrics.routes.orNotFound
+        .run(Request[IO](uri = uri"/metrics"))
+      body <- response.bodyText.compile.string
+      _ = assert(
+        body.contains("toolycity_db_transactions_total{outcome=\"success\"} 1")
+      )
+      _ = assert(
+        body.contains("toolycity_db_transactions_total{outcome=\"failure\"} 1")
+      )
+      _ = assert(
+        body.contains("toolycity_db_transaction_duration_seconds_count 2")
+      )
+      _ = assert(body.contains("toolycity_hikari_connections_active 2"))
+      _ = assert(body.contains("toolycity_hikari_connections_pending 1"))
+      _ = assert(body.contains("toolycity_session_lock_connections_maximum 2"))
+      _ = assert(
+        body.contains(
+          "toolycity_retention_operations_total{outcome=\"success\"} 1"
+        )
+      )
+      _ = assert(body.contains("toolycity_retention_deleted_rows_total 5"))
+      _ = assert(
+        body.contains("toolycity_schedule_imports_total{outcome=\"success\"} 1")
+      )
+      _ = assert(
+        body.contains("toolycity_schedule_imports_total{outcome=\"failure\"} 1")
+      )
+      _ = assert(body.contains("toolycity_schedule_import_batches_total 1"))
+      _ = assert(
+        body.contains(
+          "toolycity_storage_admissions_total{growth=\"realtime_history\",outcome=\"accepted\"} 1"
+        )
+      )
+      _ = assert(
+        body.contains(
+          "toolycity_storage_admission_denials_total{growth=\"schedule_import\",reason=\"measurement_incomplete\"} 1"
+        )
+      )
+      _ = assert(
+        body.contains(
+          "toolycity_storage_admission_denials_total{growth=\"realtime_history\",reason=\"measurement_stale\"} 1"
+        )
+      )
+      _ = assert(
+        body.contains(
+          "toolycity_storage_last_accepted_measurement_state{state=\"complete\"} 1"
+        )
+      )
+      _ = assert(
+        body.contains("toolycity_storage_last_accepted_measurement_fresh 0")
+      )
+      _ = assert(
+        body.contains("toolycity_storage_observed_allocated_bytes 1234")
+      )
+      _ = assert(body.contains("toolycity_storage_active_reserved_bytes 300"))
+      _ = assert(body.contains("toolycity_storage_active_consumed_bytes 100"))
+      _ = assert(body.contains("toolycity_storage_uncovered_growth_bytes 25"))
+      _ = assert(
+        body.contains("toolycity_storage_evidence_state{state=\"missing\"} 1")
+      )
+      _ = assert(
+        body.contains(
+          "toolycity_http_request_duration_seconds_count{route=\"other\"} 1"
+        )
+      )
+      _ = assert(!body.contains("private-provider-42"))
+    yield ()
+  }
+
   test("closing the monitor cancels an active periodic probe") {
     for
       first <- Ref.of[IO, Boolean](true)
@@ -200,7 +336,7 @@ class HealthSuite extends CatsEffectSuite:
           released.complete(()).void
         )
         _ <- Main
-          .server(appConfig, dependencies)
+          .server(appConfig, _ => dependencies)
           .use { server =>
             started.complete(
               Port.fromInt(server.address.getPort).get
@@ -223,7 +359,7 @@ class HealthSuite extends CatsEffectSuite:
   test("releases dependencies when listener startup fails") {
     for
       released <- Deferred[IO, Unit]
-      _ <- Main.server(appConfig, Resource.pure(allUp)).use { active =>
+      _ <- Main.server(appConfig, _ => Resource.pure(allUp)).use { active =>
         val occupied =
           appConfig.copy(http =
             appConfig.http.copy(port = Port.fromInt(active.address.getPort).get)
@@ -231,7 +367,7 @@ class HealthSuite extends CatsEffectSuite:
         val dependencies =
           Resource.make(IO.pure(allUp))(_ => released.complete(()).void)
         Main
-          .server(occupied, dependencies)
+          .server(occupied, _ => dependencies)
           .use(_ => IO.unit)
           .attempt
           .map(result => assert(result.isLeft))

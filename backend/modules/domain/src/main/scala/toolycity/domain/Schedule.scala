@@ -1,5 +1,7 @@
 package toolycity.domain
 
+import java.time.ZoneId
+
 enum TimepointPrecision:
   case Exact
   case Approximate
@@ -156,7 +158,8 @@ final class Trip private (
     val headsign: Option[String],
     val shapeId: Option[ShapeId],
     val stopTimes: Vector[StopTime],
-    val frequencyWindows: Vector[FrequencyWindow]
+    val frequencyWindows: Vector[FrequencyWindow],
+    val scheduleTimezone: Option[ZoneId]
 )
 
 object Trip:
@@ -169,7 +172,8 @@ object Trip:
       headsign: Option[String],
       shapeId: Option[ShapeId],
       stopTimes: Vector[StopTime],
-      frequencyWindows: Vector[FrequencyWindow]
+      frequencyWindows: Vector[FrequencyWindow],
+      scheduleTimezone: Option[ZoneId] = None
   ): Either[DomainError, Trip] =
     if IdentifierValidation.isNull(
         id
@@ -177,14 +181,16 @@ object Trip:
         routeId
       ) || IdentifierValidation.isNull(serviceId)
     then Left(InvalidSchedule("trip identity and references must be present"))
-    else if directionId == null || headsign == null || shapeId == null || stopTimes == null || frequencyWindows == null
+    else if directionId == null || headsign == null || shapeId == null || stopTimes == null || frequencyWindows == null || scheduleTimezone == null
     then
       Left(
         InvalidSchedule("trip optional fields and collections must be present")
       )
     else if directionId.exists(IdentifierValidation.isNull) || shapeId.exists(
         IdentifierValidation.isNull
-      ) || headsign.exists(_ == null)
+      ) || headsign.exists(_ == null) || scheduleTimezone.exists(
+        IdentifierValidation.isNull
+      )
     then
       Left(
         InvalidSchedule(
@@ -233,7 +239,8 @@ object Trip:
             headsign,
             shapeId,
             stopTimes,
-            frequencyWindows
+            frequencyWindows,
+            scheduleTimezone
           )
         )
 
