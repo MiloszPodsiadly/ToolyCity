@@ -853,6 +853,56 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
       assert(wasCanceled)
   }
 
+  test("the resolver shares one deadline across successive evidence reads") {
+    val provider = right(ProviderId.from("resolver-cumulative-timeout"))
+    val datasetId = right(DatasetId.from(provider, "cumulative"))
+    val fixture = schedule(datasetId, "cumulative", date("2026-06-15"))
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      delegate = reader(calls, Vector(fixture))
+      delay = IO.sleep(45.millis)
+      delayedReader = new GtfsScheduleEvidenceReader[IO]:
+        override def versionSelections(
+            id: DatasetId,
+            references: Vector[(LocalDate, TripId)],
+            hint: Option[SourceReferenceValue]
+        ): IO[Map[(LocalDate, TripId), ScheduleVersionSelection]] =
+          delay *> delegate.versionSelections(id, references, hint)
+
+        override def findVersion(
+            id: ScheduleVersionId
+        ): IO[Option[ScheduleVersion]] =
+          delay *> delegate.findVersion(id)
+
+        override def findTrip(
+            id: ScheduleVersionId,
+            tripId: TripId
+        ): IO[Option[Trip]] = delay *> delegate.findTrip(id, tripId)
+
+        override def findCalendar(
+            id: ScheduleVersionId,
+            serviceId: ServiceId
+        ): IO[Option[ServiceCalendar]] =
+          delay *> delegate.findCalendar(id, serviceId)
+      limits = GtfsLimits
+        .create(GtfsLimits.DefaultValues.copy(maxElapsed = 120.millis))
+        .toOption
+        .get
+      resolver = GtfsTripResolver[IO](delayedReader, limits).toOption.get
+      result <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(sourceReference(fixture)),
+        Some(sourceVersionHint(fixture))
+      )
+      completedReads <- calls.get
+    yield
+      assertEquals(result, Left(GtfsTripResolutionError.ResolutionTimedOut))
+      assert(completedReads.contains("selection"))
+      assert(completedReads.contains("version"))
+      assert(!completedReads.contains("calendar"))
+  }
+
   test(
     "delay enrichment keeps service-day and stop-sequence evidence and preserves partial diagnostics"
   ) {

@@ -3,9 +3,11 @@ package toolycity.persistence
 import cats.effect.{IO, Outcome, Resource}
 import cats.effect.std.Semaphore
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
-import java.sql.{Connection, SQLException}
+import java.sql.{Connection, SQLException, Statement}
 import javax.sql.DataSource
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.ForkJoinPool
+import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
@@ -220,6 +222,61 @@ final class JdbcTransactionRunner private (
       }
     }
 
+  /** Runs bounded, read-only evidence work without changing write transactions.
+    */
+  def readTransaction[A](
+      timeout: FiniteDuration
+  )(work: Connection => A): IO[A] =
+    if timeout <= Duration.Zero || work == null then
+      IO.raiseError(JdbcTransactionRunner.readDeadlineExceeded())
+    else
+      IO.monotonic.flatMap { started =>
+        val checkout = IO
+          .interruptibleMany(pool.getConnection())
+          .timeoutTo(
+            timeout,
+            IO.raiseError(JdbcTransactionRunner.readDeadlineExceeded())
+          )
+        val operation = Resource
+          .makeFull[IO, Connection](poll =>
+            poll(checkout).flatTap(_ => IO.delay(recordPoolSnapshot()))
+          )(connection =>
+            IO.blocking(connection.close())
+              .guarantee(IO.delay(recordPoolSnapshot()))
+          )
+          .use { connection =>
+            IO.monotonic.flatMap { now =>
+              val remaining = timeout - (now - started)
+              if remaining <= Duration.Zero then
+                IO.raiseError(JdbcTransactionRunner.readDeadlineExceeded())
+              else
+                val context = new JdbcTransactionRunner.ReadOperationContext
+                IO.interruptibleMany(
+                  runReadTransaction(connection, remaining, context, work)
+                ).onCancel(
+                  IO.blocking(context.cancel()).handleError(_ => ())
+                )
+            }
+          }
+        operation.guaranteeCase { outcome =>
+          IO.monotonic.flatMap { finished =>
+            val result = outcome match
+              case Outcome.Succeeded(_) => TelemetryOutcome.Success
+              case Outcome.Errored(_)   => TelemetryOutcome.Failure
+              case Outcome.Canceled()   => TelemetryOutcome.Canceled
+            IO.delay {
+              recordPoolSnapshot()
+              recordTelemetry(
+                telemetry.transactionCompleted(
+                  result,
+                  math.max(0L, (finished - started).toNanos)
+                )
+              )
+            }
+          }
+        }
+      }
+
   private def recordPoolSnapshot(): Unit =
     val bean = pool.getHikariPoolMXBean
     if bean != null then
@@ -276,6 +333,83 @@ final class JdbcTransactionRunner private (
             case failure => restorationErrors.foreach(failure.addSuppressed)
       }
 
+  private def runReadTransaction[A](
+      connection: Connection,
+      timeout: FiniteDuration,
+      context: JdbcTransactionRunner.ReadOperationContext,
+      work: Connection => A
+  ): A =
+    var originalState: Option[ReadConnectionState] = None
+    var transactionStarted = false
+    var primaryFailure: Throwable = null
+    var deadlineNanos = 0L
+
+    try
+      val state = ReadConnectionState(
+        autoCommit = connection.getAutoCommit,
+        readOnly = connection.isReadOnly,
+        isolation = connection.getTransactionIsolation,
+        networkTimeoutMillis = connection.getNetworkTimeout
+      )
+      originalState = Some(state)
+      connection.setNetworkTimeout(
+        ForkJoinPool.commonPool(),
+        JdbcTransactionRunner.networkTimeoutMillis(timeout)
+      )
+      connection.setAutoCommit(false)
+      transactionStarted = true
+      deadlineNanos = System.nanoTime() + timeout.toNanos
+      JdbcTransactionRunner.withReadDeadline(deadlineNanos, context) {
+        JdbcTransactionRunner.applyReadDeadline(connection)
+        val result = work(connection)
+        JdbcTransactionRunner.ensureReadDeadline()
+        connection.commit()
+        result
+      }
+    catch
+      case error =>
+        val mapped = PersistenceError.from(error)
+        if transactionStarted then
+          try connection.rollback()
+          catch
+            case rollbackError =>
+              mapped.addSuppressed(rollbackError)
+              pool.evictConnection(connection)
+        primaryFailure = mapped
+        throw mapped
+    finally
+      originalState.foreach { state =>
+        val restorationErrors = restoreReadState(connection, state)
+        if restorationErrors.nonEmpty then
+          pool.evictConnection(connection)
+          primaryFailure match
+            case null =>
+              val mapped = PersistenceError.from(restorationErrors.head)
+              restorationErrors.tail.foreach(mapped.addSuppressed)
+              throw mapped
+            case failure => restorationErrors.foreach(failure.addSuppressed)
+      }
+
+  private def restoreReadState(
+      connection: Connection,
+      state: ReadConnectionState
+  ): List[Throwable] =
+    val errors = List.newBuilder[Throwable]
+    def restore(action: => Unit): Unit =
+      try action
+      catch case error => errors += error
+
+    restore(connection.setTransactionIsolation(state.isolation))
+    restore(connection.setReadOnly(state.readOnly))
+    restore(connection.setAutoCommit(state.autoCommit))
+    restore(
+      connection.setNetworkTimeout(
+        ForkJoinPool.commonPool(),
+        state.networkTimeoutMillis
+      )
+    )
+    errors.result()
+
   private def restoreState(
       connection: Connection,
       state: ConnectionState
@@ -296,9 +430,93 @@ private final case class ConnectionState(
     isolation: Int
 )
 
+private final case class ReadConnectionState(
+    autoCommit: Boolean,
+    readOnly: Boolean,
+    isolation: Int,
+    networkTimeoutMillis: Int
+)
+
 object JdbcTransactionRunner:
   private val AdvisoryLockConnections = 2
   private val AdvisoryLockWait = 5.seconds
+  private val activeReadDeadline = new ThreadLocal[java.lang.Long]
+  private val activeReadContext = new ThreadLocal[ReadOperationContext]
+
+  private[persistence] final class ReadOperationContext:
+    private val activeStatement = new AtomicReference[Statement](null)
+
+    private[persistence] def register(statement: Statement): Unit =
+      activeStatement.set(statement)
+
+    private[persistence] def clear(statement: Statement): Unit =
+      activeStatement.compareAndSet(statement, null)
+
+    private[persistence] def cancel(): Unit =
+      Option(activeStatement.get()).foreach(_.cancel())
+
+  private[persistence] def withReadDeadline[A](
+      deadlineNanos: Long,
+      context: ReadOperationContext
+  )(operation: => A): A =
+    val previous = activeReadDeadline.get()
+    val previousContext = activeReadContext.get()
+    activeReadDeadline.set(deadlineNanos)
+    activeReadContext.set(context)
+    try operation
+    finally
+      if previous == null then activeReadDeadline.remove()
+      else activeReadDeadline.set(previous)
+      if previousContext == null then activeReadContext.remove()
+      else activeReadContext.set(previousContext)
+
+  private[persistence] def registerReadStatement(statement: Statement): Unit =
+    Option(activeReadContext.get()).foreach(_.register(statement))
+
+  private[persistence] def clearReadStatement(statement: Statement): Unit =
+    Option(activeReadContext.get()).foreach(_.clear(statement))
+
+  private[persistence] def applyReadDeadline(connection: Connection): Unit =
+    Option(activeReadDeadline.get()).foreach { deadline =>
+      val remainingNanos = deadline.longValue() - System.nanoTime()
+      if remainingNanos <= 0L then throw readDeadlineExceeded()
+      val millis = math.max(1L, (remainingNanos + 999999L) / 1000000L)
+      val statement = connection.prepareStatement(
+        "SELECT set_config('statement_timeout', ?, true), set_config('lock_timeout', ?, true)"
+      )
+      registerReadStatement(statement)
+      try
+        statement.setString(1, s"${millis}ms")
+        statement.setString(2, s"${millis}ms")
+        val result = statement.executeQuery()
+        try
+          if !result.next() then
+            throw new SQLException(
+              "could not apply read deadline",
+              "57014"
+            )
+        finally result.close()
+      finally
+        clearReadStatement(statement)
+        statement.close()
+    }
+
+  private[persistence] def ensureReadDeadline(): Unit =
+    Option(activeReadDeadline.get()).foreach { deadline =>
+      if System.nanoTime() >= deadline.longValue() then
+        throw readDeadlineExceeded()
+    }
+
+  private def readDeadlineExceeded(): PersistenceError =
+    PersistenceError
+      .from(
+        new SQLException("read deadline exceeded", "57014")
+      )
+      .asInstanceOf[PersistenceError]
+
+  private def networkTimeoutMillis(timeout: FiniteDuration): Int =
+    val millis = math.max(1L, (timeout.toNanos + 999999L) / 1000000L)
+    math.min(Int.MaxValue.toLong, millis + 1000L).toInt
 
   def resource(
       dataSource: DataSource,

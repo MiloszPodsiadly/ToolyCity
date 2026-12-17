@@ -545,6 +545,7 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
             )
             storedArea <- db.schedules.findStopArea(v1, areaId)
             _ = assertEquals(storedArea.flatMap(_.position), Some(position))
+            _ = assertEquals(storedArea.flatMap(_.wheelchairBoarding), None)
             storedStop <- db.schedules.findStop(v1, stopId)
             _ = assertEquals(storedStop.flatMap(_.parentAreaId), Some(areaId))
             _ = assertEquals(

@@ -44,6 +44,26 @@ final class StorageAdmissionController private (
         scheduleMaxBytes
       )
 
+  override def reserveForAttempt(
+      attemptId: UUID,
+      datasetId: toolycity.domain.DatasetId,
+      maxRows: Long,
+      maxBytes: Long
+  ): IO[ScheduleStorageReservation] =
+    if attemptId == null || datasetId == null then
+      IO.raiseError(rejected("schedule import reservation is invalid"))
+    else
+      reserveDurably(
+        UUID.randomUUID(),
+        "schedule_import",
+        attemptId.toString,
+        StorageGrowthKind.ScheduleImport,
+        maxRows,
+        maxBytes,
+        scheduleMaxRows,
+        scheduleMaxBytes
+      )
+
   override def reserve(
       reservationId: UUID,
       rows: Long,

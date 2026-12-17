@@ -57,7 +57,7 @@ object GtfsRealtimeParser:
       F.pure(Left(failure(GtfsFailureCategory.Malformed)))
     else
       val work = GtfsParserConcurrency
-        .permit[F](limits.maxConcurrentAcquisitions)
+        .permit[F](limits.maxConcurrentAcquisitions, limits.maxElapsed)
         .use { _ =>
           input.bytes
             .use(stream => readBounded(stream, limits.maxRealtimeBytes))
@@ -76,10 +76,16 @@ object GtfsRealtimeParser:
                 }
             }
         }
-      work.timeoutTo(
-        limits.maxElapsed,
-        F.pure(Left(failure(GtfsFailureCategory.DeadlineExceeded)))
-      )
+      work
+        .handleError {
+          case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
+            Left(failure(GtfsFailureCategory.DeadlineExceeded))
+          case _ => Left(failure(GtfsFailureCategory.Malformed))
+        }
+        .timeoutTo(
+          limits.maxElapsed,
+          F.pure(Left(failure(GtfsFailureCategory.DeadlineExceeded)))
+        )
 
   private def readBounded[F[_]: Async](
       stream: Stream[F, Byte],

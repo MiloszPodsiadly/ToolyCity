@@ -25,10 +25,23 @@ private[gtfs] final case class GtfsPartitionStats(
     retainedStopTimeRows: Long
 )
 
+private[gtfs] final case class GtfsPeriodEvidence(
+    feedVersion: Option[String],
+    timeZone: ZoneId,
+    publisherStart: Option[LocalDate],
+    publisherEnd: Option[LocalDate],
+    firstServiceDate: Option[LocalDate],
+    lastServiceDate: Option[LocalDate],
+    hasBoundedServiceDate: Boolean,
+    feedRecord: Option[Long],
+    ignoredOptionalTableCount: Int
+)
+
 final class GtfsParsedSchedule private[gtfs] (
     val metadata: GtfsScheduleMetadata,
     val records: Vector[ScheduleRecord],
-    private[gtfs] val stats: GtfsPartitionStats
+    private[gtfs] val stats: GtfsPartitionStats,
+    private[gtfs] val periodEvidence: GtfsPeriodEvidence
 )
 
 object GtfsScheduleParser:
@@ -1003,10 +1016,11 @@ object GtfsScheduleParser:
         }
       weeklyDates ++ addedDates
 
-    private def effectivePeriodFor(
+    private def periodEvidenceFor(
         referencedServiceIds: Set[String],
-        sourceInfo: Option[FeedInfoRow]
-    ): Option[EffectivePeriod] =
+        sourceInfo: Option[FeedInfoRow],
+        timeZone: ZoneId
+    ): GtfsPeriodEvidence =
       sourceInfo.foreach { info =>
         if info.startDate.exists(start =>
             info.endDate.exists(_.isBefore(start))
@@ -1019,53 +1033,26 @@ object GtfsScheduleParser:
             GtfsFailureCategory.Malformed
           )
       }
-      if referencedServiceIds.isEmpty then return None
       val evidence = referencedServiceIds.toVector.flatMap(serviceId =>
         serviceEvidenceDates(serviceId, None, None)
       )
-      if evidence.isEmpty then
-        throw abort(
-          "calendar.txt",
-          None,
-          Some("service_id"),
-          GtfsFailureCategory.Malformed
-        )
-      val calendarStart = evidence.min
-      val calendarEnd = evidence.max
-      val start = sourceInfo
-        .flatMap(_.startDate)
-        .fold(calendarStart) { value =>
-          if value.isAfter(calendarStart) then value else calendarStart
-        }
-      val end = sourceInfo
-        .flatMap(_.endDate)
-        .fold(calendarEnd) { value =>
-          if value.isBefore(calendarEnd) then value else calendarEnd
-        }
-      if start.isAfter(end) then
-        throw abort(
-          "feed_info.txt",
-          sourceInfo.map(_.record),
-          None,
-          GtfsFailureCategory.InvalidReference
-        )
-      val boundedEvidence = referencedServiceIds.toVector.flatMap(serviceId =>
-        serviceEvidenceDates(serviceId, Some(start), Some(end))
+      val boundedEvidence = referencedServiceIds.toVector.exists(serviceId =>
+        serviceEvidenceDates(
+          serviceId,
+          sourceInfo.flatMap(_.startDate),
+          sourceInfo.flatMap(_.endDate)
+        ).nonEmpty
       )
-      if boundedEvidence.isEmpty then
-        throw abort(
-          "feed_info.txt",
-          sourceInfo.map(_.record),
-          None,
-          GtfsFailureCategory.InvalidReference
-        )
-      Some(
-        domain(
-          "feed_info.txt",
-          sourceInfo.map(_.record).getOrElse(1L),
-          None,
-          EffectivePeriod.from(start, end)
-        )
+      GtfsPeriodEvidence(
+        sourceInfo.flatMap(_.version),
+        timeZone,
+        sourceInfo.flatMap(_.startDate),
+        sourceInfo.flatMap(_.endDate),
+        evidence.minOption,
+        evidence.maxOption,
+        boundedEvidence,
+        sourceInfo.map(_.record),
+        ignoredOptionalTables
       )
 
     private def build(): GtfsParsedSchedule =
@@ -1258,10 +1245,24 @@ object GtfsScheduleParser:
           Some("stop_id"),
           StopAreaId.from(namespace, rawId)
         )
+        val wheelchairValue = row.wheelchairBoarding.getOrElse(0)
+        val wheelchair = Some(
+          wheelchairValue match
+            case 0 => AccessibilityStatus.Unknown
+            case 1 => AccessibilityStatus.Accessible
+            case 2 => AccessibilityStatus.NotAccessible
+            case _ =>
+              throw abort(
+                "stops.txt",
+                Some(row.record),
+                Some("wheelchair_boarding"),
+                GtfsFailureCategory.Malformed
+              )
+        )
         add(
           "stops.txt",
           row.record,
-          StopArea.from(id, row.name, position),
+          StopArea.from(id, row.name, position, wheelchair),
           static = true
         )(
           ScheduleRecord.StopAreaValue.apply
@@ -1647,10 +1648,17 @@ object GtfsScheduleParser:
         )
 
       val sourceInfo = feedInfo.headOption
-      val effectivePeriod = effectivePeriodFor(
+      val periodEvidence = periodEvidenceFor(
         referencedServiceIds,
-        sourceInfo
+        sourceInfo,
+        zone
       )
+      val effectivePeriod =
+        if validateVersionPeriod then
+          effectivePeriodFromEvidence(periodEvidence) match
+            case Left(error)   => throw abort(error.diagnostic)
+            case Right(period) => period
+        else None
       if validateVersionPeriod then
         version.effectivePeriod.foreach { existing =>
           if !effectivePeriod.contains(existing) then
@@ -1664,7 +1672,7 @@ object GtfsScheduleParser:
       val output = records.result()
       new GtfsParsedSchedule(
         GtfsScheduleMetadata(
-          sourceInfo.flatMap(_.version),
+          periodEvidence.feedVersion,
           effectivePeriod,
           zone,
           ignoredOptionalTables
@@ -1674,7 +1682,8 @@ object GtfsScheduleParser:
           retainedBytes,
           trips.size,
           stopTimesByTrip.valuesIterator.map(_.size.toLong).sum
-        )
+        ),
+        periodEvidence
       )
 
   private[toolycity] def parse[F[_]: Async](
@@ -1690,71 +1699,89 @@ object GtfsScheduleParser:
         Left(failure(None, None, None, GtfsFailureCategory.InvalidReference))
       )
     else
-      input.source.open
-        .use { source =>
-          source
-            .take(limits.maxCompressedZipBytes + 1L)
-            .compile
-            .to(Array)
-            .flatMap { bytes =>
-              if bytes.length.toLong > limits.maxCompressedZipBytes then
-                F.pure(
-                  Left(
-                    failure(None, None, None, GtfsFailureCategory.LimitExceeded)
-                  )
-                )
-              else
-                val budget = replayBudget(limits)
-                if !budget.beginPass(bytes.length.toLong) then
-                  F.pure(
-                    Left(
-                      failure(
-                        None,
-                        None,
-                        None,
-                        GtfsFailureCategory.LimitExceeded
+      GtfsParserConcurrency
+        .permit[F](limits.maxConcurrentAcquisitions, limits.maxElapsed)
+        .use { _ =>
+          input.source.open
+            .use { source =>
+              source
+                .take(limits.maxCompressedZipBytes + 1L)
+                .compile
+                .to(Array)
+                .flatMap { bytes =>
+                  if bytes.length.toLong > limits.maxCompressedZipBytes then
+                    F.pure(
+                      Left(
+                        failure(
+                          None,
+                          None,
+                          None,
+                          GtfsFailureCategory.LimitExceeded
+                        )
                       )
                     )
-                  )
-                else
-                  val state = new State(
-                    input.request,
-                    version,
-                    limits,
-                    budget = budget
-                  )
-                  GtfsZip
-                    .entries[F](bytes, limits, budget)
-                    .evalMap {
-                      case Left(error) =>
-                        F.raiseError[Unit](abort(error.diagnostic))
-                      case Right(entry) => state.accept[F](entry)
-                    }
-                    .compile
-                    .drain
-                    .attempt
-                    .flatMap {
-                      case Left(abort: GtfsParseAbort) =>
-                        F.pure(Left(abort.failure))
-                      case Left(_) =>
-                        F.pure(
-                          Left(
-                            failure(
-                              None,
-                              None,
-                              None,
-                              GtfsFailureCategory.Malformed
-                            )
+                  else
+                    val budget = replayBudget(limits)
+                    if !budget.beginPass(bytes.length.toLong) then
+                      F.pure(
+                        Left(
+                          failure(
+                            None,
+                            None,
+                            None,
+                            GtfsFailureCategory.LimitExceeded
                           )
                         )
-                      case Right(_) =>
-                        F.blocking {
-                          try Right(state.finish())
-                          catch
-                            case abort: GtfsParseAbort => Left(abort.failure)
+                      )
+                    else
+                      val state = new State(
+                        input.request,
+                        version,
+                        limits,
+                        budget = budget
+                      )
+                      GtfsZip
+                        .entries[F](bytes, limits, budget)
+                        .evalMap {
+                          case Left(error) =>
+                            F.raiseError[Unit](abort(error.diagnostic))
+                          case Right(entry) => state.accept[F](entry)
                         }
-                    }
+                        .compile
+                        .drain
+                        .attempt
+                        .flatMap {
+                          case Left(abort: GtfsParseAbort) =>
+                            F.pure(Left(abort.failure))
+                          case Left(_) =>
+                            F.pure(
+                              Left(
+                                failure(
+                                  None,
+                                  None,
+                                  None,
+                                  GtfsFailureCategory.Malformed
+                                )
+                              )
+                            )
+                          case Right(_) =>
+                            F.blocking {
+                              try Right(state.finish())
+                              catch
+                                case abort: GtfsParseAbort =>
+                                  Left(abort.failure)
+                            }
+                        }
+                }
             }
+        }
+        .handleError {
+          case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
+            Left(
+              failure(None, None, None, GtfsFailureCategory.DeadlineExceeded)
+            )
+          case _ =>
+            Left(failure(None, None, None, GtfsFailureCategory.Malformed))
         }
         .timeoutTo(
           limits.maxElapsed,
@@ -1787,12 +1814,13 @@ object GtfsScheduleParser:
       val budget = sharedBudget.getOrElse(replayBudget(limits))
       def loop(
           partition: Int,
-          accumulated: Option[GtfsScheduleMetadata]
+          accumulated: Option[GtfsPeriodEvidence]
       ): F[Either[GtfsParseFailure, GtfsScheduleMetadata]] =
         if partition >= TripPartitionCount then
           accumulated match
-            case Some(metadata) => F.pure(Right(metadata))
-            case None           =>
+            case Some(evidence) =>
+              F.pure(finalizeMetadata(evidence, version))
+            case None =>
               F.pure(
                 Left(failure(None, None, None, GtfsFailureCategory.Malformed))
               )
@@ -1810,9 +1838,9 @@ object GtfsScheduleParser:
             case Left(error)   => F.pure(Left(error))
             case Right(parsed) =>
               accumulated match
-                case None => loop(partition + 1, Some(parsed.metadata))
+                case None => loop(partition + 1, Some(parsed.periodEvidence))
                 case Some(previous) =>
-                  mergeMetadata(previous, parsed.metadata) match
+                  mergePeriodEvidence(previous, parsed.periodEvidence) match
                     case Left(error)   => F.pure(Left(error))
                     case Right(merged) => loop(partition + 1, Some(merged))
           }
@@ -1828,7 +1856,8 @@ object GtfsScheduleParser:
       version: ScheduleVersion,
       bytes: Array[Byte],
       limits: GtfsLimits = GtfsLimits.defaults,
-      sharedBudget: Option[GtfsReplayBudget] = None
+      sharedBudget: Option[GtfsReplayBudget] = None,
+      validatedMetadata: Option[GtfsScheduleMetadata] = None
   ): F[Either[ProviderError, ScheduleAcquisition[F]]] =
     val F = Async[F]
     if request == null then
@@ -1840,52 +1869,83 @@ object GtfsScheduleParser:
     else if request.datasetId != version.datasetId then
       F.pure(Left(malformedProviderError(request)))
     else if bytes.length.toLong > limits.maxCompressedZipBytes ||
-      limits.maxReplayPasses < TripPartitionCount
+      limits.maxReplayPasses <
+        TripPartitionCount * (if validatedMetadata.isEmpty then 2 else 1)
     then F.pure(Left(limitProviderError(request)))
     else
       val budget = sharedBudget.getOrElse(replayBudget(limits))
-      val chunks = Stream
-        .range(0, TripPartitionCount)
-        .covary[F]
-        .flatMap { partition =>
-          Stream
-            .eval(
-              parsePartition[F](
-                request,
-                version,
-                bytes,
-                limits,
-                partition,
-                includeStaticRecords = partition == 0,
-                materializeRecords = true,
-                budget
+      val metadataResult = validatedMetadata match
+        case Some(metadata) =>
+          if version.effectivePeriod == metadata.effectivePeriod &&
+            version.timeZone.forall(_ == metadata.timeZone)
+          then F.pure(Right(metadata))
+          else
+            F.pure(
+              Left(
+                failure(
+                  Some("feed_info.txt"),
+                  None,
+                  None,
+                  GtfsFailureCategory.InvalidReference
+                )
               )
             )
-            .flatMap {
-              case Left(error) =>
-                Stream
-                  .emit(
-                    Left(
-                      error.toProviderError(request.providerId, request.feedId)
-                    )
+        case None =>
+          metadataFromBytes[F](
+            request,
+            version,
+            bytes,
+            limits,
+            Some(budget)
+          )
+      metadataResult.map {
+        case Left(error) =>
+          Left(error.toProviderError(request.providerId, request.feedId))
+        case Right(_) =>
+          val chunks = Stream
+            .range(0, TripPartitionCount)
+            .covary[F]
+            .flatMap { partition =>
+              Stream
+                .eval(
+                  parsePartition[F](
+                    request,
+                    version,
+                    bytes,
+                    limits,
+                    partition,
+                    includeStaticRecords = partition == 0,
+                    materializeRecords = true,
+                    budget
                   )
-                  .covary[F]
-              case Right(parsed) =>
-                val chunkValues = parsed.records
-                  .grouped(ScheduleChunk.MaxRecords)
-                  .map { group =>
-                    ScheduleChunk
-                      .from(group.toVector)
-                      .leftMap(_ => malformedProviderError(request))
-                  }
-                Stream.fromIterator(chunkValues, chunkSize = 1).covary[F]
+                )
+                .flatMap {
+                  case Left(error) =>
+                    Stream
+                      .emit(
+                        Left(
+                          error.toProviderError(
+                            request.providerId,
+                            request.feedId
+                          )
+                        )
+                      )
+                      .covary[F]
+                  case Right(parsed) =>
+                    val chunkValues = parsed.records
+                      .grouped(ScheduleChunk.MaxRecords)
+                      .map { group =>
+                        ScheduleChunk
+                          .from(group.toVector)
+                          .leftMap(_ => malformedProviderError(request))
+                      }
+                    Stream.fromIterator(chunkValues, chunkSize = 1).covary[F]
+                }
             }
-        }
-      ScheduleAcquisition
-        .from(request, version, chunks)
-        .leftMap(_ => malformedProviderError(request)) match
-        case Left(error)  => F.pure(Left(error))
-        case Right(value) => F.pure(Right(value))
+          ScheduleAcquisition
+            .from(request, version, chunks)
+            .leftMap(_ => malformedProviderError(request))
+      }
 
   private[gtfs] def partitionStatsFromBytes[F[_]: Async](
       request: ScheduleRequest,
@@ -1969,57 +2029,182 @@ object GtfsScheduleParser:
             }
         }
 
-  private def mergeMetadata(
-      left: GtfsScheduleMetadata,
-      right: GtfsScheduleMetadata
-  ): Either[GtfsParseFailure, GtfsScheduleMetadata] =
-    if left.feedVersion != right.feedVersion || left.timeZone != right.timeZone
-    then Left(failure(None, None, None, GtfsFailureCategory.InvalidReference))
+  private def mergePeriodEvidence(
+      left: GtfsPeriodEvidence,
+      right: GtfsPeriodEvidence
+  ): Either[GtfsParseFailure, GtfsPeriodEvidence] =
+    val metadataMatches =
+      left.feedVersion == right.feedVersion &&
+        left.timeZone == right.timeZone &&
+        left.publisherStart == right.publisherStart &&
+        left.publisherEnd == right.publisherEnd &&
+        left.ignoredOptionalTableCount == right.ignoredOptionalTableCount
+    if !metadataMatches then
+      Left(failure(None, None, None, GtfsFailureCategory.InvalidReference))
     else
-      val periods = Vector(left.effectivePeriod, right.effectivePeriod).flatten
-      val mergedPeriod =
-        if periods.isEmpty then Right(None)
+      val firstDates =
+        Vector(left.firstServiceDate, right.firstServiceDate).flatten
+      val lastDates =
+        Vector(left.lastServiceDate, right.lastServiceDate).flatten
+      Right(
+        left.copy(
+          firstServiceDate = firstDates.minOption,
+          lastServiceDate = lastDates.maxOption,
+          hasBoundedServiceDate =
+            left.hasBoundedServiceDate || right.hasBoundedServiceDate
+        )
+      )
+
+  private def effectivePeriodFromEvidence(
+      evidence: GtfsPeriodEvidence
+  ): Either[GtfsParseFailure, Option[EffectivePeriod]] =
+    (evidence.firstServiceDate, evidence.lastServiceDate) match
+      case (Some(first), Some(last)) =>
+        val start = evidence.publisherStart.fold(first) { lower =>
+          if lower.isAfter(first) then lower else first
+        }
+        val end = evidence.publisherEnd.fold(last) { upper =>
+          if upper.isBefore(last) then upper else last
+        }
+        if start.isAfter(end) || !evidence.hasBoundedServiceDate then
+          Left(
+            failure(
+              Some("feed_info.txt"),
+              evidence.feedRecord,
+              None,
+              GtfsFailureCategory.InvalidReference
+            )
+          )
         else
-          val start = periods.map(_.start).min
-          val end = periods.map(_.end).max
           EffectivePeriod
             .from(start, end)
             .left
-            .map(_ => failure(None, None, None, GtfsFailureCategory.Malformed))
+            .map(_ =>
+              failure(
+                Some("feed_info.txt"),
+                evidence.feedRecord,
+                None,
+                GtfsFailureCategory.Malformed
+              )
+            )
             .map(Some(_))
-      mergedPeriod.map { period =>
-        GtfsScheduleMetadata(
-          left.feedVersion,
-          period,
-          left.timeZone,
-          left.ignoredOptionalTableCount
+      case _ =>
+        Left(
+          failure(
+            Some("calendar.txt"),
+            None,
+            Some("service_id"),
+            GtfsFailureCategory.Malformed
+          )
         )
-      }
+
+  private def finalizeMetadata(
+      evidence: GtfsPeriodEvidence,
+      version: ScheduleVersion
+  ): Either[GtfsParseFailure, GtfsScheduleMetadata] =
+    effectivePeriodFromEvidence(evidence).flatMap { effectivePeriod =>
+      val versionMatches = version.effectivePeriod.forall(existing =>
+        effectivePeriod.contains(existing)
+      )
+      if !versionMatches then
+        Left(
+          failure(
+            Some("feed_info.txt"),
+            evidence.feedRecord,
+            None,
+            GtfsFailureCategory.InvalidReference
+          )
+        )
+      else
+        Right(
+          GtfsScheduleMetadata(
+            evidence.feedVersion,
+            effectivePeriod,
+            evidence.timeZone,
+            evidence.ignoredOptionalTableCount
+          )
+        )
+    }
 
   def acquisition[F[_]: Async](
       input: GtfsScheduleInput[F],
       version: ScheduleVersion,
       limits: GtfsLimits = GtfsLimits.defaults
   ): F[Either[ProviderError, ScheduleAcquisition[F]]] =
+    val F = summon[Async[F]]
     if input == null then
-      Async[F].raiseError(
+      F.raiseError(
         new IllegalArgumentException("GTFS schedule input is missing")
       )
+    else if version == null || limits == null then
+      F.pure(Left(malformedProviderError(input.request)))
+    else if input.request.datasetId != version.datasetId then
+      F.pure(Left(malformedProviderError(input.request)))
     else
-      input.source.open
-        .use(source =>
-          source
-            .take(limits.maxCompressedZipBytes + 1L)
-            .compile
-            .to(Array)
+      val work = Stream
+        .resource(
+          GtfsParserConcurrency.permit[F](
+            limits.maxConcurrentAcquisitions,
+            limits.maxElapsed
+          )
         )
-        .attempt
-        .flatMap {
-          case Left(_) =>
-            Async[F].pure(Left(malformedProviderError(input.request)))
-          case Right(bytes) =>
-            acquisitionFromBytes(input.request, version, bytes, limits)
+        .flatMap { _ =>
+          Stream
+            .eval(
+              input.source.open
+                .use(source =>
+                  source
+                    .take(limits.maxCompressedZipBytes + 1L)
+                    .compile
+                    .to(Array)
+                )
+                .attempt
+            )
+            .flatMap {
+              case Left(_) =>
+                Stream.emit(Left(malformedProviderError(input.request)))
+              case Right(bytes) =>
+                Stream
+                  .eval(
+                    acquisitionFromBytes(input.request, version, bytes, limits)
+                  )
+                  .flatMap {
+                    case Left(error)  => Stream.emit(Left(error))
+                    case Right(value) => value.chunks
+                  }
+            }
         }
+        .covary[F]
+      val boundedWork = work.handleErrorWith {
+        case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
+          Stream.emit(
+            Left(
+              ProviderError.Timeout(
+                input.request.providerId,
+                input.request.feedId
+              )
+            )
+          )
+        case error => Stream.raiseError[F](error)
+      }
+      val chunks = Stream.eval(F.monotonic).flatMap { startedAt =>
+        boundedWork.interruptAfter(limits.maxElapsed) ++
+          Stream.eval(F.monotonic).flatMap { completedAt =>
+            if completedAt - startedAt >= limits.maxElapsed then
+              Stream.emit(
+                Left(
+                  ProviderError
+                    .Timeout(input.request.providerId, input.request.feedId)
+                )
+              )
+            else Stream.empty
+          }
+      }
+      F.pure(
+        ScheduleAcquisition
+          .from(input.request, version, chunks)
+          .leftMap(_ => malformedProviderError(input.request))
+      )
 
   private def malformedProviderError(
       request: ScheduleRequest

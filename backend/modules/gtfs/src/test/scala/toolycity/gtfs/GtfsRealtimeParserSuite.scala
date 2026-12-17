@@ -1,6 +1,6 @@
 package toolycity.gtfs
 
-import cats.effect.{IO, Resource}
+import cats.effect.{Deferred, IO, Resource}
 import cats.effect.Ref
 import com.google.protobuf.CodedOutputStream
 import com.google.transit.realtime.GtfsRealtime
@@ -31,6 +31,71 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
     SourceReferenceRole.Stop,
     SourceReferenceRole.Trip,
     SourceReferenceRole.Vehicle
+  )
+
+  private val staticFeedId = right(FeedId.from(providerId, "static-schedule"))
+  private val staticNamespace = SourceNamespace.forDataset(datasetId)
+  private val staticCapability = right(
+    CapabilityDeclaration.from(
+      TransitCapability.StaticSchedule,
+      CapabilitySupport.Supported,
+      DeclaredCoverage.ProviderWide,
+      DeclaredCoverage.ProviderWide
+    )
+  )
+  private val staticFeed = right(
+    FeedDescriptor.from(
+      staticFeedId,
+      FeedKind.StaticSchedule,
+      SourceFormat.GtfsSchedule,
+      Vector(right(FeedIdentityScope.from(staticNamespace, Set(datasetId)))),
+      Vector(staticCapability),
+      FeedUpdateSemantics.NotApplicable
+    )
+  )
+  private val staticMetadata = right(
+    ProviderMetadata.from(
+      providerId,
+      Some("Synthetic static provider"),
+      right(
+        ProviderCoverage.from(
+          DeclaredCoverage.ProviderWide,
+          DeclaredCoverage.ProviderWide
+        )
+      ),
+      Vector(
+        right(
+          DatasetDescriptor.from(
+            datasetId,
+            Some("Synthetic schedule"),
+            SourceFormat.GtfsSchedule,
+            None,
+            Set.empty
+          )
+        )
+      ),
+      Vector(staticFeed),
+      ProviderCertification.Proposed,
+      ProviderOperationalState.NotMeasured
+    )
+  )
+  private val staticRequest = right(
+    ScheduleRequest.from(
+      staticMetadata,
+      staticFeedId,
+      datasetId,
+      staticNamespace,
+      AdmissionPurpose.ControlledValidation
+    )
+  )
+  private val staticVersion = right(
+    ScheduleVersion.from(
+      right(ScheduleVersionId.from(datasetId, "parser-capacity")),
+      None,
+      None,
+      Some(receivedAt),
+      None
+    )
   )
 
   private def right[A](value: Either[DomainError, A]): A =
@@ -148,6 +213,47 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
       .from(
         request(capability, declaredRoles, region, network, mode),
         Resource.pure(Stream.emits[IO, Byte](bytes.toVector))
+      )
+      .fold(error => fail(error.toString), identity)
+
+  private def trackedBlockedStream(
+      opened: Deferred[IO, Unit],
+      closed: Ref[IO, Int],
+      active: Ref[IO, Int],
+      peak: Ref[IO, Int]
+  ): Resource[IO, Stream[IO, Byte]] =
+    Resource.make(
+      active
+        .updateAndGet(_ + 1)
+        .flatMap(current =>
+          peak.update(previous => previous.max(current)) *>
+            opened.complete(()).void.as(Stream.eval(IO.never[Byte]))
+        )
+    )(_ => active.update(_ - 1) *> closed.update(_ + 1))
+
+  private def blockedStaticInput(
+      opened: Deferred[IO, Unit],
+      closed: Ref[IO, Int],
+      active: Ref[IO, Int],
+      peak: Ref[IO, Int]
+  ): GtfsScheduleInput[IO] =
+    val source = ReplayableZipInput
+      .from[IO](() => trackedBlockedStream(opened, closed, active, peak))
+      .fold(error => fail(error.toString), identity)
+    GtfsScheduleInput
+      .from(staticRequest, source)
+      .fold(error => fail(error.toString), identity)
+
+  private def blockedRealtimeInput(
+      opened: Deferred[IO, Unit],
+      closed: Ref[IO, Int],
+      active: Ref[IO, Int],
+      peak: Ref[IO, Int]
+  ): GtfsRealtimeInput[IO] =
+    GtfsRealtimeInput
+      .from(
+        request(TransitCapability.VehiclePositions),
+        trackedBlockedStream(opened, closed, active, peak)
       )
       .fold(error => fail(error.toString), identity)
 
@@ -1280,6 +1386,113 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
         }
       }
     }
+  }
+
+  test(
+    "Static and Realtime share process capacity across configured limits"
+  ) {
+    val defaultWaitLimit = GtfsLimits
+      .create(GtfsLimits.DefaultValues.copy(maxElapsed = 150.millis))
+      .toOption
+      .get
+    val exclusiveLimit = GtfsLimits
+      .create(
+        GtfsLimits.DefaultValues.copy(
+          maxElapsed = 5.seconds,
+          maxConcurrentAcquisitions = 1
+        )
+      )
+      .toOption
+      .get
+
+    for
+      active <- Ref.of[IO, Int](0)
+      peak <- Ref.of[IO, Int](0)
+      closed <- Ref.of[IO, Int](0)
+      staticOpened <- Deferred[IO, Unit]
+      realtimeOpened <- Deferred[IO, Unit]
+      thirdDefaultOpened <- Deferred[IO, Unit]
+      thirdSingleOpened <- Deferred[IO, Unit]
+      static <- IO.delay(
+        blockedStaticInput(staticOpened, closed, active, peak)
+      )
+      staticAcquisition <- GtfsScheduleParser.acquisition(static, staticVersion)
+      staticFiber <- staticAcquisition match
+        case Left(error) =>
+          IO.raiseError[Unit](new AssertionError(error.toString)).start
+        case Right(value) => value.chunks.compile.drain.start
+      _ <- staticOpened.get.timeout(5.seconds)
+      realtimeFiber <- GtfsRealtimeParser
+        .parse(
+          blockedRealtimeInput(realtimeOpened, closed, active, peak)
+        )
+        .start
+      _ <- realtimeOpened.get.timeout(5.seconds)
+      activeAtCapacity <- active.get
+      peakAtCapacity <- peak.get
+      thirdDefault <- GtfsRealtimeParser.parse(
+        blockedRealtimeInput(thirdDefaultOpened, closed, active, peak),
+        defaultWaitLimit
+      )
+      thirdDefaultWasOpened <- thirdDefaultOpened.tryGet
+      thirdSingle <- GtfsRealtimeParser.parse(
+        blockedRealtimeInput(thirdSingleOpened, closed, active, peak),
+        exclusiveLimit
+      )
+      thirdSingleWasOpened <- thirdSingleOpened.tryGet
+      _ <- staticFiber.cancel
+      _ <- realtimeFiber.cancel
+      activeAfterCancellation <- active.get
+      closesAfterCancellation <- closed.get
+      exclusiveOpened <- Deferred[IO, Unit]
+      exclusiveFiber <- GtfsRealtimeParser
+        .parse(
+          blockedRealtimeInput(exclusiveOpened, closed, active, peak),
+          exclusiveLimit
+        )
+        .start
+      _ <- exclusiveOpened.get.timeout(5.seconds)
+      defaultDuringExclusiveOpened <- Deferred[IO, Unit]
+      defaultDuringExclusive <- GtfsRealtimeParser.parse(
+        blockedRealtimeInput(
+          defaultDuringExclusiveOpened,
+          closed,
+          active,
+          peak
+        ),
+        defaultWaitLimit
+      )
+      defaultDuringExclusiveWasOpened <- defaultDuringExclusiveOpened.tryGet
+      _ <- exclusiveFiber.cancel
+      activeAfterExclusiveCancellation <- active.get
+      finalCloseCount <- closed.get
+      recovered <- GtfsRealtimeParser.parse(
+        input(TransitCapability.VehiclePositions, feed()),
+        defaultWaitLimit
+      )
+    yield
+      assertEquals(activeAtCapacity, 2)
+      assertEquals(peakAtCapacity, 2)
+      assertEquals(
+        thirdDefault.left.toOption.map(_.diagnostic.category),
+        Some(GtfsFailureCategory.DeadlineExceeded)
+      )
+      assertEquals(thirdDefaultWasOpened, None)
+      assertEquals(
+        thirdSingle.left.toOption.map(_.diagnostic.category),
+        Some(GtfsFailureCategory.DeadlineExceeded)
+      )
+      assertEquals(thirdSingleWasOpened, None)
+      assertEquals(activeAfterCancellation, 0)
+      assertEquals(closesAfterCancellation, 2)
+      assertEquals(activeAfterExclusiveCancellation, 0)
+      assertEquals(defaultDuringExclusiveWasOpened, None)
+      assertEquals(
+        defaultDuringExclusive.left.toOption.map(_.diagnostic.category),
+        Some(GtfsFailureCategory.DeadlineExceeded)
+      )
+      assertEquals(finalCloseCount, 3)
+      assert(recovered.isRight)
   }
 
   test(

@@ -62,6 +62,15 @@ trait ScheduleStorageAdmission:
       maxBytes: Long
   ): IO[ScheduleStorageReservation]
 
+  /** Reserves additional storage while retaining ownership by the attempt. */
+  def reserveForAttempt(
+      attemptId: UUID,
+      datasetId: DatasetId,
+      maxRows: Long,
+      maxBytes: Long
+  ): IO[ScheduleStorageReservation] =
+    reserve(attemptId, datasetId, maxRows, maxBytes)
+
 trait ScheduleStorageReservation:
   def reservationId: UUID
   def fenceEpoch: Long
@@ -303,8 +312,46 @@ final class ScheduleImportService private (
                   normalizedContentIdentity
                 )
                 .flatMap {
-                  case Some(existing) => IO.pure(existing)
-                  case None           =>
+                  case Some(reuse) if !reuse.receiptRequired =>
+                    IO.pure(reuse.versionId)
+                  case Some(reuse) =>
+                    Resource
+                      .make(
+                        admission.reserveForAttempt(
+                          attemptId,
+                          request.datasetId,
+                          1L,
+                          8192L
+                        )
+                      )(_.release)
+                      .use { reservation =>
+                        repository
+                          .recordCompletedSourceVersionReceipt(
+                            attemptId,
+                            owner,
+                            version,
+                            normalizedContentIdentity,
+                            reuse.versionId,
+                            reservation.reservationId,
+                            reservation.fenceEpoch
+                          )
+                          .flatMap {
+                            case Some(result) if result.created =>
+                              reservation.commit(0L, 0L).as(result.versionId)
+                            case Some(result) =>
+                              reservation.release.as(result.versionId)
+                            case None =>
+                              reservation.release *> runImportSchedule(
+                                attemptId,
+                                request,
+                                version,
+                                acquisition,
+                                Some(normalizedContentIdentity),
+                                contentAddressedLocksHeld = true
+                              )
+                          }
+                      }
+                  case None =>
                     runImportSchedule(
                       attemptId,
                       request,
@@ -567,6 +614,32 @@ final class ScheduleImportService private (
         sourceVersionLabel
       )
 
+  def versionSelections(
+      datasetId: DatasetId,
+      tripReferences: Vector[(LocalDate, TripId)],
+      sourceVersionLabel: Option[String],
+      timeout: FiniteDuration
+  ): IO[Map[(LocalDate, TripId), ScheduleVersionSelection]] =
+    if datasetId == null || tripReferences == null || sourceVersionLabel == null ||
+      timeout == null || timeout <= Duration.Zero ||
+      tripReferences.exists(reference =>
+        reference == null || reference._1 == null
+      ) || sourceVersionLabel.exists(_.isEmpty)
+    then
+      IO.raiseError(
+        ScheduleImportFailure(
+          "invalid_schedule",
+          "schedule version selection input is invalid"
+        )
+      )
+    else
+      repository.versionSelections(
+        datasetId,
+        tripReferences,
+        sourceVersionLabel,
+        timeout
+      )
+
   private def consume(
       resource: Resource[IO, Either[ProviderError, ScheduleAcquisition[IO]]],
       request: ScheduleRequest,
@@ -822,7 +895,7 @@ final class ScheduleImportService private (
               ScheduleImportEntity.StopAreaValue(value),
               0,
               2,
-              9
+              11
             )
           case ScheduleRecord.StopValue(value) =>
             (
@@ -1027,6 +1100,20 @@ private object CanonicalScheduleRecord:
         string(data, value.id.value)
         optionalString(data, value.name)
         optionalPosition(data, value.position)
+        value.wheelchairBoarding.foreach {
+          case AccessibilityStatus.Unknown => ()
+          case status                      =>
+            data.writeUTF("stop_area_wheelchair_boarding_v1")
+            string(
+              data,
+              status match
+                case AccessibilityStatus.Accessible          => "accessible"
+                case AccessibilityStatus.NotAccessible       => "not_accessible"
+                case AccessibilityStatus.InheritedFromParent => "inherited"
+                case AccessibilityStatus.Unknown             => "unknown"
+                case AccessibilityStatus.Other(code)         => s"other:$code"
+            )
+        }
       case ScheduleImportEntity.StopValue(value) =>
         data.writeUTF("stop")
         string(data, value.id.value)

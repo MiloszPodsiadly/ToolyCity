@@ -243,7 +243,8 @@ object Route:
 final class StopArea private (
     val id: StopAreaId,
     val name: Option[String],
-    val position: Option[GeoPosition]
+    val position: Option[GeoPosition],
+    val wheelchairBoarding: Option[AccessibilityStatus]
 ):
   override def equals(other: Any): Boolean = other match
     case that: StopArea => id == that.id
@@ -254,15 +255,19 @@ object StopArea:
   def from(
       id: StopAreaId,
       name: Option[String],
-      position: Option[GeoPosition]
+      position: Option[GeoPosition],
+      wheelchairBoarding: Option[AccessibilityStatus] = None
   ): Either[DomainError, StopArea] =
-    if IdentifierValidation.isNull(id) || position == null then
-      Left(InvalidCatalog("stop area fields"))
+    if IdentifierValidation.isNull(id) || position == null ||
+      wheelchairBoarding == null
+    then Left(InvalidCatalog("stop area fields"))
     else
       CatalogValidation.optionalName(name, "stop area name").flatMap { _ =>
-        if position.exists(IdentifierValidation.isNull) then
-          Left(InvalidCatalog("stop area position"))
-        else Right(new StopArea(id, name, position))
+        if position.exists(IdentifierValidation.isNull) ||
+          wheelchairBoarding.exists(IdentifierValidation.isNull) ||
+          wheelchairBoarding.exists(AccessibilityStatus.containsNullValue)
+        then Left(InvalidCatalog("stop area optional values"))
+        else Right(new StopArea(id, name, position, wheelchairBoarding))
       }
 
 enum AccessibilityStatus:

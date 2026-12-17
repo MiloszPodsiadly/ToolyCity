@@ -157,6 +157,79 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
     zip.close()
     output.toByteArray
 
+  private def calendarRow(
+      serviceId: String,
+      weekdays: Vector[Int],
+      startDate: String,
+      endDate: String
+  ): String =
+    s"$serviceId,${weekdays.mkString(",")},$startDate,$endDate"
+
+  private def periodArchive(
+      trips: Vector[(String, String)],
+      calendars: Vector[String],
+      exceptions: Vector[String],
+      publisherStart: Option[String],
+      publisherEnd: Option[String],
+      includeCalendar: Boolean = true
+  ): Array[Byte] =
+    val tripRows = trips.map { (tripId, serviceId) =>
+      s"bus,$serviceId,$tripId,${tripId.replace(',', '-')},"
+    }
+    val stopTimeRows = trips.map { (tripId, _) =>
+      s"$tripId,09:00:00,09:00:00,platform-a,1,1"
+    }
+    val staticTables = validTables.filterNot { case (name, _) =>
+      Set(
+        "trips.txt",
+        "stop_times.txt",
+        "frequencies.txt",
+        "calendar.txt",
+        "calendar_dates.txt",
+        "feed_info.txt"
+      ).contains(name)
+    }
+    val calendarTables = Option
+      .when(includeCalendar) {
+        Vector(
+          "calendar.txt" ->
+            ("service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" +
+              calendars.mkString("\n") + (if calendars.nonEmpty then "\n"
+                                          else ""))
+        )
+      }
+      .getOrElse(Vector.empty)
+    val feedInfo = Vector(
+      "feed_info.txt" ->
+        ("feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date,feed_version\n" +
+          s"Example Transit,https://example.test,en,${publisherStart.getOrElse("")},${publisherEnd.getOrElse("")},period-test\n")
+    )
+    archive(
+      staticTables ++
+        Vector(
+          "trips.txt" ->
+            ("route_id,service_id,trip_id,trip_headsign,shape_id\n" +
+              tripRows.mkString("\n") + "\n"),
+          "stop_times.txt" ->
+            ("trip_id,arrival_time,departure_time,stop_id,stop_sequence,timepoint\n" +
+              stopTimeRows.mkString("\n") + "\n")
+        ) ++
+        calendarTables ++
+        Vector(
+          "calendar_dates.txt" ->
+            ("service_id,date,exception_type\n" +
+              exceptions.mkString("\n") + (if exceptions.nonEmpty then "\n"
+                                           else ""))
+        ) ++
+        feedInfo
+    )
+
+  private def tripIdInPartition(prefix: String, partition: Int): String =
+    (1 to 1000).iterator
+      .map(index => s"$prefix-$index")
+      .find(id => Math.floorMod(id.hashCode, 4) == partition)
+      .get
+
   private def appendColumn(
       tables: Vector[(String, String)],
       tableName: String,
@@ -190,6 +263,210 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
     )
     val input = right(GtfsScheduleInput.from(request, source))
     GtfsScheduleParser.parse(input, version, limits)
+
+  test("derives feed coverage globally across trip partitions") {
+    val daily = Vector.fill(7)(1)
+    val calendars = Vector(
+      calendarRow("in-window", daily, "20261201", "20261231"),
+      calendarRow("out-window", daily, "20270101", "20270131")
+    )
+    val partition0 = tripIdInPartition("inside", 0)
+    val partition3 = tripIdInPartition("outside", 3)
+    val samePartition1 = tripIdInPartition("inside-together", 1)
+    val samePartition2 = tripIdInPartition("outside-together", 1)
+    val archives = Vector(
+      periodArchive(
+        Vector(partition0 -> "in-window", partition3 -> "out-window"),
+        calendars,
+        Vector.empty,
+        Some("20261201"),
+        Some("20261231")
+      ),
+      periodArchive(
+        Vector(partition3 -> "in-window", partition0 -> "out-window"),
+        calendars,
+        Vector.empty,
+        Some("20261201"),
+        Some("20261231")
+      ),
+      periodArchive(
+        Vector(
+          samePartition1 -> "in-window",
+          samePartition2 -> "out-window"
+        ),
+        calendars,
+        Vector.empty,
+        Some("20261201"),
+        Some("20261231")
+      )
+    )
+    val expected = right(
+      EffectivePeriod.from(
+        java.time.LocalDate.parse("2026-12-01"),
+        java.time.LocalDate.parse("2026-12-31")
+      )
+    )
+
+    for
+      partitioned <- archives.traverse(bytes =>
+        GtfsScheduleParser.metadataFromBytes[IO](request, version, bytes)
+      )
+      parsed <- archives.traverse(parse(_))
+      acquisition <- GtfsScheduleParser.acquisitionFromBytes[IO](
+        request,
+        version,
+        archives.head
+      )
+      chunks <- acquisition.fold(
+        error => fail(error.toString),
+        _.chunks.compile.toVector
+      )
+    yield
+      partitioned.foreach { result =>
+        assertEquals(result.map(_.effectivePeriod), Right(Some(expected)))
+      }
+      parsed.foreach { result =>
+        assertEquals(
+          result.map(_.metadata.effectivePeriod),
+          Right(Some(expected))
+        )
+      }
+      val acquiredTrips = chunks
+        .flatMap(_.toOption.toVector)
+        .flatMap(
+          _.records.collect { case ScheduleRecord.TripValue(trip) =>
+            trip.id.value
+          }
+        )
+      assertEquals(acquiredTrips.toSet, Set(partition0, partition3))
+  }
+
+  test("applies publisher bounds to archive-wide positive service evidence") {
+    val daily = Vector.fill(7)(1)
+    val singleTrip = Vector("period-trip" -> "service")
+    val startOnly = periodArchive(
+      singleTrip,
+      Vector(calendarRow("service", daily, "20261201", "20261231")),
+      Vector.empty,
+      Some("20261215"),
+      None
+    )
+    val endOnly = periodArchive(
+      singleTrip,
+      Vector(calendarRow("service", daily, "20261201", "20261231")),
+      Vector.empty,
+      None,
+      Some("20261215")
+    )
+    val exceptionOnly = periodArchive(
+      singleTrip,
+      Vector.empty,
+      Vector("service,20261215,1", "service,20270115,1"),
+      Some("20261201"),
+      Some("20261231"),
+      includeCalendar = false
+    )
+    val removeOnlyInWindowDate = periodArchive(
+      singleTrip,
+      Vector(calendarRow("service", daily, "20261130", "20270102")),
+      Vector("service,20261215,2"),
+      Some("20261215"),
+      Some("20261215")
+    )
+    val noMondayInWindow = periodArchive(
+      singleTrip,
+      Vector(
+        calendarRow(
+          "service",
+          Vector(1, 0, 0, 0, 0, 0, 0),
+          "20261130",
+          "20261207"
+        )
+      ),
+      Vector.empty,
+      Some("20261201"),
+      Some("20261206")
+    )
+    val allServicesOutOfWindow = periodArchive(
+      singleTrip,
+      Vector(calendarRow("service", daily, "20270101", "20270131")),
+      Vector.empty,
+      Some("20261201"),
+      Some("20261231")
+    )
+    val reversedPublisherBounds = periodArchive(
+      singleTrip,
+      Vector(calendarRow("service", daily, "20261201", "20270131")),
+      Vector.empty,
+      Some("20261231"),
+      Some("20261201")
+    )
+    val expectedStartOnly = right(
+      EffectivePeriod.from(
+        java.time.LocalDate.parse("2026-12-15"),
+        java.time.LocalDate.parse("2026-12-31")
+      )
+    )
+    val expectedEndOnly = right(
+      EffectivePeriod.from(
+        java.time.LocalDate.parse("2026-12-01"),
+        java.time.LocalDate.parse("2026-12-15")
+      )
+    )
+    val expectedExceptionOnly = right(
+      EffectivePeriod.from(
+        java.time.LocalDate.parse("2026-12-15"),
+        java.time.LocalDate.parse("2026-12-31")
+      )
+    )
+
+    for
+      valid <- Vector(startOnly, endOnly, exceptionOnly).traverse(bytes =>
+        GtfsScheduleParser.metadataFromBytes[IO](request, version, bytes)
+      )
+      invalid <- Vector(
+        removeOnlyInWindowDate,
+        noMondayInWindow,
+        allServicesOutOfWindow,
+        reversedPublisherBounds
+      ).traverse(bytes =>
+        GtfsScheduleParser.metadataFromBytes[IO](request, version, bytes)
+      )
+      fullParseOfGap <- parse(noMondayInWindow)
+      directAcquisitionOfOutOfWindow <-
+        GtfsScheduleParser.acquisitionFromBytes[IO](
+          request,
+          version,
+          allServicesOutOfWindow
+        )
+    yield
+      assertEquals(
+        valid(0).map(_.effectivePeriod),
+        Right(Some(expectedStartOnly))
+      )
+      assertEquals(
+        valid(1).map(_.effectivePeriod),
+        Right(Some(expectedEndOnly))
+      )
+      assertEquals(
+        valid(2).map(_.effectivePeriod),
+        Right(Some(expectedExceptionOnly))
+      )
+      assertEquals(
+        invalid.map(_.swap.toOption.map(_.diagnostic.category)),
+        Vector(
+          Some(GtfsFailureCategory.InvalidReference),
+          Some(GtfsFailureCategory.InvalidReference),
+          Some(GtfsFailureCategory.InvalidReference),
+          Some(GtfsFailureCategory.Malformed)
+        )
+      )
+      assertEquals(
+        fullParseOfGap.swap.toOption.map(_.diagnostic.category),
+        Some(GtfsFailureCategory.InvalidReference)
+      )
+      assert(directAcquisitionOfOutOfWindow.isLeft)
+  }
 
   test("rejects corrupted ZIP data before producing a complete schedule") {
     val corrupted = archive(validTables)
@@ -236,6 +513,10 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
 
       assertEquals(agencies.size, 1)
       assertEquals(areas.size, 1)
+      assertEquals(
+        areas.head.wheelchairBoarding,
+        Some(AccessibilityStatus.Accessible)
+      )
       assertEquals(stops.size, 2)
       assertEquals(
         stops.find(_.id.value == "platform-b").flatMap(_.wheelchairBoarding),
@@ -278,6 +559,104 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
         tram.frequencyWindows.head.semantics,
         FrequencySemantics.HeadwayBased
       )
+    }
+  }
+
+  test("preserves station accessibility and resolves stop inheritance") {
+    val scenarios = Vector(
+      ("1", AccessibilityStatus.Accessible),
+      ("2", AccessibilityStatus.NotAccessible),
+      ("0", AccessibilityStatus.Unknown),
+      ("", AccessibilityStatus.Unknown)
+    )
+    scenarios.traverse { (stationValue, expectedParent) =>
+      val stops =
+        "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station,wheelchair_boarding\n" +
+          s"station,Central station,52.2200,21.0000,1,,$stationValue\n" +
+          "platform-a,Platform zero,52.2300,21.0100,0,station,0\n" +
+          "platform-b,Platform empty,52.2400,21.0200,0,station,\n" +
+          "platform-accessible,Accessible override,52.2450,21.0250,0,station,1\n" +
+          "platform-inaccessible,Inaccessible override,52.2460,21.0260,0,station,2\n" +
+          "standalone-unknown,Standalone unknown,52.2470,21.0270,0,,\n" +
+          "standalone-accessible,Standalone accessible,52.2480,21.0280,0,,1\n" +
+          "standalone-inaccessible,Standalone inaccessible,52.2490,21.0290,0,,2\n"
+      val tables = validTables.map {
+        case ("stops.txt", _) => "stops.txt" -> stops
+        case entry            => entry
+      }
+      parse(archive(tables)).map { result =>
+        val parsed = result.fold(error => fail(error.toString), identity)
+        val areas = parsed.records.collect {
+          case ScheduleRecord.StopAreaValue(value) => value
+        }
+        val stops = parsed.records.collect {
+          case ScheduleRecord.StopValue(value) => value
+        }
+        val station = areas.find(_.id.value == "station").get
+        assertEquals(station.wheelchairBoarding, Some(expectedParent))
+
+        def findStop(id: String): Stop = stops.find(_.id.value == id).get
+        def effectiveBoarding(stop: Stop): Option[AccessibilityStatus] =
+          stop.wheelchairBoarding match
+            case Some(AccessibilityStatus.InheritedFromParent) =>
+              stop.parentAreaId
+                .flatMap(parent => areas.find(_.id == parent))
+                .flatMap(_.wheelchairBoarding)
+            case explicit => explicit
+
+        Vector("platform-a", "platform-b").foreach { id =>
+          val child = findStop(id)
+          assertEquals(
+            child.wheelchairBoarding,
+            Some(AccessibilityStatus.InheritedFromParent)
+          )
+          assertEquals(effectiveBoarding(child), Some(expectedParent))
+        }
+        assertEquals(
+          findStop("platform-accessible").wheelchairBoarding,
+          Some(AccessibilityStatus.Accessible)
+        )
+        assertEquals(
+          findStop("platform-inaccessible").wheelchairBoarding,
+          Some(AccessibilityStatus.NotAccessible)
+        )
+        assertEquals(
+          findStop("standalone-unknown").wheelchairBoarding,
+          Some(AccessibilityStatus.Unknown)
+        )
+        assertEquals(
+          findStop("standalone-accessible").wheelchairBoarding,
+          Some(AccessibilityStatus.Accessible)
+        )
+        assertEquals(
+          findStop("standalone-inaccessible").wheelchairBoarding,
+          Some(AccessibilityStatus.NotAccessible)
+        )
+      }
+    }.void
+  }
+
+  test("rejects invalid station accessibility and parent hierarchy") {
+    val invalidWheelchair = validTables.map {
+      case ("stops.txt", content) =>
+        "stops.txt" -> content.replace(
+          "station,Central station,52.2200,21.0000,1,,1",
+          "station,Central station,52.2200,21.0000,1,,3"
+        )
+      case entry => entry
+    }
+    val invalidParent = validTables.map {
+      case ("stops.txt", content) =>
+        "stops.txt" -> content.replace(
+          "platform-a,Platform A,52.2300,21.0100,0,station,1",
+          "platform-a,Platform A,52.2300,21.0100,0,missing-station,1"
+        )
+      case entry => entry
+    }
+    (parse(archive(invalidWheelchair)), parse(archive(invalidParent))).mapN {
+      (invalidValue, invalidHierarchy) =>
+        assert(invalidValue.isLeft)
+        assert(invalidHierarchy.isLeft)
     }
   }
 
@@ -742,7 +1121,7 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
   }
 
   test(
-    "late duplicate and orphan partitions terminate an emitted acquisition"
+    "late duplicate and orphan partition references are rejected before acquisition"
   ) {
     val tripIds = (1 to 80).map(index => s"partition-trip-$index")
     val lateTripId = tripIds.find(id => Math.floorMod(id.hashCode, 4) == 3).get
@@ -785,20 +1164,22 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
 
     for
       duplicateAcquisition <- acquisitionFor(duplicateTables)
-      duplicateChunks <- duplicateAcquisition.fold(
-        error => fail(error.toString),
-        _.chunks.compile.toVector
-      )
       orphanAcquisition <- acquisitionFor(orphanTables)
-      orphanChunks <- orphanAcquisition.fold(
-        error => fail(error.toString),
-        _.chunks.compile.toVector
-      )
     yield
-      assert(duplicateChunks.dropRight(1).exists(_.isRight))
-      assert(duplicateChunks.last.isLeft)
-      assert(orphanChunks.dropRight(1).exists(_.isRight))
-      assert(orphanChunks.last.isLeft)
+      def invalidReference(
+          result: Either[ProviderError, ScheduleAcquisition[IO]]
+      ): Boolean =
+        result.left.toOption.exists {
+          case ProviderError.InvalidPayload(
+                _,
+                _,
+                PayloadProblem.InvalidReference
+              ) =>
+            true
+          case _ => false
+        }
+      assert(invalidReference(duplicateAcquisition))
+      assert(invalidReference(orphanAcquisition))
   }
 
   test("emits a bounded multi-chunk acquisition for generated schedule rows") {
@@ -913,7 +1294,7 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
       )
       assert(partitions.map(_.retainedTripGroups).max < tripCount)
       assert(partitions.forall(_.retainedBytes <= limits.maxGroupingBytes))
-      assertEquals(observedBudget.stats.passes, 1)
+      assertEquals(observedBudget.stats.passes, 5)
       assert(observedBudget.stats.logicalRows > 2L * tripCount)
       assertEquals(firstIncrementalChunk.size, 1)
       assert(
@@ -961,4 +1342,142 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
       _ <- fiber.cancel
       releases <- closed.get
     yield assertEquals(releases, 1)
+  }
+
+  test(
+    "direct acquisition holds capacity through lazy chunks and cancellation"
+  ) {
+    val bytes = archive(validTables)
+    val shortSingleLimit = right(
+      GtfsLimits.create(
+        GtfsLimits.DefaultValues.copy(
+          maxElapsed = 100.millis,
+          maxConcurrentAcquisitions = 1
+        )
+      )
+    )
+    val recoveryLimit = right(
+      GtfsLimits.create(
+        GtfsLimits.DefaultValues.copy(
+          maxElapsed = 2.seconds,
+          maxConcurrentAcquisitions = 1
+        )
+      )
+    )
+
+    for
+      opened <- Deferred[IO, Unit]
+      release <- Deferred[IO, Unit]
+      closed <- Ref.of[IO, Int](0)
+      opens <- Ref.of[IO, Int](0)
+      source <- IO.delay(
+        ReplayableZipInput
+          .from[IO](() =>
+            Resource.make(
+              opens.update(_ + 1) *> opened
+                .complete(())
+                .as(
+                  Stream
+                    .eval(release.get.as(bytes))
+                    .flatMap(value => Stream.emits[IO, Byte](value.toVector))
+                )
+            )(_ => closed.update(_ + 1))
+          )
+          .fold(error => fail(error.toString), identity)
+      )
+      input <- IO.delay(
+        GtfsScheduleInput
+          .from(request, source)
+          .fold(error => fail(error.toString), identity)
+      )
+      acquisition <- GtfsScheduleParser.acquisition(input, version)
+      firstChunk <- Deferred[IO, Unit]
+      holdConsumer <- Deferred[IO, Unit]
+      fiber <- acquisition
+        .fold(
+          error => IO.raiseError(new AssertionError(error.toString)),
+          value =>
+            value.chunks
+              .evalMap(_ => firstChunk.complete(()).void *> holdConsumer.get)
+              .compile
+              .drain
+        )
+        .start
+      _ <- opened.get.timeout(5.seconds)
+      _ <- release.complete(()).void
+      _ <- firstChunk.get.timeout(5.seconds)
+      closedAfterRead <- closed.get
+      waitingAcquisition <- GtfsScheduleParser.acquisition(
+        input,
+        version,
+        shortSingleLimit
+      )
+      waitingResult <- waitingAcquisition.fold(
+        error => IO.pure(Vector(Left(error))),
+        _.chunks.compile.toVector
+      )
+      opensAfterWait <- opens.get
+      _ <- fiber.cancel
+      closedAfterCancel <- closed.get
+      recovery <- GtfsScheduleParser.acquisition(input, version, recoveryLimit)
+      recoveredChunks <- recovery.fold(
+        error =>
+          IO.raiseError[Vector[Either[ProviderError, ScheduleChunk]]](
+            new AssertionError(error.toString)
+          ),
+        _.chunks.compile.toVector
+      )
+      totalCloses <- closed.get
+      totalOpens <- opens.get
+    yield
+      assertEquals(closedAfterRead, 1)
+      assertEquals(
+        waitingResult.collect { case Left(_: ProviderError.Timeout) => 1 }.size,
+        1
+      )
+      assertEquals(opensAfterWait, 1)
+      assertEquals(closedAfterCancel, 1)
+      assert(recoveredChunks.nonEmpty)
+      assert(recoveredChunks.forall(_.isRight))
+      assertEquals(totalCloses, 2)
+      assertEquals(totalOpens, 2)
+  }
+
+  test("direct acquisition deadline closes a blocked source read") {
+    val limits = right(
+      GtfsLimits.create(
+        GtfsLimits.DefaultValues.copy(maxElapsed = 100.millis)
+      )
+    )
+    for
+      opened <- Deferred[IO, Unit]
+      closed <- Ref.of[IO, Int](0)
+      source <- IO.delay(
+        ReplayableZipInput
+          .from[IO](() =>
+            Resource.make(
+              opened.complete(()).as(Stream.eval(IO.never[Byte]))
+            )(_ => closed.update(_ + 1))
+          )
+          .fold(error => fail(error.toString), identity)
+      )
+      input <- IO.delay(
+        GtfsScheduleInput
+          .from(request, source)
+          .fold(error => fail(error.toString), identity)
+      )
+      acquisition <- GtfsScheduleParser.acquisition(input, version, limits)
+      chunks <- acquisition.fold(
+        error => IO.pure(Vector(Left(error))),
+        _.chunks.compile.toVector
+      )
+      wasOpened <- opened.tryGet
+      releases <- closed.get
+    yield
+      assertEquals(wasOpened, Some(()))
+      assertEquals(releases, 1)
+      assertEquals(
+        chunks.collect { case Left(_: ProviderError.Timeout) => 1 }.size,
+        1
+      )
   }

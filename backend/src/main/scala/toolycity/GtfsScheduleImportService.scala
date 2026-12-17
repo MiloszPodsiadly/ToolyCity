@@ -70,8 +70,18 @@ final class GtfsScheduleImportService private (
       retrievedAt: Instant
   ): IO[ScheduleVersionId] =
     GtfsParserConcurrency
-      .permit[IO](limits.maxConcurrentAcquisitions)
+      .permit[IO](limits.maxConcurrentAcquisitions, limits.maxElapsed)
       .use(_ => importScheduleWithinLimit(attemptId, input, retrievedAt))
+      .handleErrorWith {
+        case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
+          IO.raiseError(
+            ScheduleImportFailure(
+              "limit_exceeded",
+              "GTFS acquisition exceeded its configured time limit"
+            )
+          )
+        case error => IO.raiseError(error)
+      }
       .timeoutTo(
         limits.maxElapsed,
         IO.raiseError(
@@ -162,7 +172,8 @@ final class GtfsScheduleImportService private (
                     finalVersion,
                     bytes,
                     limits,
-                    Some(replayBudget)
+                    Some(replayBudget),
+                    Some(metadata)
                   )
                   imported <- acquired match
                     case Left(error) =>
