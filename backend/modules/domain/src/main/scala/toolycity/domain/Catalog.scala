@@ -336,6 +336,12 @@ final class ScheduleVersion private (
 ):
   def datasetId: DatasetId = id.datasetId
 
+/** Version selection evidence captured by one repository statement. */
+final case class ScheduleVersionSelection(
+    activeVersionId: Option[ScheduleVersionId],
+    sourceLabelMatches: Vector[ScheduleVersionId]
+)
+
 object ScheduleVersion:
   def from(
       id: ScheduleVersionId,

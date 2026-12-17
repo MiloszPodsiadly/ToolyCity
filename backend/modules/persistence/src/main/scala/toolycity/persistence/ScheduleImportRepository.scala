@@ -5,6 +5,7 @@ import cats.syntax.all.*
 import java.security.MessageDigest
 import java.sql.{Connection, PreparedStatement, ResultSet, Types}
 import java.time.{DayOfWeek, LocalDate}
+import java.util.HexFormat
 import java.util.UUID
 import scala.util.Using
 import toolycity.domain.*
@@ -17,6 +18,11 @@ enum ScheduleImportPhase:
 
 final class ScheduleImportFailure(val code: String, message: String)
     extends IllegalStateException(message)
+
+final class ScheduleImportInProgress
+    extends IllegalStateException(
+      "an equivalent schedule import is in progress; retry after it completes"
+    )
 
 final case class ScheduleImportOwner(
     providerId: ProviderId,
@@ -58,6 +64,138 @@ final class ScheduleImportRepository private (
   ): Resource[IO, Boolean] =
     transactions.advisoryLock(s"toolycity:schedule-import:$attemptId")
 
+  private[toolycity] def importContentAddressedLocks(
+      attemptId: UUID,
+      owner: ScheduleImportOwner,
+      contentIdentity: Array[Byte]
+  ): Resource[IO, Boolean] =
+    if attemptId == null || owner == null || contentIdentity == null ||
+      contentIdentity.length != 32
+    then
+      Resource.eval(
+        IO.raiseError(
+          ScheduleImportFailure(
+            "invalid_schedule",
+            "content-addressed import identity is invalid"
+          )
+        )
+      )
+    else
+      val content = HexFormat.of().formatHex(contentIdentity)
+      transactions.advisoryLocks(
+        Vector(
+          s"toolycity:schedule-import:$attemptId",
+          s"toolycity:schedule-content:${owner.providerId.value}:${owner.datasetId.value}:${encodePurpose(owner.purpose)}:$content"
+        )
+      )
+
+  private[toolycity] def completedSourceVersion(
+      attemptId: UUID,
+      owner: ScheduleImportOwner,
+      version: ScheduleVersion,
+      expectedContentIdentity: Array[Byte]
+  ): IO[Option[ScheduleVersionId]] =
+    if attemptId == null || owner == null || version == null ||
+      expectedContentIdentity == null || expectedContentIdentity.length != 32
+    then
+      IO.raiseError(
+        ScheduleImportFailure(
+          "invalid_schedule",
+          "content-addressed import identity is invalid"
+        )
+      )
+    else
+      transactions.transaction { connection =>
+        if version.datasetId != owner.datasetId ||
+          owner.providerId != owner.datasetId.providerId ||
+          owner.feedId == null || owner.feedId.providerId != owner.providerId ||
+          owner.purpose == null
+        then
+          throw ScheduleImportFailure(
+            "invalid_schedule",
+            "schedule owner is inconsistent"
+          )
+        findSourceAttempt(connection, "attempt_id = ?")(
+          _.setObject(1, attemptId)
+        ) match
+          case Some(_) =>
+            val lockedOwner = lockControlThenAttempt(
+              connection,
+              attemptId,
+              Set("staging", "ready", "active", "superseded", "failed"),
+              Set("staging", "validating", "materializing", "complete")
+            )
+            if lockedOwner != owner then
+              throw ScheduleImportFailure(
+                "content_conflict",
+                "attempt ownership conflicts"
+              )
+            validateCatalogAdmission(connection, owner)
+            validateVersionTimezone(connection, version)
+            val lockedAttempt = findSourceAttempt(connection, "attempt_id = ?")(
+              _.setObject(1, attemptId)
+            ).getOrElse(
+              throw ScheduleImportFailure(
+                "interrupted",
+                "schedule import attempt is unavailable"
+              )
+            )
+            requireSameSourceRequest(lockedAttempt, owner, version)
+            reusableTarget(
+              connection,
+              lockedAttempt,
+              owner,
+              version,
+              expectedContentIdentity
+            )
+          case None =>
+            lockExistingControlRow(connection, owner)
+            validateCatalogAdmission(connection, owner)
+            validateVersionTimezone(connection, version)
+            val sourceStatus = sourceAttemptStatus(connection, owner, version)
+            if sourceStatus._1 > 0L then
+              val distinctResults = scalarLong(
+                connection,
+                """SELECT count(DISTINCT content_version_id)
+                  |FROM toolycity.schedule_import_attempt
+                  |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+                  |  AND admission_purpose = ? AND requested_version_id = ?
+                  |  AND state IN ('ready', 'active', 'superseded')
+                  |  AND phase = 'complete' AND content_version_id IS NOT NULL""".stripMargin
+              )(statement => bindSourceRequest(statement, owner, version))
+              if distinctResults != 1L then
+                throw ScheduleImportFailure(
+                  "content_conflict",
+                  "archive fingerprint maps to conflicting schedule versions"
+                )
+              val attempt = findSourceAttempt(
+                connection,
+                "provider_id = ? AND dataset_id = ? AND feed_id = ? AND admission_purpose = ? AND requested_version_id = ? AND state IN ('ready', 'active', 'superseded') AND phase = 'complete'",
+                forUpdate = true
+              )(statement => bindSourceRequest(statement, owner, version))
+                .getOrElse(
+                  throw ScheduleImportFailure(
+                    "interrupted",
+                    "completed archive evidence is unavailable"
+                  )
+                )
+              requireSameSourceRequest(attempt, owner, version)
+              reusableTarget(
+                connection,
+                attempt,
+                owner,
+                version,
+                expectedContentIdentity
+              )
+            else if sourceStatus._2 > 0L then throw new ScheduleImportInProgress
+            else if sourceStatus._3 > 0L then
+              throw ScheduleImportFailure(
+                "interrupted",
+                "a previous import of this archive failed and requires cleanup"
+              )
+            else None
+      }
+
   private[toolycity] def begin(
       attemptId: UUID,
       owner: ScheduleImportOwner,
@@ -76,8 +214,8 @@ final class ScheduleImportRepository private (
                 requestedVersionId,
                 feedId,
                 purpose,
-                phase,
-                state
+                _,
+                _
               )
             ) =>
           if providerId != owner.providerId.value ||
@@ -91,20 +229,29 @@ final class ScheduleImportRepository private (
               "content_conflict",
               "attempt ownership conflicts"
             )
-          if state == "staging" then
-            val lockedOwner = lockControlThenAttempt(
-              connection,
-              attemptId,
-              Set("staging"),
-              Set("staging", "materializing")
+          val lockedOwner = lockControlThenAttempt(
+            connection,
+            attemptId,
+            Set("staging", "ready", "active", "superseded", "failed"),
+            Set("staging", "validating", "materializing", "complete")
+          )
+          if lockedOwner != owner then
+            throw ScheduleImportFailure(
+              "content_conflict",
+              "attempt ownership conflicts"
             )
-            if lockedOwner != owner then
-              throw ScheduleImportFailure(
-                "content_conflict",
-                "attempt ownership conflicts"
-              )
-            validateCatalogAdmission(connection, owner)
-          decodePhase(phase, state)
+          validateCatalogAdmission(connection, owner)
+          validateVersionTimezone(connection, version)
+          val lockedAttempt = findSourceAttempt(connection, "attempt_id = ?")(
+            _.setObject(1, attemptId)
+          ).getOrElse(
+            throw ScheduleImportFailure(
+              "interrupted",
+              "schedule import attempt is unavailable"
+            )
+          )
+          requireSameSourceRequest(lockedAttempt, owner, version)
+          decodePhase(lockedAttempt.phase, lockedAttempt.state)
         case None =>
           if version.datasetId != owner.datasetId ||
             owner.providerId != owner.datasetId.providerId ||
@@ -114,10 +261,10 @@ final class ScheduleImportRepository private (
               "invalid_schedule",
               "schedule owner is inconsistent"
             )
-          validateCatalogAdmission(connection, owner)
-          validateVersionTimezone(connection, version)
           ensureControlRow(connection, owner)
           lockControl(connection, owner)
+          validateCatalogAdmission(connection, owner)
+          validateVersionTimezone(connection, version)
           val activeAttempts = scalarLong(
             connection,
             """SELECT count(*) FROM toolycity.schedule_import_attempt
@@ -294,7 +441,8 @@ final class ScheduleImportRepository private (
       materializationPageRows: Int,
       reservationId: UUID,
       fenceEpoch: Long,
-      beforeMaterializationPage: IO[Unit]
+      beforeMaterializationPage: IO[Unit],
+      expectedContentIdentity: Option[Array[Byte]] = None
   ): IO[Option[ScheduleVersionId]] =
     if materializationPageRows <= 0 then
       IO.raiseError(
@@ -304,7 +452,13 @@ final class ScheduleImportRepository private (
         )
       )
     else
-      prepare(attemptId, allowEmpty, reservationId, fenceEpoch).flatMap {
+      prepare(
+        attemptId,
+        allowEmpty,
+        reservationId,
+        fenceEpoch,
+        expectedContentIdentity
+      ).flatMap {
         case CompleteResult.Ready(versionId)       => IO.pure(Some(versionId))
         case CompleteResult.Materialize(versionId) =>
           materialize(
@@ -623,11 +777,163 @@ final class ScheduleImportRepository private (
       }
     }
 
+  /** Selects active versions and any date-eligible versions matching the
+    * publisher label from one PostgreSQL statement snapshot.
+    */
+  def versionSelections(
+      datasetId: DatasetId,
+      tripReferences: Vector[(LocalDate, TripId)],
+      sourceVersionLabel: Option[String]
+  ): IO[Map[(LocalDate, TripId), ScheduleVersionSelection]] =
+    if datasetId == null || tripReferences == null || sourceVersionLabel == null ||
+      tripReferences.exists(reference =>
+        reference == null || reference._1 == null ||
+          reference._2.namespace != SourceNamespace.forDataset(datasetId)
+      ) || sourceVersionLabel.exists(_.isEmpty) || tripReferences.size > 20000
+    then
+      IO.raiseError(
+        ScheduleImportFailure(
+          "invalid_schedule",
+          "schedule version selection input is invalid"
+        )
+      )
+    else
+      val references = tripReferences.distinct.sortBy { case (date, tripId) =>
+        (date.toString, tripId.value)
+      }
+      if references.isEmpty then IO.pure(Map.empty)
+      else
+        transactions.transaction { connection =>
+          val requestedReferences = references
+            .map(_ => "(CAST(? AS date), CAST(? AS text) COLLATE \"C\")")
+            .mkString(", ")
+          val labelSelection = sourceVersionLabel match
+            case Some(_) =>
+              """LEFT JOIN LATERAL (
+                |  SELECT version.version_id
+                |  FROM toolycity.schedule_version_readable AS version
+                |  WHERE version.provider_id = ? AND version.dataset_id = ?
+                |    AND version.visibility_state IN ('active', 'superseded')
+                |    AND version.source_version_label = ?
+                |    AND version.activated_for_service_date <= requested.service_date
+                |    AND version.effective_start <= requested.service_date
+                |    AND version.effective_end >= requested.service_date
+                |    AND EXISTS (
+                |      SELECT 1
+                |      FROM toolycity.schedule_trip_readable AS trip
+                |      WHERE trip.provider_id = version.provider_id
+                |        AND trip.dataset_id = version.dataset_id
+                |        AND trip.version_id = version.version_id
+                |        AND trip.trip_id = requested.trip_id
+                |    )
+                |  ORDER BY version.version_id COLLATE "C"
+                |  LIMIT 2
+                |) AS matching ON TRUE""".stripMargin
+            case None =>
+              "LEFT JOIN LATERAL (SELECT NULL::text AS version_id) AS matching ON TRUE"
+          val sql =
+            s"""WITH requested(service_date, trip_id) AS (VALUES $requestedReferences)
+               |SELECT requested.service_date, requested.trip_id,
+               |       active.version_id, matching.version_id
+               |FROM requested
+               |LEFT JOIN LATERAL (
+               |  SELECT version.version_id
+               |  FROM toolycity.schedule_version_readable AS version
+               |  WHERE version.provider_id = ? AND version.dataset_id = ?
+               |    AND version.visibility_state IN ('active', 'superseded')
+               |    AND version.activated_for_service_date <= requested.service_date
+               |    AND version.effective_start <= requested.service_date
+               |    AND version.effective_end >= requested.service_date
+               |  ORDER BY version.activation_revision DESC,
+               |           version.version_id COLLATE "C" DESC
+               |  LIMIT 1
+               |) AS active ON TRUE
+               |$labelSelection
+               |ORDER BY requested.service_date, requested.trip_id,
+               |         matching.version_id""".stripMargin
+          Using.Manager { use =>
+            val statement = use(connection.prepareStatement(sql))
+            var parameter = 1
+            references.foreach { case (date, tripId) =>
+              statement.setObject(parameter, date)
+              statement.setString(parameter + 1, tripId.value)
+              parameter += 2
+            }
+            statement.setString(parameter, datasetId.providerId.value)
+            statement.setString(parameter + 1, datasetId.value)
+            parameter += 2
+            sourceVersionLabel.foreach { label =>
+              statement.setString(parameter, datasetId.providerId.value)
+              statement.setString(parameter + 1, datasetId.value)
+              statement.setString(parameter + 2, label)
+            }
+            val result = use(statement.executeQuery())
+            val active = scala.collection.mutable.Map.empty[
+              (LocalDate, TripId),
+              Option[ScheduleVersionId]
+            ]
+            val matching = scala.collection.mutable.Map
+              .empty[
+                (LocalDate, TripId),
+                Vector[ScheduleVersionId]
+              ]
+              .withDefaultValue(Vector.empty)
+            while result.next() do
+              val date = result.getObject(1, classOf[LocalDate])
+              val tripId = TripId
+                .from(
+                  SourceNamespace.forDataset(datasetId),
+                  result.getString(2)
+                )
+                .fold(
+                  _ =>
+                    throw ScheduleImportFailure(
+                      "invalid_schedule",
+                      "stored trip id is invalid"
+                    ),
+                  identity
+                )
+              val key = date -> tripId
+              val activeId =
+                Option(result.getString(3)).map(decodeVersionId(datasetId, _))
+              val matchingId =
+                Option(result.getString(4)).map(decodeVersionId(datasetId, _))
+              active.update(key, activeId)
+              matchingId.foreach { id =>
+                val current = matching(key)
+                if !current.contains(id) then
+                  matching.update(key, current :+ id)
+              }
+            references.map { reference =>
+              reference -> ScheduleVersionSelection(
+                active.getOrElse(reference, None),
+                matching(reference).take(2)
+              )
+            }.toMap
+          }.get
+        }
+
+  private def decodeVersionId(
+      datasetId: DatasetId,
+      value: String
+  ): ScheduleVersionId =
+    ScheduleVersionId
+      .from(datasetId, value)
+      .fold(
+        _ =>
+          throw ScheduleImportFailure(
+            "invalid_schedule",
+            "stored schedule version id is invalid"
+          ),
+        identity
+      )
+
   private def prepare(
       attemptId: UUID,
       allowEmpty: Boolean,
       reservationId: UUID,
-      fenceEpoch: Long
+      fenceEpoch: Long,
+      expectedContentIdentity: Option[Array[Byte]]
   ): IO[CompleteResult] = transactions.transaction { connection =>
     val owner = lockControlThenAttempt(
       connection,
@@ -662,6 +968,7 @@ final class ScheduleImportRepository private (
         fenceEpoch
       )
     if phase == "complete" then
+      requireExpectedContentIdentity(identity, expectedContentIdentity)
       val id = versionId.getOrElse(
         throw ScheduleImportFailure(
           "invalid_schedule",
@@ -670,6 +977,7 @@ final class ScheduleImportRepository private (
       )
       CompleteResult.Ready(versionIdFor(owner.datasetId, id))
     else if phase == "materializing" then
+      requireExpectedContentIdentity(identity, expectedContentIdentity)
       val id = versionId.getOrElse(
         throw ScheduleImportFailure(
           "invalid_schedule",
@@ -685,6 +993,10 @@ final class ScheduleImportRepository private (
         )
       validateStage(connection, attemptId)
       val contentIdentity = calculateContentIdentity(connection, attemptId)
+      requireExpectedContentIdentity(
+        Some(contentIdentity),
+        expectedContentIdentity
+      )
       val existing = queryOne(
         connection,
         """SELECT version_id FROM toolycity.schedule_version
@@ -1133,6 +1445,21 @@ final class ScheduleImportRepository private (
     }
     digest.digest()
 
+  private def requireExpectedContentIdentity(
+      actual: Option[Array[Byte]],
+      expected: Option[Array[Byte]]
+  ): Unit =
+    expected.foreach { expectedIdentity =>
+      if !actual.exists(identity =>
+          MessageDigest.isEqual(identity, expectedIdentity)
+        )
+      then
+        throw ScheduleImportFailure(
+          "content_conflict",
+          "preflight identity does not match staged schedule content"
+        )
+    }
+
   private def insertAttempt(
       connection: Connection,
       attemptId: UUID,
@@ -1483,11 +1810,207 @@ final class ScheduleImportRepository private (
         "schedule version timezone does not match its catalog dataset"
       )
 
+  private def findSourceAttempt(
+      connection: Connection,
+      predicate: String,
+      forUpdate: Boolean = false
+  )(bind: PreparedStatement => Unit): Option[SourceImportAttempt] =
+    queryOne(
+      connection,
+      s"""SELECT provider_id, dataset_id, requested_version_id, feed_id,
+         |admission_purpose, state, phase, source_version_label,
+         |published_at, effective_start, effective_end, time_zone_id,
+         |content_identity, content_version_id
+         |FROM toolycity.schedule_import_attempt
+         |WHERE $predicate
+         |ORDER BY completed_at ASC NULLS LAST, attempt_id ASC
+         |LIMIT 1 ${if forUpdate then "FOR UPDATE" else ""}""".stripMargin
+    )(bind) { result =>
+      SourceImportAttempt(
+        result.getString(1),
+        result.getString(2),
+        result.getString(3),
+        result.getString(4),
+        result.getString(5),
+        result.getString(6),
+        result.getString(7),
+        Option(result.getString(8)),
+        Option(result.getObject(9, classOf[java.time.OffsetDateTime]))
+          .map(_.toInstant),
+        Option(result.getObject(10, classOf[LocalDate])),
+        Option(result.getObject(11, classOf[LocalDate])),
+        Option(result.getString(12)),
+        Option(result.getBytes(13)),
+        Option(result.getString(14))
+      )
+    }
+
+  private def requireSameSourceRequest(
+      attempt: SourceImportAttempt,
+      owner: ScheduleImportOwner,
+      version: ScheduleVersion
+  ): Unit =
+    val metadataMatches =
+      attempt.sourceVersionLabel == version.sourceVersionLabel &&
+        attempt.publishedAt == version.publishedAt &&
+        attempt.effectiveStart == version.effectivePeriod.map(_.start) &&
+        attempt.effectiveEnd == version.effectivePeriod.map(_.end) &&
+        attempt.timeZoneId == version.timeZone.map(_.getId)
+    if attempt.providerId != owner.providerId.value ||
+      attempt.datasetId != owner.datasetId.value ||
+      attempt.requestedVersionId != version.id.value ||
+      attempt.feedId != owner.feedId.value ||
+      attempt.purpose != encodePurpose(owner.purpose) || !metadataMatches
+    then
+      throw ScheduleImportFailure(
+        "content_conflict",
+        "archive fingerprint conflicts with its recorded import identity"
+      )
+
+  private def sourceAttemptStatus(
+      connection: Connection,
+      owner: ScheduleImportOwner,
+      version: ScheduleVersion
+  ): (Long, Long, Long) =
+    queryOne(
+      connection,
+      """SELECT
+        |count(*) FILTER (WHERE state IN ('ready', 'active', 'superseded')
+        |  AND phase = 'complete' AND content_identity IS NOT NULL
+        |  AND content_version_id IS NOT NULL),
+        |count(*) FILTER (WHERE state = 'staging'),
+        |count(*) FILTER (WHERE state = 'failed')
+        |FROM toolycity.schedule_import_attempt
+        |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+        |  AND admission_purpose = ? AND requested_version_id = ?""".stripMargin
+    )(statement => bindSourceRequest(statement, owner, version))(result =>
+      (result.getLong(1), result.getLong(2), result.getLong(3))
+    ).getOrElse((0L, 0L, 0L))
+
+  private def bindSourceRequest(
+      statement: PreparedStatement,
+      owner: ScheduleImportOwner,
+      version: ScheduleVersion
+  ): Unit =
+    statement.setString(1, owner.providerId.value)
+    statement.setString(2, owner.datasetId.value)
+    statement.setString(3, owner.feedId.value)
+    statement.setString(4, encodePurpose(owner.purpose))
+    statement.setString(5, version.id.value)
+
+  private def reusableTarget(
+      connection: Connection,
+      attempt: SourceImportAttempt,
+      owner: ScheduleImportOwner,
+      version: ScheduleVersion,
+      expectedContentIdentity: Array[Byte]
+  ): Option[ScheduleVersionId] =
+    if attempt.state == "failed" then
+      throw ScheduleImportFailure(
+        "interrupted",
+        "a previous import of this archive failed and requires cleanup"
+      )
+    else if attempt.state == "staging" then
+      if attempt.phase == "materializing" &&
+        !attempt.contentIdentity.exists(identity =>
+          MessageDigest.isEqual(identity, expectedContentIdentity)
+        )
+      then
+        throw ScheduleImportFailure(
+          "content_conflict",
+          "schedule content changed while an import was materializing"
+        )
+      None
+    else if !Set("ready", "active", "superseded")(attempt.state) ||
+      attempt.phase != "complete"
+    then
+      throw ScheduleImportFailure(
+        "interrupted",
+        "schedule import has not completed successfully"
+      )
+    else
+      val storedIdentity = attempt.contentIdentity.getOrElse(
+        throw ScheduleImportFailure(
+          "invalid_schedule",
+          "completed archive evidence has no normalized identity"
+        )
+      )
+      if !MessageDigest.isEqual(storedIdentity, expectedContentIdentity) then
+        throw ScheduleImportFailure(
+          "content_conflict",
+          "archive fingerprint maps to different normalized schedule content"
+        )
+      val targetId = attempt.contentVersionId
+        .map(versionIdFor(owner.datasetId, _))
+        .getOrElse(
+          throw ScheduleImportFailure(
+            "invalid_schedule",
+            "completed archive evidence has no canonical schedule version"
+          )
+        )
+      val targetEvidence = queryOne(
+        connection,
+        """SELECT source.admission_purpose, version.content_identity
+          |FROM toolycity.schedule_version AS version
+          |JOIN toolycity.schedule_import_attempt AS source
+          |  ON source.attempt_id = version.materializing_attempt_id
+          |WHERE version.provider_id = ? AND version.dataset_id = ?
+          |  AND version.version_id = ? AND version.visibility_state IN ('ready', 'active', 'superseded')""".stripMargin
+      ) { statement =>
+        statement.setString(1, owner.providerId.value)
+        statement.setString(2, owner.datasetId.value)
+        statement.setString(3, targetId.value)
+      }(result => (result.getString(1), Option(result.getBytes(2))))
+      val expectedPurpose = encodePurpose(owner.purpose)
+      val targetMatches = targetEvidence.exists { (purpose, identity) =>
+        purpose == expectedPurpose &&
+        (owner.purpose match
+          case AdmissionPurpose.Production =>
+            identity.exists(value =>
+              MessageDigest.isEqual(value, expectedContentIdentity)
+            )
+          case AdmissionPurpose.ControlledValidation => identity.isEmpty)
+      }
+      if !targetMatches || schedules.findVersion(connection, targetId).isEmpty
+      then
+        throw ScheduleImportFailure(
+          "invalid_schedule",
+          "completed archive evidence does not resolve to an authorized readable version"
+        )
+      Some(targetId)
+
+  private def lockExistingControlRow(
+      connection: Connection,
+      owner: ScheduleImportOwner
+  ): Unit =
+    queryOne(
+      connection,
+      """SELECT revision FROM toolycity.schedule_dataset_control
+        |WHERE provider_id = ? AND dataset_id = ? FOR UPDATE""".stripMargin
+    ) { statement =>
+      statement.setString(1, owner.providerId.value)
+      statement.setString(2, owner.datasetId.value)
+    }(_.getLong(1))
+    ()
+
   private def validateCatalogAdmission(
       connection: Connection,
       owner: ScheduleImportOwner
   ): Unit =
     if owner.feedId == null || owner.purpose == null then
+      throw ScheduleImportFailure(
+        "invalid_schedule",
+        "schedule source is no longer admitted"
+      )
+    val scopeLocked = queryOne(
+      connection,
+      "SELECT toolycity.lock_schedule_import_scope(?, ?, ?)"
+    ) { statement =>
+      statement.setString(1, owner.providerId.value)
+      statement.setString(2, owner.datasetId.value)
+      statement.setString(3, owner.feedId.value)
+    }(_.getBoolean(1)).getOrElse(false)
+    if !scopeLocked then
       throw ScheduleImportFailure(
         "invalid_schedule",
         "schedule source is no longer admitted"
@@ -2049,6 +2572,23 @@ private final case class StageRow(
 private enum CompleteResult:
   case Ready(versionId: ScheduleVersionId)
   case Materialize(versionId: ScheduleVersionId)
+
+private final case class SourceImportAttempt(
+    providerId: String,
+    datasetId: String,
+    requestedVersionId: String,
+    feedId: String,
+    purpose: String,
+    state: String,
+    phase: String,
+    sourceVersionLabel: Option[String],
+    publishedAt: Option[java.time.Instant],
+    effectiveStart: Option[LocalDate],
+    effectiveEnd: Option[LocalDate],
+    timeZoneId: Option[String],
+    contentIdentity: Option[Array[Byte]],
+    contentVersionId: Option[String]
+)
 
 private final case class MaterializationStep(
     name: String,

@@ -6,7 +6,6 @@ import cats.syntax.all.*
 import com.google.protobuf.{CodedInputStream, Message}
 import com.google.transit.realtime.GtfsRealtime
 import fs2.Stream
-import java.nio.charset.StandardCharsets
 import java.time.{Instant, LocalDate}
 import java.time.format.{DateTimeFormatter, ResolverStyle}
 import scala.collection.mutable
@@ -38,7 +37,8 @@ object GtfsRealtimeParser:
   private final case class Envelope(
       message: GtfsRealtime.FeedMessage,
       publishedAt: Option[Instant],
-      scheduleVersionHint: Option[SourceReferenceValue]
+      scheduleVersionHint: Option[SourceReferenceValue],
+      legacyIncompleteEvidence: Boolean
   )
 
   private final case class Mapped[+A](
@@ -56,19 +56,24 @@ object GtfsRealtimeParser:
     if input == null || limits == null then
       F.pure(Left(failure(GtfsFailureCategory.Malformed)))
     else
-      val work = input.bytes
-        .use(stream => readBounded(stream, limits.maxRealtimeBytes))
-        .attempt
-        .flatMap {
-          case Left(_) =>
-            F.pure(Left(failure(GtfsFailureCategory.Malformed)))
-          case Right(bytes) if bytes.length.toLong > limits.maxRealtimeBytes =>
-            F.pure(Left(failure(GtfsFailureCategory.LimitExceeded)))
-          case Right(bytes) =>
-            F.delay(decode(bytes, limits)).flatMap {
-              case Left(error)     => F.pure(Left(error))
-              case Right(envelope) =>
-                F.delay(mapAuthorizedInput(input, envelope))
+      val work = GtfsParserConcurrency
+        .permit[F](limits.maxConcurrentAcquisitions)
+        .use { _ =>
+          input.bytes
+            .use(stream => readBounded(stream, limits.maxRealtimeBytes))
+            .attempt
+            .flatMap {
+              case Left(_) =>
+                F.pure(Left(failure(GtfsFailureCategory.Malformed)))
+              case Right(bytes)
+                  if bytes.length.toLong > limits.maxRealtimeBytes =>
+                F.pure(Left(failure(GtfsFailureCategory.LimitExceeded)))
+              case Right(bytes) =>
+                F.interruptibleMany(decode(bytes, limits)).flatMap {
+                  case Left(error)     => F.pure(Left(error))
+                  case Right(envelope) =>
+                    F.interruptibleMany(mapAuthorizedInput(input, envelope))
+                }
             }
         }
       work.timeoutTo(
@@ -86,64 +91,60 @@ object GtfsRealtimeParser:
       bytes: Array[Byte],
       limits: GtfsLimits
   ): Either[GtfsParseFailure, Envelope] =
-    try
-      val coded = CodedInputStream.newInstance(bytes)
-      coded.setSizeLimit(bytes.length)
-      coded.setRecursionLimit(limits.maxRealtimeNestingDepth)
-      val message = GtfsRealtime.FeedMessage.parseFrom(coded)
-      if !coded.isAtEnd || !withinBounds(message, limits) then
-        Left(failure(GtfsFailureCategory.LimitExceeded))
-      else if !SupportedVersions.contains(
-          message.getHeader.getGtfsRealtimeVersion
-        )
-      then Left(failure(GtfsFailureCategory.UnsupportedSemantics))
-      else if unknownEnumNumber(message.getHeader, 2).nonEmpty ||
-        message.getHeader.getIncrementality.getNumber != 0
-      then Left(failure(GtfsFailureCategory.UnsupportedSemantics))
-      else if message.getEntityCount > limits.maxRealtimeEntities then
-        Left(failure(GtfsFailureCategory.LimitExceeded))
-      else
-        validateEnvelope(message).flatMap { _ =>
-          val header = message.getHeader
-          val published =
-            if header.hasTimestamp then
-              unsignedInstant(header.getTimestamp)
-                .toRight(failure(GtfsFailureCategory.Malformed))
-                .map(Some(_))
-            else Right(None)
-          val version =
-            if header.hasFeedVersion then
-              SourceReferenceValue
-                .from(header.getFeedVersion)
-                .left
-                .map(_ => failure(GtfsFailureCategory.Malformed))
-                .map(Some(_))
-            else Right(None)
-          for
-            publishedAt <- published
-            versionHint <- version
-          yield Envelope(message, publishedAt, versionHint)
-        }
-    catch case NonFatal(_) => Left(failure(GtfsFailureCategory.Malformed))
-
-  private def withinBounds(message: Message, limits: GtfsLimits): Boolean =
-    var repeatedValues = 0L
-    def visit(value: Any, depth: Int): Boolean =
-      value match
-        case nested: Message =>
-          depth <= limits.maxRealtimeNestingDepth &&
-          nested.getAllFields.asScala.forall { case (field, fieldValue) =>
-            if field.isRepeated then
-              val values = fieldValue.asInstanceOf[java.util.List[?]]
-              repeatedValues += values.size.toLong
-              repeatedValues <= limits.maxRepeatedValues &&
-              values.asScala.forall(item => visit(item, depth + 1))
-            else visit(fieldValue, depth + 1)
+    GtfsRealtimeWirePreflight
+      .decode(bytes, limits) {
+        val coded = CodedInputStream.newInstance(bytes)
+        coded.setSizeLimit(bytes.length)
+        coded.setRecursionLimit(limits.maxRealtimeNestingDepth)
+        val decoded = GtfsRealtime.FeedMessage.parseFrom(coded)
+        if !coded.isAtEnd then
+          throw new IllegalArgumentException("trailing protobuf data")
+        decoded
+      }
+      .left
+      .map(failure)
+      .flatMap { message =>
+        val header = message.getHeader
+        val version = header.getGtfsRealtimeVersion
+        if !SupportedVersions.contains(version) then
+          Left(failure(GtfsFailureCategory.UnsupportedSemantics))
+        else if unknownEnumNumber(header, 2).nonEmpty then
+          Left(failure(GtfsFailureCategory.UnsupportedSemantics))
+        else if header.hasIncrementality &&
+          header.getIncrementality.getNumber != 0
+        then Left(failure(GtfsFailureCategory.UnsupportedSemantics))
+        else if version == "2.0" &&
+          (!header.hasIncrementality || !header.hasTimestamp)
+        then Left(failure(GtfsFailureCategory.Malformed))
+        else
+          val legacyIncompleteEvidence = version == "1.0" &&
+            (!header.hasIncrementality || !header.hasTimestamp)
+          validateEnvelope(message).flatMap { _ =>
+            val published =
+              if header.hasTimestamp then
+                unsignedInstant(header.getTimestamp)
+                  .toRight(failure(GtfsFailureCategory.Malformed))
+                  .map(Some(_))
+              else Right(None)
+            val versionHint =
+              if header.hasFeedVersion then
+                SourceReferenceValue
+                  .from(header.getFeedVersion)
+                  .left
+                  .map(_ => failure(GtfsFailureCategory.Malformed))
+                  .map(Some(_))
+              else Right(None)
+            for
+              publishedAt <- published
+              scheduleVersionHint <- versionHint
+            yield Envelope(
+              message,
+              publishedAt,
+              scheduleVersionHint,
+              legacyIncompleteEvidence
+            )
           }
-        case text: String =>
-          text.getBytes(StandardCharsets.UTF_8).length <= limits.maxStringBytes
-        case _ => true
-    visit(message, 0)
+      }
 
   private def validateEnvelope(
       message: GtfsRealtime.FeedMessage
@@ -161,12 +162,22 @@ object GtfsRealtimeParser:
       ).count(identity)
       val unique = ids.add(id)
       unique && id.nonEmpty && payloadCount == 1 &&
-      !(entity.hasIsDeleted && entity.getIsDeleted)
+      !entity.hasIsDeleted
     }
     if structurallyValid then Right(())
     else Left(failure(GtfsFailureCategory.Malformed))
 
   private def mapAuthorizedInput[F[_]](
+      input: GtfsRealtimeInput[F],
+      envelope: Envelope
+  ): Either[GtfsParseFailure, GtfsRealtimeSnapshot] =
+    val authorized = input.scope.sourceScope
+    if authorized.region.nonEmpty || authorized.network.nonEmpty ||
+      authorized.mode.nonEmpty
+    then Left(failure(GtfsFailureCategory.UnsupportedSemantics))
+    else mapRequest(input, envelope)
+
+  private def mapRequest[F[_]](
       input: GtfsRealtimeInput[F],
       envelope: Envelope
   ): Either[GtfsParseFailure, GtfsRealtimeSnapshot] =
@@ -282,14 +293,19 @@ object GtfsRealtimeParser:
         (if unknownValues then
            Set(SnapshotDiagnosticCategory.UnsupportedSourceValues)
          else Set.empty[SnapshotDiagnosticCategory])
-      partial = rejected > 0 || unknownValues
+      partial =
+        rejected > 0 || unknownValues || envelope.legacyIncompleteEvidence
       diagnostics <-
         if partial then
+          val partialCategories = categories ++
+            (if envelope.legacyIncompleteEvidence then
+               Set(SnapshotDiagnosticCategory.UnsupportedSourceValues)
+             else Set.empty[SnapshotDiagnosticCategory])
           SnapshotDiagnostics
             .from(
               Option.when(rejected > 0)(rejected.toLong),
               None,
-              categories
+              partialCategories
             )
             .left
             .map(_ => failure(GtfsFailureCategory.Malformed))
@@ -325,139 +341,120 @@ object GtfsRealtimeParser:
     val identityNamespace = scope.identityNamespace
     val descriptor =
       if vehicle.hasVehicle then Some(vehicle.getVehicle) else None
-    val unsupported =
+    val supplementaryOmitted =
       vehicle.hasCongestionLevel || vehicle.hasOccupancyPercentage ||
         (vehicle.hasPosition && vehicle.getPosition.hasOdometer) ||
         vehicle.getMultiCarriageDetailsCount > 0 ||
         descriptor.exists(_.hasLicensePlate) ||
         descriptor.exists(_.hasWheelchairAccessible)
-    if unsupported then
-      Left(MappingError(GtfsFailureCategory.UnsupportedSemantics))
-    else
-      for
-        observedAt <- optionalInstant(
-          vehicle.hasTimestamp,
-          vehicle.getTimestamp
+    for
+      observedAt <- optionalInstant(
+        vehicle.hasTimestamp,
+        vehicle.getTimestamp
+      )
+      vehicleId <- traverseOption(
+        descriptor.flatMap(value =>
+          if value.hasId then Some(value.getId) else None
         )
-        vehicleId <- traverseOption(
-          descriptor.flatMap(value =>
-            if value.hasId then Some(value.getId) else None
-          )
-        )(VehicleId.from(identityNamespace, _))
-        label <- traverseOption(
-          descriptor.flatMap(value =>
-            if value.hasLabel then Some(value.getLabel) else None
-          )
-        )(SourceReferenceValue.from)
-        tripResult <- optionalTripReference(
-          if vehicle.hasTrip then Some(vehicle.getTrip) else None,
-          datasetNamespace,
-          None
+      )(VehicleId.from(identityNamespace, _))
+      label <- traverseOption(
+        descriptor.flatMap(value =>
+          if value.hasLabel then Some(value.getLabel) else None
         )
-        _ <- Either.cond(
-          tripResult.reference.nonEmpty ||
-            tripResult.relationship == SourceTripRelationship.Scheduled,
-          (),
-          MappingError(GtfsFailureCategory.UnsupportedSemantics)
-        )
-        stopId <- traverseOption(
-          if vehicle.hasStopId then Some(vehicle.getStopId) else None
-        )(
-          StopId.from(datasetNamespace, _)
-        )
-        stopSequence <- optionalUnsignedSequence(
-          vehicle.hasCurrentStopSequence,
-          vehicle.getCurrentStopSequence
-        )
-        stopStatus =
-          if vehicle.hasCurrentStopSequence &&
-            (vehicle.hasCurrentStatus || unknownEnumNumber(vehicle, 4).nonEmpty)
-          then
-            Some(
-              stopStatusValue(
-                unknownEnumNumber(vehicle, 4).getOrElse(
-                  vehicle.getCurrentStatus.getNumber
-                )
+      )(SourceReferenceValue.from)
+      tripResult <- optionalTripReference(
+        if vehicle.hasTrip then Some(vehicle.getTrip) else None,
+        datasetNamespace,
+        None
+      )
+      _ <- Either.cond(
+        tripResult.reference.nonEmpty ||
+          tripResult.relationship == SourceTripRelationship.Scheduled,
+        (),
+        MappingError(GtfsFailureCategory.UnsupportedSemantics)
+      )
+      stopId <- traverseOption(
+        if vehicle.hasStopId then Some(vehicle.getStopId) else None
+      )(
+        StopId.from(datasetNamespace, _)
+      )
+      stopSequence <- optionalUnsignedSequence(
+        vehicle.hasCurrentStopSequence,
+        vehicle.getCurrentStopSequence
+      )
+      stopStatus =
+        if vehicle.hasCurrentStopSequence &&
+          (vehicle.hasCurrentStatus || unknownEnumNumber(vehicle, 4).nonEmpty)
+        then
+          Some(
+            stopStatusValue(
+              unknownEnumNumber(vehicle, 4).getOrElse(
+                vehicle.getCurrentStatus.getNumber
               )
             )
-          else None
-        occupancy =
-          if vehicle.hasOccupancyStatus || unknownEnumNumber(
-              vehicle,
-              9
-            ).nonEmpty
-          then
-            Some(
-              occupancyValue(
-                unknownEnumNumber(vehicle, 9).getOrElse(
-                  vehicle.getOccupancyStatus.getNumber
-                )
+          )
+        else None
+      occupancy =
+        if vehicle.hasOccupancyStatus || unknownEnumNumber(
+            vehicle,
+            9
+          ).nonEmpty
+        then
+          Some(
+            occupancyValue(
+              unknownEnumNumber(vehicle, 9).getOrElse(
+                vehicle.getOccupancyStatus.getNumber
               )
             )
-          else None
-        metadata <- observationMetadata(
-          scope,
-          envelope.publishedAt,
-          observedAt,
-          receivedAt
-        )
-        observation <-
-          if vehicle.hasPosition then
-            val position = vehicle.getPosition
-            for
-              geo <- GeoPosition
-                .from(
-                  position.getLatitude.toDouble,
-                  position.getLongitude.toDouble
-                )
-                .toEither
+          )
+        else None
+      metadata <- observationMetadata(
+        scope,
+        envelope.publishedAt,
+        observedAt,
+        receivedAt
+      )
+      observation <-
+        if vehicle.hasPosition then
+          val position = vehicle.getPosition
+          for
+            geo <- GeoPosition
+              .from(
+                position.getLatitude.toDouble,
+                position.getLongitude.toDouble
+              )
+              .toEither
+              .left
+              .map(_ => MappingError(GtfsFailureCategory.Malformed))
+            speed <- traverseMappedOption(
+              if position.hasSpeed then Some(position.getSpeed.toDouble)
+              else None
+            )(value =>
+              Speed
+                .fromMetresPerSecond(value)
                 .left
                 .map(_ => MappingError(GtfsFailureCategory.Malformed))
-              speed <- traverseMappedOption(
-                if position.hasSpeed then Some(position.getSpeed.toDouble)
-                else None
-              )(value =>
-                Speed
-                  .fromMetresPerSecond(value)
-                  .left
-                  .map(_ => MappingError(GtfsFailureCategory.Malformed))
-              )
-              bearing <- traverseMappedOption(
-                if position.hasBearing then Some(position.getBearing.toDouble)
-                else None
-              )(value =>
-                Bearing
-                  .from(value)
-                  .left
-                  .map(_ => MappingError(GtfsFailureCategory.Malformed))
-              )
-              value <- PositionedVehicleObservation
-                .from(
-                  metadata,
-                  geo,
-                  PositionEvidence.Observed,
-                  vehicleId,
-                  tripResult.reference,
-                  label,
-                  None,
-                  speed,
-                  bearing,
-                  stopId,
-                  stopSequence,
-                  occupancy,
-                  stopStatus.map(_._1)
-                )
+            )
+            bearing <- traverseMappedOption(
+              if position.hasBearing then Some(position.getBearing.toDouble)
+              else None
+            )(value =>
+              Bearing
+                .from(value)
                 .left
                 .map(_ => MappingError(GtfsFailureCategory.Malformed))
-            yield value
-          else if vehicleId.nonEmpty || tripResult.reference.nonEmpty || stopId.nonEmpty ||
-            stopSequence.nonEmpty || occupancy.nonEmpty || stopStatus.nonEmpty
-          then
-            PositionlessVehicleUpdate
+            )
+            value <- PositionedVehicleObservation
               .from(
                 metadata,
+                geo,
+                PositionEvidence.Observed,
                 vehicleId,
                 tripResult.reference,
+                label,
+                None,
+                speed,
+                bearing,
                 stopId,
                 stopSequence,
                 occupancy,
@@ -465,13 +462,28 @@ object GtfsRealtimeParser:
               )
               .left
               .map(_ => MappingError(GtfsFailureCategory.Malformed))
-          else Left(MappingError(GtfsFailureCategory.Malformed))
-      yield Mapped(
-        observation,
-        tripResult.unknown || stopStatus.exists(_._2) || occupancy.exists(
-          isUnknownOccupancy
-        )
-      )
+          yield value
+        else if vehicleId.nonEmpty || tripResult.reference.nonEmpty || stopId.nonEmpty ||
+          stopSequence.nonEmpty || occupancy.nonEmpty || stopStatus.nonEmpty
+        then
+          PositionlessVehicleUpdate
+            .from(
+              metadata,
+              vehicleId,
+              tripResult.reference,
+              stopId,
+              stopSequence,
+              occupancy,
+              stopStatus.map(_._1)
+            )
+            .left
+            .map(_ => MappingError(GtfsFailureCategory.Malformed))
+        else Left(MappingError(GtfsFailureCategory.Malformed))
+    yield Mapped(
+      observation,
+      tripResult.unknown || supplementaryOmitted || stopStatus.exists(_._2) ||
+        occupancy.exists(isUnknownOccupancy)
+    )
 
   private def mapTripUpdate(
       entity: GtfsRealtime.FeedEntity,
@@ -481,49 +493,58 @@ object GtfsRealtimeParser:
   ): Either[MappingError, Mapped[TripUpdate]] =
     val update = entity.getTripUpdate
     val namespace = SourceNamespace.forDataset(scope.datasetId)
-    if update.hasDelay then
-      Left(MappingError(GtfsFailureCategory.UnsupportedSemantics))
-    else
-      for
-        calculatedAt <- optionalInstant(
-          update.hasTimestamp,
-          update.getTimestamp
-        )
-        tripProperties =
-          if update.hasTripProperties then Some(update.getTripProperties)
-          else None
-        tripReference <- optionalTripReference(
-          Some(update.getTrip),
-          namespace,
-          tripProperties
-        )
-        vehicleId <- optionalVehicleId(
-          if update.hasVehicle then Some(update.getVehicle) else None,
-          scope.identityNamespace
-        )
-        stopResults <- traverseVector(
-          update.getStopTimeUpdateList.asScala.toVector
-        ) { stop =>
-          mapStopTimeUpdate(stop, namespace, tripReference.relationship)
-        }
-        metadata <- observationMetadata(
-          scope,
-          envelope.publishedAt,
-          None,
-          receivedAt
-        )
-        result <- TripUpdate
-          .from(
-            metadata,
-            tripReference.reference,
-            vehicleId,
-            stopResults.map(_._1),
-            tripReference.relationship,
-            calculatedAt
+    val vehicleDescriptor =
+      if update.hasVehicle then Some(update.getVehicle) else None
+    val vehicleSupplementaryOmitted = vehicleDescriptor.exists(value =>
+      value.hasLabel || value.hasLicensePlate || value.hasWheelchairAccessible
+    )
+    for
+      calculatedAt <- optionalInstant(
+        update.hasTimestamp,
+        update.getTimestamp
+      )
+      tripProperties =
+        if update.hasTripProperties then Some(update.getTripProperties)
+        else None
+      tripReference <- optionalTripReference(
+        Some(update.getTrip),
+        namespace,
+        tripProperties
+      )
+      vehicleId <- optionalVehicleId(
+        vehicleDescriptor,
+        scope.identityNamespace
+      )
+      stopResults <- traverseVector(
+        update.getStopTimeUpdateList.asScala.toVector
+      ) { stop =>
+        mapStopTimeUpdate(stop, namespace, tripReference.relationship)
+      }
+      metadata <- observationMetadata(
+        scope,
+        envelope.publishedAt,
+        None,
+        receivedAt
+      )
+      result <- TripUpdate
+        .from(
+          metadata,
+          tripReference.reference,
+          vehicleId,
+          stopResults.map(_._1),
+          tripReference.relationship,
+          calculatedAt,
+          Option.when(update.hasDelay)(
+            SignedDelay.fromSeconds(update.getDelay.toLong)
           )
-          .left
-          .map(_ => MappingError(GtfsFailureCategory.Malformed))
-      yield Mapped(result, tripReference.unknown || stopResults.exists(_._2))
+        )
+        .left
+        .map(_ => MappingError(GtfsFailureCategory.Malformed))
+    yield Mapped(
+      result,
+      tripReference.unknown || vehicleSupplementaryOmitted ||
+        stopResults.exists(_._2)
+    )
 
   private def mapStopTimeUpdate(
       value: GtfsRealtime.TripUpdate.StopTimeUpdate,
@@ -667,13 +688,13 @@ object GtfsRealtimeParser:
       receivedAt: Instant
   ): Either[MappingError, Mapped[ServiceAlert]] =
     val alert = entity.getAlert
-    if alert.getCommunicationPeriodCount > 0 || alert.getImpactPeriodCount > 0 ||
-      alert.hasUrl || alert.hasTtsHeaderText || alert.hasTtsDescriptionText ||
-      alert.hasImage || alert.hasImageAlternativeText || alert.hasCauseDetail ||
-      alert.hasEffectDetail || alert.hasSeverityLevel ||
-      (alert.hasHeaderText && alert.hasDescriptionText)
+    if alert.getCommunicationPeriodCount > 0 || alert.getImpactPeriodCount > 0
     then Left(MappingError(GtfsFailureCategory.UnsupportedSemantics))
     else
+      val supplementaryOmitted =
+        alert.hasUrl || alert.hasTtsHeaderText || alert.hasTtsDescriptionText ||
+          alert.hasImage || alert.hasImageAlternativeText ||
+          alert.hasCauseDetail || alert.hasEffectDetail || alert.hasSeverityLevel
       val namespace = SourceNamespace.forDataset(scope.datasetId)
       for
         activePeriods <- traverseVector(
@@ -681,11 +702,13 @@ object GtfsRealtimeParser:
             .map(alert.getActivePeriod)
             .toVector
         )(mapActivePeriod)
-        text <-
+        headerText <-
           if alert.hasHeaderText then mapTranslatedText(alert.getHeaderText)
-          else if alert.hasDescriptionText then
+          else Left(MappingError(GtfsFailureCategory.Malformed))
+        descriptionText <-
+          if alert.hasDescriptionText then
             mapTranslatedText(alert.getDescriptionText)
-          else Right(Vector.empty)
+          else Left(MappingError(GtfsFailureCategory.Malformed))
         selectors <-
           if alert.getInformedEntityCount == 0 then
             Left(MappingError(GtfsFailureCategory.UnsupportedSemantics))
@@ -704,7 +727,7 @@ object GtfsRealtimeParser:
             metadata,
             None,
             activePeriods,
-            text,
+            headerText ++ descriptionText,
             if alert.hasCause || unknownEnumNumber(alert, 6).nonEmpty then
               Some(
                 alertCause(
@@ -723,13 +746,16 @@ object GtfsRealtimeParser:
                 )
               )
             else None,
-            Some(selectors.map(_._1))
+            Some(selectors.map(_._1)),
+            headerText,
+            descriptionText
           )
           .left
           .map(_ => MappingError(GtfsFailureCategory.Malformed))
       yield Mapped(
         result,
         selectors.exists(_._2) ||
+          supplementaryOmitted ||
           unknownEnumNumber(alert, 6).nonEmpty ||
           unknownEnumNumber(alert, 7).nonEmpty
       )
@@ -827,10 +853,13 @@ object GtfsRealtimeParser:
         val tripPropertiesForDuplicate = properties.filter(_ =>
           relationship == SourceTripRelationship.Duplicated
         )
+        val omittedSupplementary = properties.exists(property =>
+          property.hasShapeId || property.hasTripHeadsign ||
+            property.hasTripShortName
+        )
         if properties.exists(property =>
-            property.hasShapeId || property.hasTripHeadsign || property.hasTripShortName ||
-              (relationship != SourceTripRelationship.Duplicated &&
-                (property.hasTripId || property.hasStartDate || property.hasStartTime))
+            relationship != SourceTripRelationship.Duplicated &&
+              (property.hasTripId || property.hasStartDate || property.hasStartTime)
           )
         then Left(MappingError(GtfsFailureCategory.UnsupportedSemantics))
         else
@@ -903,7 +932,11 @@ object GtfsRealtimeParser:
                       .map(_ => MappingError(GtfsFailureCategory.Malformed))
                       .map(Some(_))
                   }
-          yield TripReferenceMapping(reference, relationship, unknown)
+          yield TripReferenceMapping(
+            reference,
+            relationship,
+            unknown || omittedSupplementary
+          )
 
   private def optionalVehicleId(
       descriptor: Option[GtfsRealtime.VehicleDescriptor],

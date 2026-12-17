@@ -111,7 +111,11 @@ final class ServiceAlert private (
     val metadata: ObservationMetadata,
     val id: Option[AlertId],
     val activePeriods: Vector[AlertActivePeriod],
+    /** Combined text retained for callers that predate role-aware alert text.
+      */
     val text: Vector[LocalizedText],
+    val headerText: Vector[LocalizedText],
+    val descriptionText: Vector[LocalizedText],
     val cause: Option[AlertCause],
     val effect: Option[AlertEffect],
     val selectors: Option[Vector[AlertSelector]]
@@ -126,14 +130,19 @@ object ServiceAlert:
       text: Vector[LocalizedText],
       cause: Option[AlertCause],
       effect: Option[AlertEffect],
-      selectors: Option[Vector[AlertSelector]]
+      selectors: Option[Vector[AlertSelector]],
+      headerText: Vector[LocalizedText] = Vector.empty,
+      descriptionText: Vector[LocalizedText] = Vector.empty
   ): Either[DomainError, ServiceAlert] =
     val optionalFields = Vector(id, cause, effect, selectors)
-    if metadata == null || activePeriods == null || text == null || optionalFields
-        .exists(_ == null)
+    if metadata == null || activePeriods == null || text == null ||
+      headerText == null || descriptionText == null || optionalFields.exists(
+        _ == null
+      )
     then Left(InvalidServiceAlert("service alert fields must be present"))
     else if optionalFields.exists(_.exists(IdentifierValidation.isNull)) ||
-      activePeriods.exists(IdentifierValidation.isNull) || text.exists(
+      activePeriods.exists(IdentifierValidation.isNull) ||
+      (text ++ headerText ++ descriptionText).exists(
         IdentifierValidation.isNull
       )
     then Left(InvalidServiceAlert("service alert values must not be null"))
@@ -160,6 +169,8 @@ object ServiceAlert:
           id,
           activePeriods,
           text,
+          headerText,
+          descriptionText,
           cause,
           effect,
           selectors

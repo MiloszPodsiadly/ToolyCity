@@ -1,8 +1,9 @@
 package toolycity.gtfs
 
-import cats.effect.{IO, Ref}
+import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
 import java.time.{DayOfWeek, Instant, LocalDate, ZoneId}
+import scala.concurrent.duration.*
 import munit.CatsEffectSuite
 import toolycity.domain.*
 import toolycity.provider.*
@@ -40,10 +41,12 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
   private final class FakeReader(
       calls: Ref[IO, Vector[String]],
       active: Map[(DatasetId, LocalDate), ScheduleVersionId],
+      activatedOn: Map[ScheduleVersionId, LocalDate],
       versions: Map[ScheduleVersionId, ScheduleVersion],
       trips: Map[(ScheduleVersionId, TripId), Trip],
       calendars: Map[(ScheduleVersionId, ServiceId), ServiceCalendar],
-      failReads: Boolean = false
+      failReads: Boolean = false,
+      selectionWait: IO[Unit] = IO.unit
   ) extends GtfsScheduleEvidenceReader[IO]:
     private def read[A](name: String, value: Option[A]): IO[Option[A]] =
       calls.update(_ :+ name) *>
@@ -51,11 +54,44 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
            IO.raiseError(new IllegalStateException("read failed"))
          else IO.pure(value))
 
-    override def activeVersion(
+    override def versionSelections(
         datasetId: DatasetId,
-        serviceDate: LocalDate
-    ): IO[Option[ScheduleVersionId]] =
-      read("active", active.get((datasetId, serviceDate)))
+        tripReferences: Vector[(LocalDate, TripId)],
+        sourceVersionHint: Option[SourceReferenceValue]
+    ): IO[Map[(LocalDate, TripId), ScheduleVersionSelection]] =
+      calls.update(_ :+ "selection") *> selectionWait *> {
+        if failReads then
+          IO.raiseError(new IllegalStateException("read failed"))
+        else
+          IO.pure(
+            tripReferences.map { case (serviceDate, tripId) =>
+              val matches = sourceVersionHint.toVector.flatMap { hint =>
+                versions.valuesIterator
+                  .filter(version =>
+                    version.datasetId == datasetId &&
+                      version.sourceVersionLabel.contains(hint.value) &&
+                      trips.contains((version.id, tripId)) &&
+                      activatedOn
+                        .get(version.id)
+                        .exists(date => !date.isAfter(serviceDate)) &&
+                      version.effectivePeriod.forall(period =>
+                        !serviceDate.isBefore(period.start) &&
+                          !serviceDate.isAfter(period.end)
+                      )
+                  )
+                  .map(_.id)
+                  .toVector
+                  .distinct
+                  .sortBy(_.value)
+                  .take(2)
+              }
+              (serviceDate, tripId) -> ScheduleVersionSelection(
+                active.get((datasetId, serviceDate)),
+                matches
+              )
+            }.toMap
+          )
+      }
 
     override def findVersion(
         versionId: ScheduleVersionId
@@ -85,11 +121,15 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
       stopValues: Vector[String] = Vector("stop-a", "stop-b"),
       stopSeconds: Vector[Long] = Vector(21600L, 22500L),
       frequencies: Vector[FrequencyWindow] = Vector.empty,
-      calendar: Option[ServiceCalendar] = None
+      calendar: Option[ServiceCalendar] = None,
+      versionKey: Option[String] = None
   ): ScheduleFixture =
     val namespace = SourceNamespace.forDataset(datasetId)
     val versionId = right(
-      ScheduleVersionId.from(datasetId, s"version-$versionLabel")
+      ScheduleVersionId.from(
+        datasetId,
+        s"version-${versionKey.getOrElse(versionLabel)}"
+      )
     )
     val period = right(
       EffectivePeriod.from(
@@ -277,7 +317,8 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
   private def reader(
       calls: Ref[IO, Vector[String]],
       fixtures: Vector[ScheduleFixture],
-      failReads: Boolean = false
+      failReads: Boolean = false,
+      selectionWait: IO[Unit] = IO.unit
   ): FakeReader =
     new FakeReader(
       calls,
@@ -286,6 +327,11 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
           (fixture.datasetId, fixture.serviceDate.value) -> fixture.version.id
         )
         .toMap,
+      fixtures
+        .groupBy(_.version.id)
+        .map { case (versionId, entries) =>
+          versionId -> entries.map(_.serviceDate.value).min
+        },
       fixtures.map(fixture => fixture.version.id -> fixture.version).toMap,
       fixtures
         .map(fixture => (fixture.version.id, fixture.trip.id) -> fixture.trip)
@@ -295,7 +341,8 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
           (fixture.version.id, fixture.serviceId) -> fixture.calendar
         )
         .toMap,
-      failReads
+      failReads,
+      selectionWait
     )
 
   test("same raw trip ID resolves only inside each dataset's active version") {
@@ -333,6 +380,43 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
       assertNotEquals(keyA.trip.scheduleVersionId, keyB.trip.scheduleVersionId)
   }
 
+  test("one acquisition selects date-eligible versions in a single batch") {
+    val provider = right(ProviderId.from("resolver-batch-provider"))
+    val datasetId = right(DatasetId.from(provider, "schedule"))
+    val first = schedule(datasetId, "first-date", date("2026-06-15"))
+    val second = schedule(datasetId, "second-date", date("2026-06-16"))
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      resolver = GtfsTripResolver[IO](
+        reader(calls, Vector(first, second))
+      ).toOption.get
+      resolved <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(sourceReference(first), sourceReference(second)),
+        None
+      )
+      readCalls <- calls.get
+    yield
+      val references = resolved.toOption.get
+      assertEquals(references.size, 2)
+      assert(
+        references.forall(_.status.isInstanceOf[TripReferenceStatus.Resolved])
+      )
+      assertEquals(
+        references.map(
+          _.status
+            .asInstanceOf[TripReferenceStatus.Resolved]
+            .key
+            .trip
+            .scheduleVersionId
+        ),
+        Vector(first.version.id, second.version.id)
+      )
+      assertEquals(readCalls.count(_ == "selection"), 1)
+      assertEquals(readCalls.count(_ == "version"), 2)
+  }
+
   test("route conflict and an unknown publisher version remain unresolved") {
     val provider = right(ProviderId.from("resolver-hints-provider"))
     val datasetId = right(DatasetId.from(provider, "schedule"))
@@ -368,6 +452,62 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
         versionResult.toOption.get.head.status,
         TripReferenceStatus.Unresolved(TripResolutionReason.ConflictingHints)
       )
+  }
+
+  test("reused publisher labels are ambiguous across distinct schedules") {
+    val provider = right(ProviderId.from("resolver-duplicate-label-provider"))
+    val datasetId = right(DatasetId.from(provider, "schedule"))
+    val serviceDate = date("2026-06-15")
+    val earlier = schedule(
+      datasetId,
+      "reused-label",
+      serviceDate,
+      versionKey = Some("reused-earlier")
+    )
+    val later = schedule(
+      datasetId,
+      "reused-label",
+      serviceDate,
+      stopSeconds = Vector(21660L, 22620L),
+      versionKey = Some("reused-later")
+    )
+    val current = schedule(
+      datasetId,
+      "current-label",
+      serviceDate,
+      versionKey = Some("current")
+    )
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      resolver = GtfsTripResolver[IO](
+        reader(calls, Vector(earlier, later, current, current.copy()))
+      ).toOption.get
+      ambiguous <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(sourceReference(earlier)),
+        Some(sourceVersionHint(earlier))
+      )
+      unambiguous <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(sourceReference(current)),
+        Some(sourceVersionHint(current))
+      )
+      readCalls <- calls.get
+    yield
+      assertEquals(
+        ambiguous.toOption.get.head.status,
+        TripReferenceStatus.Ambiguous(
+          TripResolutionReason.MultipleMatchingVersions,
+          2
+        )
+      )
+      assert(
+        unambiguous.toOption.get.head.status
+          .isInstanceOf[TripReferenceStatus.Resolved]
+      )
+      assertEquals(readCalls.count(_ == "trip"), 1)
+      assertEquals(readCalls.count(_ == "calendar"), 1)
   }
 
   test("calendar additions and removals govern matching service dates") {
@@ -638,6 +778,79 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
         Left(GtfsTripResolutionError.ReadLimitExceeded)
       )
       assertEquals(callsAfterLimit, Vector.empty)
+  }
+
+  test("the resolution deadline cancels a blocked evidence read") {
+    val provider = right(ProviderId.from("resolver-timeout-provider"))
+    val datasetId = right(DatasetId.from(provider, "timeout"))
+    val fixture = schedule(datasetId, "timeout", date("2026-06-15"))
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      canceled <- Ref.of[IO, Boolean](false)
+      entered <- Deferred[IO, Unit]
+      waitForSelection = entered.complete(()) *> IO.never.onCancel(
+        canceled.set(true)
+      )
+      limits = GtfsLimits
+        .create(GtfsLimits.DefaultValues.copy(maxElapsed = 100.millis))
+        .toOption
+        .get
+      resolver = GtfsTripResolver[IO](
+        reader(
+          calls,
+          Vector(fixture),
+          selectionWait = waitForSelection
+        ),
+        limits
+      ).toOption.get
+      result <- resolver.resolveReferences(
+        requestFixture(datasetId).scope,
+        Vector(sourceReference(fixture)),
+        Some(sourceVersionHint(fixture))
+      )
+      wasCanceled <- canceled.get
+    yield
+      assertEquals(result, Left(GtfsTripResolutionError.ResolutionTimedOut))
+      assert(wasCanceled)
+  }
+
+  test("caller cancellation propagates to the evidence reader") {
+    val provider = right(ProviderId.from("resolver-cancel-provider"))
+    val datasetId = right(DatasetId.from(provider, "cancel"))
+    val fixture = schedule(datasetId, "cancel", date("2026-06-15"))
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      canceled <- Ref.of[IO, Boolean](false)
+      entered <- Deferred[IO, Unit]
+      waitForSelection = entered.complete(()) *> IO.never.onCancel(
+        canceled.set(true)
+      )
+      resolver = GtfsTripResolver[IO](
+        reader(
+          calls,
+          Vector(fixture),
+          selectionWait = waitForSelection
+        )
+      ).toOption.get
+      fiber <- resolver
+        .resolveReferences(
+          requestFixture(datasetId).scope,
+          Vector(sourceReference(fixture)),
+          Some(sourceVersionHint(fixture))
+        )
+        .start
+      _ <- entered.get
+      _ <- fiber.cancel
+      outcome <- fiber.join
+      wasCanceled <- canceled.get
+    yield
+      val canceledByCaller = outcome match
+        case cats.effect.Outcome.Canceled() => true
+        case _                              => false
+      assert(canceledByCaller)
+      assert(wasCanceled)
   }
 
   test(

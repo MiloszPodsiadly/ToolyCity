@@ -14,10 +14,14 @@ final case class GtfsLimitValues(
     maxLogicalRows: Long,
     maxChildrenPerAggregate: Int,
     maxGroupingBytes: Long,
+    maxIdentityStateBytes: Long,
     maxReplayPasses: Int,
+    maxTotalReplayBytes: Long,
+    maxTotalReplayRows: Long,
     maxElapsed: FiniteDuration,
     maxConcurrentAcquisitions: Int,
     maxRealtimeBytes: Long,
+    maxRealtimeWireItems: Int,
     maxRealtimeEntities: Int,
     maxRealtimeNestingDepth: Int,
     maxRepeatedValues: Int,
@@ -40,10 +44,14 @@ final class GtfsLimits private (val values: GtfsLimitValues):
   def maxLogicalRows: Long = values.maxLogicalRows
   def maxChildrenPerAggregate: Int = values.maxChildrenPerAggregate
   def maxGroupingBytes: Long = values.maxGroupingBytes
+  def maxIdentityStateBytes: Long = values.maxIdentityStateBytes
   def maxReplayPasses: Int = values.maxReplayPasses
+  def maxTotalReplayBytes: Long = values.maxTotalReplayBytes
+  def maxTotalReplayRows: Long = values.maxTotalReplayRows
   def maxElapsed: FiniteDuration = values.maxElapsed
   def maxConcurrentAcquisitions: Int = values.maxConcurrentAcquisitions
   def maxRealtimeBytes: Long = values.maxRealtimeBytes
+  def maxRealtimeWireItems: Int = values.maxRealtimeWireItems
   def maxRealtimeEntities: Int = values.maxRealtimeEntities
   def maxRealtimeNestingDepth: Int = values.maxRealtimeNestingDepth
   def maxRepeatedValues: Int = values.maxRepeatedValues
@@ -66,10 +74,14 @@ object GtfsLimits:
     maxLogicalRows = 500_000L,
     maxChildrenPerAggregate = 10_000,
     maxGroupingBytes = 64L * MiB,
+    maxIdentityStateBytes = 64L * MiB,
     maxReplayPasses = 16,
+    maxTotalReplayBytes = 4L * GiB,
+    maxTotalReplayRows = 6_000_000L,
     maxElapsed = 20.minutes,
     maxConcurrentAcquisitions = 2,
     maxRealtimeBytes = 16L * MiB,
+    maxRealtimeWireItems = 1_000_000,
     maxRealtimeEntities = 50_000,
     maxRealtimeNestingDepth = 32,
     maxRepeatedValues = 10_000,
@@ -103,11 +115,16 @@ object GtfsLimits:
       values.maxChildrenPerAggregate > 0 &&
       values.maxChildrenPerAggregate <= 10_000 &&
       values.maxGroupingBytes > 0 && values.maxGroupingBytes <= 128L * MiB &&
+      values.maxIdentityStateBytes > 0 && values.maxIdentityStateBytes <= 128L * MiB &&
       values.maxReplayPasses > 0 && values.maxReplayPasses <= 64 &&
+      values.maxTotalReplayBytes > 0 && values.maxTotalReplayBytes <= 4L * GiB &&
+      values.maxTotalReplayRows > 0 && values.maxTotalReplayRows <= 60_000_000L &&
       values.maxElapsed > Duration.Zero && values.maxElapsed <= 30.minutes &&
       values.maxConcurrentAcquisitions > 0 &&
       values.maxConcurrentAcquisitions <= 2 &&
       values.maxRealtimeBytes > 0 && values.maxRealtimeBytes <= 64L * MiB &&
+      values.maxRealtimeWireItems > 0 &&
+      values.maxRealtimeWireItems <= 4_000_000 &&
       values.maxRealtimeEntities > 0 && values.maxRealtimeEntities <= 100_000 &&
       values.maxRealtimeNestingDepth > 0 && values.maxRealtimeNestingDepth <= 64 &&
       values.maxRepeatedValues > 0 && values.maxRepeatedValues <= 100_000 &&
@@ -115,4 +132,5 @@ object GtfsLimits:
       values.maxScheduleEvidenceReads > 0 &&
       values.maxScheduleEvidenceReads <= 20_000 &&
       BigInt(values.maxCompressedZipBytes) + BigInt(values.maxCsvBytes) * 2 +
-      BigInt(values.maxGroupingBytes) <= BigInt(512L * MiB)
+      BigInt(values.maxGroupingBytes) + BigInt(values.maxIdentityStateBytes) <=
+      BigInt(512L * MiB)

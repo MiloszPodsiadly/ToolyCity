@@ -64,64 +64,83 @@ final class JdbcTransactionRunner private (
     telemetry: PersistenceTelemetry
 ):
   def advisoryLock(key: String): Resource[IO, Boolean] =
-    Resource
-      .makeFull[IO, Unit] { poll =>
-        poll {
-          lockPermits.acquire.timeoutTo(
-            JdbcTransactionRunner.AdvisoryLockWait,
-            IO.raiseError(new AdvisoryLockCapacityExceeded)
-          )
-        }.void
-      }(_ => lockPermits.release)
-      .flatMap(_ =>
-        Resource.make(
-          IO.blocking(acquireAdvisorySession(key))
-            .flatTap(_ =>
-              IO.delay {
-                val active = sessionLockConnections.incrementAndGet()
+    advisoryLocks(Vector(key))
+
+  def advisoryLocks(keys: Vector[String]): Resource[IO, Boolean] =
+    if keys == null || keys.isEmpty || keys.size > 2 || keys.exists(key =>
+        key == null || key.isEmpty
+      )
+    then
+      Resource.eval(
+        IO.raiseError(new IllegalArgumentException("invalid advisory lock set"))
+      )
+    else
+      val orderedKeys = keys.distinct.sorted
+      Resource
+        .makeFull[IO, Unit] { poll =>
+          poll {
+            lockPermits.acquire.timeoutTo(
+              JdbcTransactionRunner.AdvisoryLockWait,
+              IO.raiseError(new AdvisoryLockCapacityExceeded)
+            )
+          }.void
+        }(_ => lockPermits.release)
+        .flatMap(_ =>
+          Resource.make(
+            IO.blocking(acquireAdvisorySession(orderedKeys))
+              .flatTap(_ =>
+                IO.delay {
+                  val active = sessionLockConnections.incrementAndGet()
+                  recordTelemetry(
+                    telemetry.sessionLockSnapshot(
+                      active,
+                      JdbcTransactionRunner.AdvisoryLockConnections
+                    )
+                  )
+                }
+              )
+          ) { case (connection, acquiredKeys, _) =>
+            IO.blocking(releaseAdvisorySession(connection, acquiredKeys))
+              .guarantee(IO.delay {
+                val active = sessionLockConnections.decrementAndGet()
                 recordTelemetry(
                   telemetry.sessionLockSnapshot(
                     active,
                     JdbcTransactionRunner.AdvisoryLockConnections
                   )
                 )
-              }
-            )
-        ) { case (connection, acquired) =>
-          IO.blocking(releaseAdvisorySession(connection, key, acquired))
-            .guarantee(IO.delay {
-              val active = sessionLockConnections.decrementAndGet()
-              recordTelemetry(
-                telemetry.sessionLockSnapshot(
-                  active,
-                  JdbcTransactionRunner.AdvisoryLockConnections
-                )
-              )
-            })
-        }
-      )
-      .map(_._2)
+              })
+          }
+        )
+        .map(_._3)
 
   private val sessionLockConnections = new AtomicInteger(0)
 
   private def acquireAdvisorySession(
-      key: String
-  ): (Connection, Boolean) =
+      keys: Vector[String]
+  ): (Connection, Vector[String], Boolean) =
     val connection = lockDataSource.getConnection()
     try
       val statement = connection.prepareStatement(
         "SELECT pg_try_advisory_lock(hashtextextended(?, 0))"
       )
       try
-        statement.setString(1, key)
-        val result = statement.executeQuery()
-        try
-          if !result.next() then
-            throw new IllegalStateException(
-              "database advisory lock returned no result"
-            )
-          (connection, result.getBoolean(1))
-        finally result.close()
+        val acquired = Vector.newBuilder[String]
+        var index = 0
+        var complete = true
+        while index < keys.size && complete do
+          statement.setString(1, keys(index))
+          val result = statement.executeQuery()
+          try
+            if !result.next() then
+              throw new IllegalStateException(
+                "database advisory lock returned no result"
+              )
+            complete = result.getBoolean(1)
+            if complete then acquired += keys(index)
+          finally result.close()
+          index += 1
+        (connection, acquired.result(), complete)
       finally statement.close()
     catch
       case error =>
@@ -131,26 +150,35 @@ final class JdbcTransactionRunner private (
 
   private def releaseAdvisorySession(
       connection: Connection,
-      key: String,
-      acquired: Boolean
+      acquiredKeys: Vector[String]
   ): Unit =
     var failure: Throwable = null
-    if acquired then
+    if acquiredKeys.nonEmpty then
       try
         val statement = connection.prepareStatement(
           "SELECT pg_advisory_unlock(hashtextextended(?, 0))"
         )
         try
-          statement.setString(1, key)
-          val result = statement.executeQuery()
-          try
-            if !result.next() || !result.getBoolean(1) then
-              throw new IllegalStateException(
-                "database advisory lock could not be released"
-              )
-          finally result.close()
+          acquiredKeys.reverse.foreach { key =>
+            try
+              statement.setString(1, key)
+              val result = statement.executeQuery()
+              try
+                if !result.next() || !result.getBoolean(1) then
+                  throw new IllegalStateException(
+                    "database advisory lock could not be released"
+                  )
+              finally result.close()
+            catch
+              case error =>
+                if failure == null then failure = error
+                else failure.addSuppressed(error)
+          }
         finally statement.close()
-      catch case error => failure = error
+      catch
+        case error =>
+          if failure == null then failure = error
+          else failure.addSuppressed(error)
     try connection.close()
     catch
       case closeError =>

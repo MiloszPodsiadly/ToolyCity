@@ -56,7 +56,8 @@ private[gtfs] object GtfsZip:
   private final class EntryReader(
       zip: ZipInputStream,
       entries: Vector[EntryInfo],
-      limits: GtfsLimits
+      limits: GtfsLimits,
+      budget: GtfsReplayBudget
   ):
     private val byName =
       entries.iterator.map(entry => entry.name -> entry).toMap
@@ -112,7 +113,8 @@ private[gtfs] object GtfsZip:
           currentInflated += count
           totalInflated += count
           if currentInflated > limits.maxZipEntryInflatedBytes ||
-            totalInflated > limits.maxTotalInflatedBytes
+            totalInflated > limits.maxTotalInflatedBytes ||
+            !budget.addInflatedBytes(count.toLong)
           then failure = Some(limitFailure)
           else
             if info.name.endsWith(".txt") then
@@ -137,7 +139,8 @@ private[gtfs] object GtfsZip:
 
   def entries[F[_]: Async](
       bytes: Array[Byte],
-      limits: GtfsLimits
+      limits: GtfsLimits,
+      budget: GtfsReplayBudget
   ): Stream[F, Either[GtfsParseFailure, GtfsZipEntry]] =
     val F = Async[F]
     Stream.eval(F.blocking(inspect(bytes, limits))).flatMap {
@@ -149,7 +152,7 @@ private[gtfs] object GtfsZip:
               new ByteArrayInputStream(bytes),
               StandardCharsets.UTF_8
             )
-          new EntryReader(zip, directory, limits) -> zip
+          new EntryReader(zip, directory, limits, budget) -> zip
         }
         Stream
           .resource(

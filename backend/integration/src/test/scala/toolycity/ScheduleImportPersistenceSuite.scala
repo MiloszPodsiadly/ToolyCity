@@ -4,13 +4,13 @@ import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
 import com.google.transit.realtime.GtfsRealtime
-import java.io.{ByteArrayOutputStream, DataOutputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataOutputStream}
 import java.sql.{Connection, PreparedStatement}
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.{DayOfWeek, Instant, LocalDate, ZoneId}
 import java.util.UUID
-import java.util.zip.{ZipEntry, ZipOutputStream}
+import java.util.zip.{ZipEntry, ZipInputStream, ZipOutputStream}
 import scala.jdk.CollectionConverters.*
 import javax.sql.DataSource
 import munit.CatsEffectSuite
@@ -58,7 +58,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         _ = assertEquals(throughV8, 7)
         _ <- IO.blocking(insertExistingRegion(admin))
         finalMigrations <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(finalMigrations, 7)
+        _ = assertEquals(finalMigrations, 9)
         upgradedChecksum <- IO.blocking(migrationChecksum(admin, "1"))
         _ = assertEquals(upgradedChecksum, originalChecksum)
         regionPreserved <- IO.blocking(
@@ -1604,10 +1604,79 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
     "GTFS archive imports by content identity and activates only explicitly"
   ) {
     IntegrationServices.postgres.use { fixture =>
-      val (metadata, request, providerId, datasetId, namespace) = scopeFixture()
+      val (baseMetadata, _, providerId, datasetId, namespace) = scopeFixture()
+      val otherDatasetId = right(
+        DatasetId.from(providerId, "other-schedule")
+      )
+      val otherNamespace = SourceNamespace.forDataset(otherDatasetId)
+      val otherDataset = right(
+        DatasetDescriptor.from(
+          otherDatasetId,
+          Some("Other schedule"),
+          SourceFormat.GtfsSchedule,
+          Some(zone),
+          Set.empty
+        )
+      )
+      val alternateFeedId = right(FeedId.from(providerId, "static-feed-alt"))
+      val otherDatasetFeedId = right(
+        FeedId.from(providerId, "other-static-feed")
+      )
+      val metadata = right(
+        ProviderMetadata.from(
+          baseMetadata.providerId,
+          baseMetadata.name,
+          baseMetadata.coverage,
+          baseMetadata.datasets :+ otherDataset,
+          baseMetadata.feeds ++ Vector(
+            staticScheduleFeed(alternateFeedId, datasetId, namespace),
+            staticScheduleFeed(
+              otherDatasetFeedId,
+              otherDatasetId,
+              otherNamespace
+            )
+          ),
+          baseMetadata.certification,
+          baseMetadata.operationalState
+        )
+      )
+      val request = right(
+        ScheduleRequest.from(
+          metadata,
+          right(FeedId.from(providerId, "static-feed")),
+          datasetId,
+          namespace
+        )
+      )
+      val alternateFeedRequest = right(
+        ScheduleRequest.from(
+          metadata,
+          alternateFeedId,
+          datasetId,
+          namespace
+        )
+      )
+      val otherDatasetRequest = right(
+        ScheduleRequest.from(
+          metadata,
+          otherDatasetFeedId,
+          otherDatasetId,
+          otherNamespace
+        )
+      )
+      val controlledRequest = right(
+        ScheduleRequest.from(
+          metadata,
+          request.feedId,
+          datasetId,
+          namespace,
+          AdmissionPurpose.ControlledValidation
+        )
+      )
       val attemptId = UUID.randomUUID()
       val receivedAt = Instant.parse("2026-02-01T10:00:00Z")
       val originalBytes = gtfsArchive("Original agency")
+      val repackedBytes = gtfsArchiveRepackaged(originalBytes)
       val revisedBytes = gtfsArchive("Revised agency")
 
       for
@@ -1622,8 +1691,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
               )
               GtfsScheduleImportService
                 .resource(
-                  importService,
-                  db.schedules
+                  importService
                 )
                 .use { gtfsService =>
                   for {
@@ -1646,6 +1714,50 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                       storedVersion.flatMap(_.retrievedAt),
                       Some(receivedAt)
                     )
+                    sameAttemptRetry <- gtfsService.importSchedule(
+                      attemptId,
+                      gtfsInput(request, originalBytes),
+                      receivedAt.plusSeconds(30)
+                    )
+                    _ = assertEquals(sameAttemptRetry, first)
+                    changedAttemptContent <- gtfsService
+                      .importSchedule(
+                        attemptId,
+                        gtfsInput(request, revisedBytes),
+                        receivedAt.plusSeconds(45)
+                      )
+                      .attempt
+                    _ = assert(changedAttemptContent.isLeft)
+                    changedAttemptFeed <- gtfsService
+                      .importSchedule(
+                        attemptId,
+                        gtfsInput(alternateFeedRequest, originalBytes),
+                        receivedAt.plusSeconds(46)
+                      )
+                      .attempt
+                    _ = assert(changedAttemptFeed.isLeft)
+                    changedAttemptDataset <- gtfsService
+                      .importSchedule(
+                        attemptId,
+                        gtfsInput(otherDatasetRequest, originalBytes),
+                        receivedAt.plusSeconds(47)
+                      )
+                      .attempt
+                    _ = assert(changedAttemptDataset.isLeft)
+                    changedAttemptPurpose <- gtfsService
+                      .importSchedule(
+                        attemptId,
+                        gtfsInput(controlledRequest, originalBytes),
+                        receivedAt.plusSeconds(48)
+                      )
+                      .attempt
+                    _ = assert(changedAttemptPurpose.isLeft)
+                    initialVersionCount <- scheduleVersionCount(
+                      db,
+                      providerId,
+                      datasetId
+                    )
+                    _ = assertEquals(initialVersionCount, 1L)
                     agency <- db.schedules.findAgency(
                       first,
                       right(AgencyId.from(namespace, "agency"))
@@ -1743,6 +1855,102 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                       receivedAt.plusSeconds(60)
                     )
                     _ = assertEquals(retry, first)
+                    repackAttempt = UUID.randomUUID()
+                    repacked <- gtfsService.importSchedule(
+                      repackAttempt,
+                      gtfsInput(request, repackedBytes),
+                      receivedAt.plusSeconds(75)
+                    )
+                    _ = assertNotEquals(
+                      MessageDigest
+                        .getInstance("SHA-256")
+                        .digest(originalBytes)
+                        .toVector,
+                      MessageDigest
+                        .getInstance("SHA-256")
+                        .digest(repackedBytes)
+                        .toVector
+                    )
+                    _ = assertEquals(repacked, first)
+                    repackState <- attemptState(db, repackAttempt)
+                    _ = assertEquals(repackState, Some("ready"))
+                    repackedRetry <- gtfsService.importSchedule(
+                      UUID.randomUUID(),
+                      gtfsInput(request, repackedBytes),
+                      receivedAt.plusSeconds(76)
+                    )
+                    _ = assertEquals(repackedRetry, first)
+                    afterRepackVersionCount <- scheduleVersionCount(
+                      db,
+                      providerId,
+                      datasetId
+                    )
+                    _ = assertEquals(afterRepackVersionCount, 1L)
+                    concurrentIds = Vector.fill(2)(UUID.randomUUID())
+                    concurrentRetries <- concurrentIds.parTraverse(id =>
+                      gtfsService
+                        .importSchedule(
+                          id,
+                          gtfsInput(request, originalBytes),
+                          receivedAt.plusSeconds(90)
+                        )
+                        .attempt
+                    )
+                    _ = assert(
+                      concurrentRetries.forall {
+                        case Right(versionId) => versionId == first
+                        case Left(error)      =>
+                          error.isInstanceOf[ScheduleImportInProgress]
+                      }
+                    )
+                    _ = assert(concurrentRetries.exists(_.isRight))
+                    _ <- concurrentRetries.zip(concurrentIds).traverse_ {
+                      case (Left(error: ScheduleImportInProgress), id) =>
+                        gtfsService
+                          .importSchedule(
+                            id,
+                            gtfsInput(request, originalBytes),
+                            receivedAt.plusSeconds(91)
+                          )
+                          .void
+                      case _ => IO.unit
+                    }
+                    _ <- gtfsService
+                      .importSchedule(
+                        UUID.randomUUID(),
+                        gtfsInput(
+                          controlledRequest,
+                          gtfsArchive("Validation agency")
+                        ),
+                        receivedAt.plusSeconds(105)
+                      )
+                      .flatMap { controlledVersion =>
+                        db.schedules.findVersion(controlledVersion).flatMap {
+                          visible =>
+                            IO(assertEquals(visible, None)) *>
+                              gtfsService
+                                .importSchedule(
+                                  UUID.randomUUID(),
+                                  gtfsInput(
+                                    request,
+                                    gtfsArchive("Validation agency")
+                                  ),
+                                  receivedAt.plusSeconds(106)
+                                )
+                                .flatMap(productionVersion =>
+                                  IO {
+                                    assertNotEquals(
+                                      productionVersion,
+                                      controlledVersion
+                                    )
+                                    assertNotEquals(
+                                      productionVersion,
+                                      first
+                                    )
+                                  }
+                                )
+                        }
+                      }
                     revised <- gtfsService.importSchedule(
                       UUID.randomUUID(),
                       gtfsInput(request, revisedBytes),
@@ -1760,6 +1968,18 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                       activationDate
                     )
                     _ = assertEquals(active, Some(first))
+                    resolutionTripId = right(TripId.from(namespace, "trip"))
+                    aliasEvidence <- importService.versionSelections(
+                      datasetId,
+                      Vector(activationDate -> resolutionTripId),
+                      Some("same-source-label")
+                    )
+                    _ = assertEquals(
+                      aliasEvidence(
+                        (activationDate, resolutionTripId)
+                      ).sourceLabelMatches,
+                      Vector(first)
+                    )
                     realtimeFeedId = right(
                       FeedId.from(providerId, "trip-updates")
                     )
@@ -1906,6 +2126,28 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                       activationDate
                     )
                     _ = assertEquals(activeAfterMalformed, Some(first))
+                    lateCsvAttempt = UUID.randomUUID()
+                    lateCsvArchive <- gtfsService
+                      .importSchedule(
+                        lateCsvAttempt,
+                        gtfsInput(
+                          request,
+                          gtfsArchive(
+                            "Invalid late CSV",
+                            invalidLateCsv = true
+                          )
+                        ),
+                        receivedAt.plusSeconds(210)
+                      )
+                      .attempt
+                    _ = assert(lateCsvArchive.isLeft)
+                    lateCsvState <- attemptState(db, lateCsvAttempt)
+                    _ = assertEquals(lateCsvState, Some("failed"))
+                    activeAfterLateCsv <- gtfsService.activeVersion(
+                      datasetId,
+                      activationDate
+                    )
+                    _ = assertEquals(activeAfterLateCsv, Some(first))
                     lateInvalidAttempt = UUID.randomUUID()
                     lateInvalidArchive <- gtfsService
                       .importSchedule(
@@ -1923,14 +2165,145 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                     _ = assert(lateInvalidArchive.isLeft)
                     lateInvalidState <- attemptState(db, lateInvalidAttempt)
                     _ = assertEquals(lateInvalidState, Some("failed"))
+                    lateInvalidRetry <- gtfsService
+                      .importSchedule(
+                        lateInvalidAttempt,
+                        gtfsInput(
+                          request,
+                          gtfsArchive(
+                            "Invalid final reference",
+                            invalidFinalStopReference = true
+                          )
+                        ),
+                        receivedAt.plusSeconds(241)
+                      )
+                      .attempt
+                    _ = assert(lateInvalidRetry.isLeft)
                     activeAfterLateInvalid <- gtfsService.activeVersion(
                       datasetId,
                       activationDate
                     )
                     _ = assertEquals(activeAfterLateInvalid, Some(first))
+                    _ <- gtfsService.activate(revised, activationDate)
+                    reusedLabelEvidence <- importService.versionSelections(
+                      datasetId,
+                      Vector(activationDate -> resolutionTripId),
+                      Some("same-source-label")
+                    )
+                    _ = assertEquals(
+                      reusedLabelEvidence(
+                        (activationDate, resolutionTripId)
+                      ).sourceLabelMatches.toSet,
+                      Set(first, revised)
+                    )
+                    ambiguousAfterRevision <- realtimeResolver.tripUpdates(
+                      rawSnapshot
+                    )
+                    ambiguousSnapshot <- IO.fromEither(
+                      ambiguousAfterRevision.left
+                        .map(error => new IllegalStateException(error.toString))
+                    )
+                    ambiguousRecord = ambiguousSnapshot.result
+                      .asInstanceOf[AdmittedFeedSnapshotResult.Records[
+                        TripUpdate
+                      ]]
+                      .upserts
+                      .head
+                    _ = assertEquals(
+                      ambiguousRecord.value.tripReference.get.status,
+                      TripReferenceStatus.Ambiguous(
+                        TripResolutionReason.MultipleMatchingVersions,
+                        2
+                      )
+                    )
+                    _ = assertEquals(
+                      ambiguousSnapshot.publishedAt,
+                      rawSnapshot.publishedAt
+                    )
+                    _ = assertEquals(
+                      ambiguousSnapshot.receivedAt,
+                      rawSnapshot.receivedAt
+                    )
+                    _ <- IO.blocking {
+                      Using.resource(
+                        fixture.database.target
+                          .dataSource(fixture.admin)
+                          .getConnection()
+                      ) { connection =>
+                        Using.resource(
+                          connection.prepareStatement(
+                            "UPDATE toolycity.catalog_provider SET operational_state = 'disabled' WHERE provider_id = ?"
+                          )
+                        ) { statement =>
+                          statement.setString(1, providerId.value)
+                          assertEquals(statement.executeUpdate(), 1)
+                        }
+                      }
+                    }
+                    revokedRetry <- gtfsService
+                      .importSchedule(
+                        attemptId,
+                        gtfsInput(request, originalBytes),
+                        receivedAt.plusSeconds(300)
+                      )
+                      .attempt
+                    _ = assert(revokedRetry.isLeft)
+                    activeAfterRevocation <- gtfsService.activeVersion(
+                      datasetId,
+                      activationDate
+                    )
+                    _ = assertEquals(activeAfterRevocation, Some(revised))
                   } yield ()
                 }
             }
+        }
+      yield ()
+    }
+  }
+
+  test("calendar_dates-only GTFS imports activate on evidenced service dates") {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, request, _, datasetId, namespace) = scopeFixture()
+      val serviceDate = LocalDate.parse("2026-06-14")
+      val bytes = gtfsArchive("Calendar dates only", calendarDatesOnly = true)
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          db.catalog.registerProviderMetadata(metadata) *>
+            GtfsScheduleImportService
+              .resource(
+                ScheduleImportService(
+                  db.scheduleImports,
+                  db.storageAdmission,
+                  ScheduleImportLimits(
+                    maxTotalBytes = 3L * 1024L * 1024L * 1024L
+                  )
+                )
+              )
+              .use { service =>
+                for
+                  versionId <- service.importSchedule(
+                    UUID.randomUUID(),
+                    gtfsInput(request, bytes),
+                    Instant.parse("2026-06-15T10:00:00Z")
+                  )
+                  stored <- db.schedules.findVersion(versionId)
+                  _ = assertEquals(
+                    stored.flatMap(_.effectivePeriod).map(_.start),
+                    Some(serviceDate)
+                  )
+                  before <- service.activeVersion(datasetId, serviceDate)
+                  _ = assertEquals(before, None)
+                  _ <- service.activate(versionId, serviceDate)
+                  active <- service.activeVersion(datasetId, serviceDate)
+                  trip <- db.schedules.findTrip(
+                    versionId,
+                    right(TripId.from(namespace, "trip"))
+                  )
+                yield
+                  assertEquals(active, Some(versionId))
+                  assert(trip.nonEmpty)
+              }
         }
       yield ()
     }
@@ -2040,6 +2413,31 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
     )
     (metadata, request, providerId, datasetId, namespace)
 
+  private def staticScheduleFeed(
+      feedId: FeedId,
+      datasetId: DatasetId,
+      namespace: SourceNamespace
+  ): FeedDescriptor =
+    val scope = right(FeedIdentityScope.from(namespace, Set(datasetId)))
+    val capability = right(
+      CapabilityDeclaration.from(
+        TransitCapability.StaticSchedule,
+        CapabilitySupport.Supported,
+        DeclaredCoverage.ProviderWide,
+        DeclaredCoverage.ProviderWide
+      )
+    )
+    right(
+      FeedDescriptor.from(
+        feedId,
+        FeedKind.StaticSchedule,
+        SourceFormat.GtfsSchedule,
+        Vector(scope),
+        Vector(capability),
+        FeedUpdateSemantics.NotApplicable
+      )
+    )
+
   private def realtimeIdentityNamespace(
       providerId: ProviderId
   ): SourceNamespace =
@@ -2081,6 +2479,9 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         GtfsRealtime.FeedHeader
           .newBuilder()
           .setGtfsRealtimeVersion("2.0")
+          .setIncrementality(
+            GtfsRealtime.FeedHeader.Incrementality.FULL_DATASET
+          )
           .setTimestamp(Instant.parse("2026-06-15T08:29:00Z").getEpochSecond)
           .setFeedVersion("same-source-label")
       )
@@ -2111,10 +2512,28 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
 
   private def gtfsArchive(
       agencyName: String,
-      invalidFinalStopReference: Boolean = false
+      invalidFinalStopReference: Boolean = false,
+      calendarDatesOnly: Boolean = false,
+      invalidLateCsv: Boolean = false
   ): Array[Byte] =
     val finalStopId =
       if invalidFinalStopReference then "missing-stop" else "stop-a"
+    val specialTripId =
+      if invalidFinalStopReference then
+        (1 to 100)
+          .map(index => s"late-partition-trip-$index")
+          .find(id => Math.floorMod(id.hashCode, 4) == 3)
+          .get
+      else "special-trip"
+    val invalidCsvRecord =
+      if invalidLateCsv then "broken,unterminated\"quoted-field\n" else ""
+    val earlyPartitionTripId =
+      if invalidFinalStopReference then
+        (1 to 100)
+          .map(index => s"early-partition-trip-$index")
+          .find(id => Math.floorMod(id.hashCode, 4) == 0)
+          .get
+      else "special-trip"
     val tables = Vector(
       (
         "stop_times.txt",
@@ -2125,14 +2544,20 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
           "2,24:10:00,stop-a,tram-trip,24:10:00\n" +
           "1,23:50:00,stop-c,tram-trip,23:50:00\n" +
           "3,24:20:00,stop-b,tram-trip,24:20:00\n" +
-          s"1,09:00:00,$finalStopId,special-trip,09:00:00\n"
+          s"1,09:00:00,$finalStopId,$specialTripId,09:00:00\n" +
+          (if invalidFinalStopReference then
+             s"1,09:15:00,stop-a,$earlyPartitionTripId,09:15:00\n"
+           else "")
       ),
       (
         "trips.txt",
         "trip_headsign,shape_id,trip_id,service_id,route_id\n" +
           "Central,shape,trip,weekday,route\n" +
           "Tram,tram-shape,tram-trip,weekday,tram-route\n" +
-          "Sunday,shape,special-trip,special,route\n"
+          s"Sunday,shape,$specialTripId,special,route\n" +
+          (if invalidFinalStopReference then
+             s"Early,shape,$earlyPartitionTripId,weekday,route\n"
+           else "") + invalidCsvRecord
       ),
       (
         "agency.txt",
@@ -2184,11 +2609,52 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
           "Example Transit,https://example.test,en,20260101,20261231,same-source-label\n"
       )
     )
+    val selectedTables =
+      if calendarDatesOnly then
+        tables
+          .filterNot { case (name, _) =>
+            name == "calendar.txt" || name == "feed_info.txt"
+          }
+          .map {
+            case ("trips.txt", content) =>
+              "trips.txt" -> content.replace(",weekday,", ",special,")
+            case entry => entry
+          }
+      else tables
     val output = new ByteArrayOutputStream()
     val zip = new ZipOutputStream(output)
-    tables.foreach { case (name, content) =>
+    selectedTables.foreach { case (name, content) =>
       zip.putNextEntry(new ZipEntry(name))
       zip.write(content.getBytes(StandardCharsets.UTF_8))
+      zip.closeEntry()
+    }
+    zip.close()
+    output.toByteArray
+
+  private def gtfsArchiveRepackaged(bytes: Array[Byte]): Array[Byte] =
+    val input = new ZipInputStream(new ByteArrayInputStream(bytes))
+    val entries = Vector.newBuilder[(String, Array[Byte])]
+    try
+      var entry = input.getNextEntry
+      while entry != null do
+        val content = new ByteArrayOutputStream()
+        input.transferTo(content)
+        val lines = new String(content.toByteArray, StandardCharsets.UTF_8)
+          .split("\\r?\\n", -1)
+        val shuffled =
+          if lines.length <= 2 then lines.mkString("\n")
+          else
+            (lines.head +: lines.tail.filter(_.nonEmpty).reverse)
+              .mkString("\n") + "\n"
+        entries += entry.getName -> shuffled.getBytes(StandardCharsets.UTF_8)
+        input.closeEntry()
+        entry = input.getNextEntry
+    finally input.close()
+    val output = new ByteArrayOutputStream()
+    val zip = new ZipOutputStream(output)
+    entries.result().reverse.foreach { case (name, content) =>
+      zip.putNextEntry(new ZipEntry(name))
+      zip.write(content)
       zip.closeEntry()
     }
     zip.close()
@@ -2517,6 +2983,23 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         connection,
         "SELECT count(*) FROM toolycity.schedule_import_attempt WHERE attempt_id = ?"
       )(_.setObject(1, attemptId))
+    )
+
+  private def scheduleVersionCount(
+      db: Database,
+      providerId: ProviderId,
+      datasetId: DatasetId
+  ): IO[Long] =
+    db.transaction(connection =>
+      queryLong(
+        connection,
+        """SELECT count(*) FROM toolycity.schedule_version
+          |WHERE provider_id = ? AND dataset_id = ?
+          |  AND visibility_state IN ('ready', 'active', 'superseded')""".stripMargin
+      ) { statement =>
+        statement.setString(1, providerId.value)
+        statement.setString(2, datasetId.value)
+      }
     )
 
   private def configureActivationFailure(

@@ -69,7 +69,7 @@ class RuntimeSuite extends CatsEffectSuite:
             .live(http, server) *> RuntimeChecks.awaitReady(http, server, 503)
         )
         first <- migrate
-        _ = assertEquals(first, 15)
+        _ = assertEquals(first, 17)
         _ <- app.use { server =>
           for
             _ <- RuntimeChecks.awaitReady(http, server, 200)

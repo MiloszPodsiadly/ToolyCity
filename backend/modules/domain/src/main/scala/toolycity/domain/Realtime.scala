@@ -727,7 +727,8 @@ final class TripUpdate private (
     val vehicleId: Option[VehicleId],
     val stopUpdates: Vector[StopTimeUpdate],
     val relationship: SourceTripRelationship,
-    val calculatedAt: Option[Instant]
+    val calculatedAt: Option[Instant],
+    val tripDelay: Option[SignedDelay]
 ) extends RealtimeCandidate:
   def source: RealtimeSourceContext = metadata.source
 
@@ -738,9 +739,10 @@ object TripUpdate:
       vehicleId: Option[VehicleId],
       stopUpdates: Vector[StopTimeUpdate],
       relationship: SourceTripRelationship,
-      calculatedAt: Option[Instant] = None
+      calculatedAt: Option[Instant] = None,
+      tripDelay: Option[SignedDelay] = None
   ): Either[DomainError, TripUpdate] =
-    val optionalValues = Vector(tripReference, vehicleId)
+    val optionalValues = Vector(tripReference, vehicleId, tripDelay)
     if metadata == null || optionalValues.exists(
         _ == null
       ) || stopUpdates == null || relationship == null || calculatedAt == null
@@ -798,7 +800,8 @@ object TripUpdate:
             vehicleId,
             stopUpdates,
             relationship,
-            calculatedAt
+            calculatedAt,
+            tripDelay
           )
         )
 

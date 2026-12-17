@@ -31,11 +31,16 @@ object GtfsRealtimeScheduleResolution:
     else
       GtfsTripResolver[IO](
         new GtfsScheduleEvidenceReader[IO]:
-          override def activeVersion(
+          override def versionSelections(
               datasetId: DatasetId,
-              serviceDate: LocalDate
-          ): IO[Option[ScheduleVersionId]] =
-            imports.activeVersion(datasetId, serviceDate)
+              tripReferences: Vector[(LocalDate, TripId)],
+              sourceVersionHint: Option[SourceReferenceValue]
+          ): IO[Map[(LocalDate, TripId), ScheduleVersionSelection]] =
+            imports.versionSelections(
+              datasetId,
+              tripReferences,
+              sourceVersionHint.map(_.value)
+            )
 
           override def findVersion(
               versionId: ScheduleVersionId

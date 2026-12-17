@@ -1,12 +1,14 @@
 package toolycity.gtfs
 
 import cats.effect.{IO, Resource}
+import cats.effect.Ref
 import com.google.protobuf.CodedOutputStream
 import com.google.transit.realtime.GtfsRealtime
 import fs2.Stream
 import java.io.ByteArrayOutputStream
 import java.time.Instant
 import munit.CatsEffectSuite
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import toolycity.domain.*
 import toolycity.provider.*
@@ -41,7 +43,10 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
 
   private def feedScope(
       capability: TransitCapability,
-      declaredRoles: Set[SourceReferenceRole] = roleSet
+      declaredRoles: Set[SourceReferenceRole] = roleSet,
+      region: Option[RegionId] = None,
+      network: Option[NetworkId] = None,
+      mode: Option[TransportMode] = None
   ): RealtimeFeedScope =
     val identityScope = right(
       FeedIdentityScope.from(identityNamespace, Set(datasetId), declaredRoles)
@@ -105,15 +110,21 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
         datasetId,
         identityNamespace,
         capability,
+        region,
+        network,
+        mode,
         purpose = AdmissionPurpose.ControlledValidation
       )
     )
 
   private def request(
       capability: TransitCapability,
-      declaredRoles: Set[SourceReferenceRole] = roleSet
+      declaredRoles: Set[SourceReferenceRole] = roleSet,
+      region: Option[RegionId] = None,
+      network: Option[NetworkId] = None,
+      mode: Option[TransportMode] = None
   ): RealtimeRequest =
-    val scope = feedScope(capability, declaredRoles)
+    val scope = feedScope(capability, declaredRoles, region, network, mode)
     capability match
       case TransitCapability.VehiclePositions =>
         right(VehicleObservationsRequest.from(scope, receivedAt))
@@ -128,11 +139,14 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
   private def input(
       capability: TransitCapability,
       bytes: Array[Byte],
-      declaredRoles: Set[SourceReferenceRole] = roleSet
+      declaredRoles: Set[SourceReferenceRole] = roleSet,
+      region: Option[RegionId] = None,
+      network: Option[NetworkId] = None,
+      mode: Option[TransportMode] = None
   ): GtfsRealtimeInput[IO] =
     GtfsRealtimeInput
       .from(
-        request(capability, declaredRoles),
+        request(capability, declaredRoles, region, network, mode),
         Resource.pure(Stream.emits[IO, Byte](bytes.toVector))
       )
       .fold(error => fail(error.toString), identity)
@@ -144,12 +158,22 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
         GtfsRealtime.FeedHeader
           .newBuilder()
           .setGtfsRealtimeVersion("2.0")
+          .setIncrementality(
+            GtfsRealtime.FeedHeader.Incrementality.FULL_DATASET
+          )
           .setTimestamp(Instant.parse("2026-12-16T08:29:00Z").getEpochSecond)
           .setFeedVersion("schedule-v1")
       )
       .addAllEntity(entities.asJava)
       .build()
       .toByteArray
+
+  private def wire(write: CodedOutputStream => Unit): Array[Byte] =
+    val bytes = new ByteArrayOutputStream()
+    val output = CodedOutputStream.newInstance(bytes)
+    write(output)
+    output.flush()
+    bytes.toByteArray
 
   private def vehicleEntity(
       id: String,
@@ -236,6 +260,55 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
         assertEquals(observation.stopId.map(_.value), Some("stop-2"))
         assertEquals(observation.stopSequence, None)
         assertEquals(observation.stopStatus, None)
+      }
+  }
+
+  test("supplementary vehicle fields preserve the GPS observation") {
+    val position = GtfsRealtime.Position
+      .newBuilder()
+      .setLatitude(52.0f)
+      .setLongitude(21.0f)
+      .setOdometer(1200.0)
+      .build()
+    val descriptor = GtfsRealtime.VehicleDescriptor
+      .newBuilder()
+      .setId("vehicle-extra")
+      .setLabel("Line 7")
+      .setLicensePlate("WX12345")
+      .setWheelchairAccessible(
+        GtfsRealtime.VehicleDescriptor.WheelchairAccessible.WHEELCHAIR_ACCESSIBLE
+      )
+      .build()
+    val vehicle = GtfsRealtime.VehiclePosition
+      .newBuilder()
+      .setPosition(position)
+      .setVehicle(descriptor)
+      .setCongestionLevel(
+        GtfsRealtime.VehiclePosition.CongestionLevel.CONGESTION
+      )
+      .setOccupancyPercentage(75)
+      .build()
+    val entity = GtfsRealtime.FeedEntity
+      .newBuilder()
+      .setId("entity-extra")
+      .setVehicle(vehicle)
+      .build()
+
+    GtfsRealtimeParser
+      .parse(input(TransitCapability.VehiclePositions, feed(entity)))
+      .map { result =>
+        val snapshot = unwrap(result)
+          .asInstanceOf[GtfsRealtimeSnapshot.VehiclePositions]
+          .value
+        val admitted = snapshot.result
+          .asInstanceOf[AdmittedFeedSnapshotResult.Records[VehicleObservation]]
+        val observation =
+          admitted.upserts.head.value.asInstanceOf[PositionedVehicleObservation]
+        assertEquals(admitted.completeness, SnapshotCompleteness.Partial)
+        assertEquals(admitted.upserts.size, 1)
+        assertEquals(observation.position.latitude.value, 52.0)
+        assertEquals(observation.position.longitude.value, 21.0)
+        assertEquals(observation.label.map(_.value), Some("Line 7"))
       }
   }
 
@@ -333,7 +406,80 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
       }
   }
 
-  test("alerts preserve translated text and selector conjunction") {
+  test("trip-level delay is preserved separately without stop predictions") {
+    val negative = GtfsRealtime.TripUpdate
+      .newBuilder()
+      .setTrip(GtfsRealtime.TripDescriptor.newBuilder().setTripId("trip-delay"))
+      .setDelay(-90)
+      .build()
+    val zero = GtfsRealtime.TripUpdate
+      .newBuilder()
+      .setTrip(GtfsRealtime.TripDescriptor.newBuilder().setTripId("trip-zero"))
+      .setDelay(0)
+      .build()
+    val stopDelay = GtfsRealtime.TripUpdate.StopTimeUpdate
+      .newBuilder()
+      .setStopSequence(1)
+      .setDeparture(
+        GtfsRealtime.TripUpdate.StopTimeEvent.newBuilder().setDelay(-30)
+      )
+      .build()
+    val combined = GtfsRealtime.TripUpdate
+      .newBuilder()
+      .setTrip(
+        GtfsRealtime.TripDescriptor.newBuilder().setTripId("trip-combined")
+      )
+      .setDelay(45)
+      .setVehicle(
+        GtfsRealtime.VehicleDescriptor
+          .newBuilder()
+          .setId("vehicle-trip-update")
+          .setLicensePlate("WX54321")
+      )
+      .addStopTimeUpdate(stopDelay)
+      .build()
+    val bytes = feed(
+      GtfsRealtime.FeedEntity
+        .newBuilder()
+        .setId("trip-delay-negative")
+        .setTripUpdate(negative)
+        .build(),
+      GtfsRealtime.FeedEntity
+        .newBuilder()
+        .setId("trip-delay-zero")
+        .setTripUpdate(zero)
+        .build(),
+      GtfsRealtime.FeedEntity
+        .newBuilder()
+        .setId("trip-delay-with-stop")
+        .setTripUpdate(combined)
+        .build()
+    )
+
+    GtfsRealtimeParser
+      .parse(input(TransitCapability.TripUpdates, bytes))
+      .map { result =>
+        val snapshot =
+          unwrap(result).asInstanceOf[GtfsRealtimeSnapshot.TripUpdates].value
+        val admitted = snapshot.result
+          .asInstanceOf[AdmittedFeedSnapshotResult.Records[TripUpdate]]
+        assertEquals(
+          admitted.upserts.map(_.value.tripDelay.map(_.seconds)),
+          Vector(Some(-90L), Some(0L), Some(45L))
+        )
+        assertEquals(
+          admitted.upserts.map(_.value.stopUpdates.size),
+          Vector(0, 0, 1)
+        )
+        assertEquals(
+          admitted.upserts(2).value.stopUpdates.head.departure.get.prediction,
+          Some(TimePrediction.UnresolvedDelay(SignedDelay.fromSeconds(-30)))
+        )
+        assertEquals(admitted.completeness, SnapshotCompleteness.Partial)
+      }
+  }
+
+  test("alerts preserve role-specific translations and selector conjunctions") {
     val selector = GtfsRealtime.EntitySelector
       .newBuilder()
       .setAgencyId("agency-1")
@@ -355,6 +501,29 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
           .setLanguage("en")
       )
       .build()
+    val description = GtfsRealtime.TranslatedString
+      .newBuilder()
+      .addTranslation(
+        GtfsRealtime.TranslatedString.Translation
+          .newBuilder()
+          .setText("Objazd obowiązuje do odwołania")
+          .setLanguage("pl")
+      )
+      .addTranslation(
+        GtfsRealtime.TranslatedString.Translation
+          .newBuilder()
+          .setText("Detour remains in effect")
+          .setLanguage("en")
+      )
+      .build()
+    val ancillaryUrl = GtfsRealtime.TranslatedString
+      .newBuilder()
+      .addTranslation(
+        GtfsRealtime.TranslatedString.Translation
+          .newBuilder()
+          .setText("https://example.test/alert")
+      )
+      .build()
     val alert = GtfsRealtime.Alert
       .newBuilder()
       .addActivePeriod(
@@ -362,9 +531,24 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
           .newBuilder()
           .setStart(Instant.parse("2026-12-16T08:00:00Z").getEpochSecond)
       )
+      .addActivePeriod(
+        GtfsRealtime.TimeRange
+          .newBuilder()
+          .setStart(Instant.parse("2026-12-16T09:00:00Z").getEpochSecond)
+          .setEnd(Instant.parse("2026-12-16T10:00:00Z").getEpochSecond)
+      )
       .addInformedEntity(selector)
+      .addInformedEntity(
+        GtfsRealtime.EntitySelector
+          .newBuilder()
+          .setRouteId("route-2")
+          .setStopId("stop-2")
+      )
       .setEffect(GtfsRealtime.Alert.Effect.DETOUR)
       .setHeaderText(text)
+      .setDescriptionText(description)
+      .setUrl(ancillaryUrl)
+      .setTtsHeaderText(text)
       .build()
     val entity = GtfsRealtime.FeedEntity
       .newBuilder()
@@ -381,11 +565,23 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
           .asInstanceOf[AdmittedFeedSnapshotResult.Records[ServiceAlert]]
         val mapped = admitted.upserts.head.value
         assertEquals(
-          mapped.text.map(text => text.language -> text.value),
+          mapped.headerText.map(text => text.language -> text.value),
           Vector(Some("pl") -> "Objazd", Some("en") -> "Detour")
         )
+        assertEquals(
+          mapped.descriptionText.map(text => text.language -> text.value),
+          Vector(
+            Some("pl") -> "Objazd obowiązuje do odwołania",
+            Some("en") -> "Detour remains in effect"
+          )
+        )
+        assertEquals(mapped.text.size, 4)
+        assertEquals(mapped.activePeriods.size, 2)
+        assertEquals(admitted.completeness, SnapshotCompleteness.Partial)
+        assertEquals(mapped.selectors.get.size, 2)
         val targets = mapped.selectors.get.head.targets
         assertEquals(targets.size, 3)
+        assertEquals(mapped.selectors.get(1).targets.size, 2)
         assert(
           targets.contains(
             AlertTarget.Route(
@@ -444,6 +640,223 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
       )
   }
 
+  test("wire preflight rejects excessive entities before generated decoding") {
+    val position = GtfsRealtime.Position
+      .newBuilder()
+      .setLatitude(1.0f)
+      .setLongitude(2.0f)
+      .build()
+    val bytes = feed(
+      vehicleEntity("first", Some(position)),
+      vehicleEntity("second", Some(position))
+    )
+    val limits = GtfsLimits
+      .create(GtfsLimits.DefaultValues.copy(maxRealtimeEntities = 1))
+      .toOption
+      .get
+    var materialized = false
+    val result = GtfsRealtimeWirePreflight.decode(bytes, limits) {
+      materialized = true
+      GtfsRealtime.FeedMessage.parseFrom(bytes)
+    }
+    assertEquals(result.left.toOption, Some(GtfsFailureCategory.LimitExceeded))
+    assertEquals(materialized, false)
+  }
+
+  test("wire work budget bounds repeated unknown fields before decoding") {
+    val bytes = wire { output =>
+      output.writeInt32(19000, 1)
+      output.writeInt32(19000, 2)
+      output.writeInt32(19000, 3)
+    }
+    val limits = GtfsLimits
+      .create(GtfsLimits.DefaultValues.copy(maxRealtimeWireItems = 2))
+      .toOption
+      .get
+    var materialized = false
+    val result = GtfsRealtimeWirePreflight.decode(bytes, limits) {
+      materialized = true
+      GtfsRealtime.FeedMessage.parseFrom(bytes)
+    }
+    assertEquals(result.left.toOption, Some(GtfsFailureCategory.LimitExceeded))
+    assertEquals(materialized, false)
+  }
+
+  test("preflight rejects unknown lengths beyond remaining bytes") {
+    val truncated = wire { output =>
+      output.writeTag(19000, 2)
+      output.writeUInt32NoTag(12)
+      output.writeRawBytes(Array[Byte](1, 2, 3))
+    }
+    var materialized = false
+    val result = GtfsRealtimeWirePreflight.decode(
+      truncated,
+      GtfsLimits.defaults
+    ) {
+      materialized = true
+      GtfsRealtime.FeedMessage.parseFrom(truncated)
+    }
+    assertEquals(result.left.toOption, Some(GtfsFailureCategory.Malformed))
+    assertEquals(materialized, false)
+  }
+
+  test("preflight bounds nested repetitions and message depth") {
+    val alert = GtfsRealtime.Alert
+      .newBuilder()
+      .addInformedEntity(
+        GtfsRealtime.EntitySelector.newBuilder().setRouteId("route-1")
+      )
+      .addInformedEntity(
+        GtfsRealtime.EntitySelector.newBuilder().setRouteId("route-2")
+      )
+      .build()
+    val alertEntity = GtfsRealtime.FeedEntity
+      .newBuilder()
+      .setId("nested-alert")
+      .setAlert(alert)
+      .build()
+    val repeatedLimits = GtfsLimits
+      .create(GtfsLimits.DefaultValues.copy(maxRepeatedValues = 2))
+      .toOption
+      .get
+    val repeatedResult = GtfsRealtimeParser.parse(
+      input(TransitCapability.ServiceAlerts, feed(alertEntity)),
+      repeatedLimits
+    )
+
+    val position = GtfsRealtime.Position
+      .newBuilder()
+      .setLatitude(1.0f)
+      .setLongitude(2.0f)
+      .build()
+    val depthLimits = GtfsLimits
+      .create(GtfsLimits.DefaultValues.copy(maxRealtimeNestingDepth = 2))
+      .toOption
+      .get
+    val depthResult = GtfsRealtimeParser.parse(
+      input(
+        TransitCapability.VehiclePositions,
+        feed(vehicleEntity("deep", Some(position)))
+      ),
+      depthLimits
+    )
+
+    for
+      repeated <- repeatedResult
+      depth <- depthResult
+    yield
+      assertEquals(
+        repeated.left.toOption.map(_.diagnostic.category),
+        Some(GtfsFailureCategory.LimitExceeded)
+      )
+      assertEquals(
+        depth.left.toOption.map(_.diagnostic.category),
+        Some(GtfsFailureCategory.LimitExceeded)
+      )
+  }
+
+  test("GTFS-Realtime 2.0 requires explicit incrementality and timestamp") {
+    def message(header: GtfsRealtime.FeedHeader): Array[Byte] =
+      GtfsRealtime.FeedMessage
+        .newBuilder()
+        .setHeader(header)
+        .build()
+        .toByteArray
+
+    val missingIncrementality = message(
+      GtfsRealtime.FeedHeader
+        .newBuilder()
+        .setGtfsRealtimeVersion("2.0")
+        .setTimestamp(Instant.parse("2026-12-16T08:29:00Z").getEpochSecond)
+        .build()
+    )
+    val missingTimestamp = message(
+      GtfsRealtime.FeedHeader
+        .newBuilder()
+        .setGtfsRealtimeVersion("2.0")
+        .setIncrementality(GtfsRealtime.FeedHeader.Incrementality.FULL_DATASET)
+        .build()
+    )
+    val unknownIncrementality = wire { outer =>
+      val header = wire { output =>
+        output.writeString(1, "2.0")
+        output.writeEnum(2, 99)
+        output.writeInt64(
+          3,
+          Instant.parse("2026-12-16T08:29:00Z").getEpochSecond
+        )
+      }
+      outer.writeByteArray(1, header)
+    }
+
+    for
+      missingMode <- GtfsRealtimeParser.parse(
+        input(TransitCapability.VehiclePositions, missingIncrementality)
+      )
+      missingTime <- GtfsRealtimeParser.parse(
+        input(TransitCapability.VehiclePositions, missingTimestamp)
+      )
+      unknownMode <- GtfsRealtimeParser.parse(
+        input(TransitCapability.VehiclePositions, unknownIncrementality)
+      )
+    yield
+      assertEquals(
+        missingMode.left.toOption.map(_.diagnostic.category),
+        Some(GtfsFailureCategory.Malformed)
+      )
+      assertEquals(
+        missingTime.left.toOption.map(_.diagnostic.category),
+        Some(GtfsFailureCategory.Malformed)
+      )
+      assertEquals(
+        unknownMode.left.toOption.map(_.diagnostic.category),
+        Some(GtfsFailureCategory.UnsupportedSemantics)
+      )
+  }
+
+  test(
+    "legacy missing timestamp remains Partial without receipt-time fallback"
+  ) {
+    val legacy = GtfsRealtime.FeedMessage
+      .newBuilder()
+      .setHeader(
+        GtfsRealtime.FeedHeader
+          .newBuilder()
+          .setGtfsRealtimeVersion("1.0")
+      )
+      .build()
+      .toByteArray
+    GtfsRealtimeParser
+      .parse(input(TransitCapability.VehiclePositions, legacy))
+      .map { result =>
+        val snapshot = unwrap(result)
+          .asInstanceOf[GtfsRealtimeSnapshot.VehiclePositions]
+          .value
+        val admitted = snapshot.result
+          .asInstanceOf[AdmittedFeedSnapshotResult.Records[VehicleObservation]]
+        assertEquals(admitted.completeness, SnapshotCompleteness.Partial)
+        assertEquals(snapshot.publishedAt, None)
+        assertEquals(snapshot.receivedAt, receivedAt)
+      }
+  }
+
+  test("FULL_DATASET rejects is_deleted presence even when false") {
+    val entity = GtfsRealtime.FeedEntity
+      .newBuilder()
+      .setId("explicit-false-delete")
+      .setIsDeleted(false)
+      .setVehicle(GtfsRealtime.VehiclePosition.newBuilder())
+      .build()
+    GtfsRealtimeParser
+      .parse(input(TransitCapability.VehiclePositions, feed(entity)))
+      .map(result =>
+        assertEquals(
+          result.left.toOption.map(_.diagnostic.category),
+          Some(GtfsFailureCategory.Malformed)
+        )
+      )
+  }
+
   test("mixed feeds are isolated to the authorized request capability") {
     val position = GtfsRealtime.Position
       .newBuilder()
@@ -482,6 +895,49 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
       assertEquals(tripRecords.upserts.size, 1)
       assertEquals(vehicleRecords.completeness, SnapshotCompleteness.Complete)
       assertEquals(tripRecords.completeness, SnapshotCompleteness.Complete)
+  }
+
+  test("unfiltered realtime bytes cannot claim a narrowed authorized scope") {
+    val position = GtfsRealtime.Position
+      .newBuilder()
+      .setLatitude(52.0f)
+      .setLongitude(21.0f)
+      .build()
+    val mixed = feed(
+      vehicleEntity("bus-route", Some(position)),
+      vehicleEntity("tram-route", Some(position))
+    )
+    val region = right(RegionId.from("warsaw"))
+    val network = right(NetworkId.from("city-network"))
+
+    for
+      regionResult <- GtfsRealtimeParser.parse(
+        input(
+          TransitCapability.VehiclePositions,
+          mixed,
+          region = Some(region)
+        )
+      )
+      networkResult <- GtfsRealtimeParser.parse(
+        input(
+          TransitCapability.VehiclePositions,
+          mixed,
+          network = Some(network)
+        )
+      )
+      modeResult <- GtfsRealtimeParser.parse(
+        input(
+          TransitCapability.VehiclePositions,
+          mixed,
+          mode = Some(TransportMode.Bus)
+        )
+      )
+    yield Vector(regionResult, networkResult, modeResult).foreach { result =>
+      assertEquals(
+        result.left.toOption.map(_.diagnostic.category),
+        Some(GtfsFailureCategory.UnsupportedSemantics)
+      )
+    }
   }
 
   test("unauthorized schedule identifiers fail closed") {
@@ -613,6 +1069,15 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
                   .setText("Service update")
               )
           )
+          .setDescriptionText(
+            GtfsRealtime.TranslatedString
+              .newBuilder()
+              .addTranslation(
+                GtfsRealtime.TranslatedString.Translation
+                  .newBuilder()
+                  .setText("A clear description")
+              )
+          )
       )
       .build()
     GtfsRealtimeParser
@@ -625,6 +1090,102 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
         assertEquals(admitted.completeness, SnapshotCompleteness.Partial)
         assertEquals(admitted.upserts, Vector.empty)
       }
+  }
+
+  test(
+    "alerts with missing text or unsupported selectors remain empty Partial"
+  ) {
+    def translated(value: String): GtfsRealtime.TranslatedString =
+      GtfsRealtime.TranslatedString
+        .newBuilder()
+        .addTranslation(
+          GtfsRealtime.TranslatedString.Translation.newBuilder().setText(value)
+        )
+        .build()
+    val missingDescription = GtfsRealtime.FeedEntity
+      .newBuilder()
+      .setId("alert-missing-description")
+      .setAlert(
+        GtfsRealtime.Alert
+          .newBuilder()
+          .setHeaderText(translated("Header"))
+          .addInformedEntity(
+            GtfsRealtime.EntitySelector.newBuilder().setRouteId("route-1")
+          )
+      )
+      .build()
+    val unsupportedSelector = GtfsRealtime.FeedEntity
+      .newBuilder()
+      .setId("alert-unsupported-selector")
+      .setAlert(
+        GtfsRealtime.Alert
+          .newBuilder()
+          .setHeaderText(translated("Header"))
+          .setDescriptionText(translated("Description"))
+          .addInformedEntity(
+            GtfsRealtime.EntitySelector.newBuilder().setRouteType(3)
+          )
+      )
+      .build()
+
+    GtfsRealtimeParser
+      .parse(
+        input(
+          TransitCapability.ServiceAlerts,
+          feed(missingDescription, unsupportedSelector)
+        )
+      )
+      .map { result =>
+        val snapshot =
+          unwrap(result).asInstanceOf[GtfsRealtimeSnapshot.ServiceAlerts].value
+        val admitted = snapshot.result
+          .asInstanceOf[AdmittedFeedSnapshotResult.Records[ServiceAlert]]
+        assertEquals(admitted.completeness, SnapshotCompleteness.Partial)
+        assertEquals(admitted.upserts, Vector.empty)
+        assertEquals(admitted.diagnostics.get.rejectedRecordCount, Some(2L))
+      }
+  }
+
+  test("alert selector references require the request's declared roles") {
+    val alert = GtfsRealtime.Alert
+      .newBuilder()
+      .setHeaderText(
+        GtfsRealtime.TranslatedString
+          .newBuilder()
+          .addTranslation(
+            GtfsRealtime.TranslatedString.Translation
+              .newBuilder()
+              .setText("Header")
+          )
+      )
+      .setDescriptionText(
+        GtfsRealtime.TranslatedString
+          .newBuilder()
+          .addTranslation(
+            GtfsRealtime.TranslatedString.Translation
+              .newBuilder()
+              .setText("Description")
+          )
+      )
+      .addInformedEntity(
+        GtfsRealtime.EntitySelector.newBuilder().setRouteId("route-1")
+      )
+      .build()
+    val entity = GtfsRealtime.FeedEntity
+      .newBuilder()
+      .setId("alert-route-role")
+      .setAlert(alert)
+      .build()
+    val roles = roleSet - SourceReferenceRole.Route
+
+    GtfsRealtimeParser
+      .parse(input(TransitCapability.ServiceAlerts, feed(entity), roles))
+      .map(result =>
+        assertEquals(
+          result.left.toOption.map(_.diagnostic.category),
+          Some(GtfsFailureCategory.InvalidReference)
+        )
+      )
   }
 
   test("malformed and oversized wire input return typed failures") {
@@ -697,6 +1258,30 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
       )
   }
 
+  test("deadline cancels input work and closes its Resource") {
+    Ref.of[IO, Boolean](false).flatMap { closed =>
+      val source = Resource.make(
+        IO.pure(Stream.eval(IO.never[Byte]))
+      )(_ => closed.set(true))
+      val delayedInput = GtfsRealtimeInput
+        .from(request(TransitCapability.VehiclePositions), source)
+        .fold(error => fail(error.toString), identity)
+      val limits = GtfsLimits
+        .create(GtfsLimits.DefaultValues.copy(maxElapsed = 20.millis))
+        .toOption
+        .get
+      GtfsRealtimeParser.parse(delayedInput, limits).flatMap { result =>
+        closed.get.map { wasClosed =>
+          assertEquals(
+            result.left.toOption.map(_.diagnostic.category),
+            Some(GtfsFailureCategory.DeadlineExceeded)
+          )
+          assertEquals(wasClosed, true)
+        }
+      }
+    }
+  }
+
   test(
     "stop departure requests cannot be inferred from GTFS-Realtime stop updates"
   ) {
@@ -721,7 +1306,14 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
       output.flush()
       bytes.toByteArray
 
-    val header = message(output => output.writeString(1, "2.0"))
+    val header = message { output =>
+      output.writeString(1, "2.0")
+      output.writeEnum(
+        2,
+        GtfsRealtime.FeedHeader.Incrementality.FULL_DATASET.getNumber
+      )
+      output.writeInt64(3, Instant.parse("2026-12-16T08:29:00Z").getEpochSecond)
+    }
     val positionBytes = message { output =>
       output.writeFloat(1, position.getLatitude)
       output.writeFloat(2, position.getLongitude)

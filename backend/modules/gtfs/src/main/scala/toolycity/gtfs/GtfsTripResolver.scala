@@ -1,16 +1,18 @@
 package toolycity.gtfs
 
 import cats.effect.Async
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import java.time.LocalDate
 import toolycity.domain.*
 
 /** Version-scoped, bounded reads needed to resolve one finite realtime feed. */
 trait GtfsScheduleEvidenceReader[F[_]]:
-  def activeVersion(
+  def versionSelections(
       datasetId: DatasetId,
-      serviceDate: LocalDate
-  ): F[Option[ScheduleVersionId]]
+      tripReferences: Vector[(LocalDate, TripId)],
+      sourceVersionHint: Option[SourceReferenceValue]
+  ): F[Map[(LocalDate, TripId), ScheduleVersionSelection]]
   def findVersion(versionId: ScheduleVersionId): F[Option[ScheduleVersion]]
   def findTrip(versionId: ScheduleVersionId, tripId: TripId): F[Option[Trip]]
   def findCalendar(
@@ -21,6 +23,7 @@ trait GtfsScheduleEvidenceReader[F[_]]:
 enum GtfsTripResolutionError:
   case InvalidScope
   case ReadLimitExceeded
+  case ResolutionTimedOut
   case ScheduleReadFailed
   case SnapshotRebuildFailed
 
@@ -34,24 +37,50 @@ final case class GtfsResolvedTripReference(
   */
 final class GtfsTripResolver[F[_]: Async] private (
     reader: GtfsScheduleEvidenceReader[F],
-    maxEvidenceReads: Int
+    maxEvidenceReads: Int,
+    maxElapsed: scala.concurrent.duration.FiniteDuration
 ):
   private final case class LookupKey(date: ServiceDate, tripId: TripId)
+  private final case class VersionEvidence(
+      selections: Map[LookupKey, ScheduleVersionSelection],
+      versions: Map[LookupKey, Option[ScheduleVersion]]
+  )
   private final case class ScheduleEvidence(
       version: ScheduleVersion,
       trip: Trip,
       calendar: ServiceCalendar
   )
 
+  private enum HintDisposition:
+    case NoHint
+    case Accepted
+    case Conflicting
+    case Ambiguous
+
+  private def withinDeadline[A](
+      operation: F[Either[GtfsTripResolutionError, A]]
+  ) =
+    operation.timeoutTo(
+      maxElapsed,
+      summon[Async[F]].pure(Left(GtfsTripResolutionError.ResolutionTimedOut))
+    )
+
   def resolveReferences(
       scope: FeedSnapshotScope,
       references: Vector[TripReference],
       sourceFeedVersionHint: Option[SourceReferenceValue]
   ): F[Either[GtfsTripResolutionError, Vector[TripReference]]] =
-    resolveBatch(scope, references, sourceFeedVersionHint)
-      .map(_.map(_.map(_.reference)))
+    withinDeadline(
+      resolveBatch(scope, references, sourceFeedVersionHint)
+        .map(_.map(_.map(_.reference)))
+    )
 
   def resolveTripUpdates(
+      snapshot: FeedSnapshot[TripUpdate]
+  ): F[Either[GtfsTripResolutionError, FeedSnapshot[TripUpdate]]] =
+    withinDeadline(resolveTripUpdatesWithinDeadline(snapshot))
+
+  private def resolveTripUpdatesWithinDeadline(
       snapshot: FeedSnapshot[TripUpdate]
   ): F[Either[GtfsTripResolutionError, FeedSnapshot[TripUpdate]]] =
     val F = summon[Async[F]]
@@ -91,7 +120,8 @@ final class GtfsTripResolver[F[_]: Async] private (
                           update.vehicleId,
                           stopUpdates,
                           update.relationship,
-                          update.calculatedAt
+                          update.calculatedAt,
+                          update.tripDelay
                         )
                     case None => Right(update)
                   mapped.left
@@ -130,6 +160,11 @@ final class GtfsTripResolver[F[_]: Async] private (
             })
 
   def resolveVehiclePositions(
+      snapshot: FeedSnapshot[VehicleObservation]
+  ): F[Either[GtfsTripResolutionError, FeedSnapshot[VehicleObservation]]] =
+    withinDeadline(resolveVehiclePositionsWithinDeadline(snapshot))
+
+  private def resolveVehiclePositionsWithinDeadline(
       snapshot: FeedSnapshot[VehicleObservation]
   ): F[Either[GtfsTripResolutionError, FeedSnapshot[VehicleObservation]]] =
     val F = summon[Async[F]]
@@ -220,28 +255,31 @@ final class GtfsTripResolver[F[_]: Async] private (
       else
         val lookupKeys = references.flatMap(lookupKey).distinct
         val dates = lookupKeys.map(_.date).distinct
-        val requiredReads = 2L * dates.size.toLong + 2L * lookupKeys.size.toLong
+        val requiredReads =
+          if dates.isEmpty then 0L
+          else 1L + dates.size.toLong + 2L * lookupKeys.size.toLong
         if requiredReads > maxEvidenceReads.toLong then
           F.pure(Left(GtfsTripResolutionError.ReadLimitExceeded))
         else
-          loadVersions(scope.datasetId, dates).flatMap {
-            case Left(error)     => F.pure(Left(error))
-            case Right(versions) =>
-              loadTripEvidence(
-                versions,
-                lookupKeys,
-                sourceFeedVersionHint
-              ).map(_.map { evidence =>
-                references.map { reference =>
-                  resolveOne(
-                    reference,
-                    versions,
-                    evidence,
-                    sourceFeedVersionHint
-                  )
-                }
-              })
-          }
+          loadVersions(scope.datasetId, lookupKeys, sourceFeedVersionHint)
+            .flatMap {
+              case Left(error)     => F.pure(Left(error))
+              case Right(versions) =>
+                loadTripEvidence(
+                  versions,
+                  lookupKeys,
+                  sourceFeedVersionHint
+                ).map(_.map { evidence =>
+                  references.map { reference =>
+                    resolveOne(
+                      reference,
+                      versions,
+                      evidence,
+                      sourceFeedVersionHint
+                    )
+                  }
+                })
+            }
 
   private def lookupKey(reference: TripReference): Option[LookupKey] =
     if reference == null then None
@@ -267,97 +305,218 @@ final class GtfsTripResolver[F[_]: Async] private (
 
   private def loadVersions(
       datasetId: DatasetId,
-      dates: Vector[ServiceDate]
+      keys: Vector[LookupKey],
+      sourceFeedVersionHint: Option[SourceReferenceValue]
   ): F[
-    Either[GtfsTripResolutionError, Map[ServiceDate, Option[ScheduleVersion]]]
+    Either[GtfsTripResolutionError, VersionEvidence]
   ] =
     val F = summon[Async[F]]
-    F.tailRecM((0, Map.empty[ServiceDate, Option[ScheduleVersion]])) {
-      case (index, versions) if index >= dates.size =>
-        F.pure(Right(Right(versions)))
-      case (index, versions) =>
-        val date = dates(index)
-        reader.activeVersion(datasetId, date.value).attempt.flatMap {
+    if keys.isEmpty then F.pure(Right(VersionEvidence(Map.empty, Map.empty)))
+    else
+      reader
+        .versionSelections(
+          datasetId,
+          keys.map(key => key.date.value -> key.tripId),
+          sourceFeedVersionHint
+        )
+        .attempt
+        .flatMap {
           case Left(_) =>
-            F.pure(Right(Left(GtfsTripResolutionError.ScheduleReadFailed)))
-          case Right(None) =>
-            F.pure(Left((index + 1, versions.updated(date, None))))
-          case Right(Some(versionId)) if versionId.datasetId != datasetId =>
-            F.pure(Right(Left(GtfsTripResolutionError.ScheduleReadFailed)))
-          case Right(Some(versionId)) =>
-            reader.findVersion(versionId).attempt.map {
-              case Left(_) =>
-                Right(Left(GtfsTripResolutionError.ScheduleReadFailed))
-              case Right(None) =>
-                Left((index + 1, versions.updated(date, None)))
-              case Right(Some(version))
-                  if version.id != versionId || version.datasetId != datasetId =>
-                Right(Left(GtfsTripResolutionError.ScheduleReadFailed))
-              case Right(Some(version)) =>
-                Left((index + 1, versions.updated(date, Some(version))))
+            F.pure(Left(GtfsTripResolutionError.ScheduleReadFailed))
+          case Right(selections)
+              if selections == null || keys.exists(key =>
+                !selections.contains(key.date.value -> key.tripId)
+              ) || selections.keys.exists(date =>
+                !keys.exists(key => key.date.value -> key.tripId == date)
+              ) || selections.values.exists(selection =>
+                selection == null || selection.activeVersionId == null ||
+                  selection.sourceLabelMatches == null ||
+                  selection.sourceLabelMatches.size > 2 ||
+                  selection.sourceLabelMatches.distinct.size !=
+                  selection.sourceLabelMatches.size ||
+                  selection.activeVersionId
+                    .exists(_.datasetId != datasetId) ||
+                  selection.sourceLabelMatches
+                    .exists(_.datasetId != datasetId) ||
+                  (sourceFeedVersionHint.isEmpty && selection.sourceLabelMatches.nonEmpty)
+              ) =>
+            F.pure(Left(GtfsTripResolutionError.ScheduleReadFailed))
+          case Right(selections) =>
+            val selectionsByKey = keys.map { key =>
+              key -> selections(key.date.value -> key.tripId)
+            }.toMap
+            val activeSelections = selectionsByKey.map {
+              case (key, selection) =>
+                key -> selection.activeVersionId
+            }
+            val selectedIds = activeSelections.values.flatten.toVector.distinct
+            F.tailRecM(
+              (0, Map.empty[ScheduleVersionId, Option[ScheduleVersion]])
+            ) {
+              case (index, versions) if index >= selectedIds.size =>
+                val byKey = activeSelections.map { case (key, id) =>
+                  key -> id
+                    .flatMap(versionId => versions.getOrElse(versionId, None))
+                }
+                val selectedLabelsAreConsistent = keys.forall { key =>
+                  val matches = selectionsByKey(key).sourceLabelMatches
+                  byKey(key).forall { version =>
+                    !matches.contains(version.id) ||
+                    sourceFeedVersionHint.forall(hint =>
+                      version.sourceVersionLabel.contains(hint.value)
+                    )
+                  }
+                }
+                if selectedLabelsAreConsistent then
+                  F.pure(
+                    Right(
+                      Right(
+                        VersionEvidence(
+                          selectionsByKey,
+                          byKey
+                        )
+                      )
+                    )
+                  )
+                else
+                  F.pure(
+                    Right(Left(GtfsTripResolutionError.ScheduleReadFailed))
+                  )
+              case (index, versions) =>
+                val versionId = selectedIds(index)
+                reader.findVersion(versionId).attempt.map {
+                  case Left(_) =>
+                    Right(Left(GtfsTripResolutionError.ScheduleReadFailed))
+                  case Right(None) =>
+                    Left((index + 1, versions.updated(versionId, None)))
+                  case Right(Some(version))
+                      if version.id != versionId || version.datasetId != datasetId =>
+                    Right(Left(GtfsTripResolutionError.ScheduleReadFailed))
+                  case Right(Some(version)) =>
+                    Left(
+                      (index + 1, versions.updated(versionId, Some(version)))
+                    )
+                }
             }
         }
-    }
 
   private def loadTripEvidence(
-      versions: Map[ServiceDate, Option[ScheduleVersion]],
+      versions: VersionEvidence,
       keys: Vector[LookupKey],
       sourceFeedVersionHint: Option[SourceReferenceValue]
   ): F[
     Either[GtfsTripResolutionError, Map[LookupKey, Option[ScheduleEvidence]]]
   ] =
     val F = summon[Async[F]]
-    F.tailRecM((0, Map.empty[LookupKey, Option[ScheduleEvidence]])) {
-      case (index, evidence) if index >= keys.size =>
+    type EvidenceKey = (ScheduleVersionId, TripId)
+    F.tailRecM(
+      (
+        0,
+        Map.empty[LookupKey, Option[ScheduleEvidence]],
+        Map.empty[EvidenceKey, Option[ScheduleEvidence]]
+      )
+    ) {
+      case (index, evidence, _) if index >= keys.size =>
         F.pure(Right(Right(evidence)))
-      case (index, evidence) =>
+      case (index, evidence, cache) =>
         val key = keys(index)
-        val eligibleVersion = versions.get(key.date).flatten.filter { version =>
+        val selectedVersion = versions.versions.get(key).flatten
+        val selection = versions.selections.get(key)
+        val disposition = hintDisposition(
+          selectedVersion,
+          selection,
+          key.date,
+          sourceFeedVersionHint
+        )
+        val eligibleVersion = selectedVersion.filter(version =>
           version.effectivePeriod.forall(period =>
             !key.date.value.isBefore(period.start) &&
               !key.date.value.isAfter(period.end)
-          ) && sourceFeedVersionHint
-            .forall(hint => version.sourceVersionLabel.contains(hint.value))
-        }
-        eligibleVersion match
-          case None =>
-            F.pure(Left((index + 1, evidence.updated(key, None))))
-          case Some(version) =>
-            reader.findTrip(version.id, key.tripId).attempt.flatMap {
-              case Left(_) =>
-                F.pure(Right(Left(GtfsTripResolutionError.ScheduleReadFailed)))
-              case Right(None) =>
-                F.pure(Left((index + 1, evidence.updated(key, None))))
-              case Right(Some(trip))
-                  if trip.id != key.tripId || trip.scheduleVersionId != version.id =>
-                F.pure(Right(Left(GtfsTripResolutionError.ScheduleReadFailed)))
-              case Right(Some(trip)) =>
-                reader.findCalendar(version.id, trip.serviceId).attempt.map {
-                  case Left(_) =>
-                    Right(Left(GtfsTripResolutionError.ScheduleReadFailed))
-                  case Right(None) =>
-                    Left((index + 1, evidence.updated(key, None)))
-                  case Right(Some(calendar))
-                      if calendar.scheduleVersionId != version.id ||
-                        calendar.serviceId != trip.serviceId =>
-                    Right(Left(GtfsTripResolutionError.ScheduleReadFailed))
-                  case Right(Some(calendar)) =>
-                    Left(
-                      (
-                        index + 1,
-                        evidence.updated(
-                          key,
-                          Some(ScheduleEvidence(version, trip, calendar))
-                        )
-                      )
+          )
+        )
+        disposition match
+          case HintDisposition.Ambiguous | HintDisposition.Conflicting =>
+            F.pure(Left((index + 1, evidence.updated(key, None), cache)))
+          case _ =>
+            eligibleVersion match
+              case None =>
+                F.pure(Left((index + 1, evidence.updated(key, None), cache)))
+              case Some(version) =>
+                val evidenceKey = (version.id, key.tripId)
+                cache.get(evidenceKey) match
+                  case Some(cached) =>
+                    F.pure(
+                      Left((index + 1, evidence.updated(key, cached), cache))
                     )
-                }
-            }
+                  case None =>
+                    readScheduleEvidence(version, key.tripId).map {
+                      case Left(error)  => Right(Left(error))
+                      case Right(found) =>
+                        Left(
+                          (
+                            index + 1,
+                            evidence.updated(key, found),
+                            cache.updated(evidenceKey, found)
+                          )
+                        )
+                    }
     }
+
+  private def readScheduleEvidence(
+      version: ScheduleVersion,
+      tripId: TripId
+  ): F[Either[GtfsTripResolutionError, Option[ScheduleEvidence]]] =
+    val F = summon[Async[F]]
+    reader.findTrip(version.id, tripId).attempt.flatMap {
+      case Left(_) =>
+        F.pure(Left(GtfsTripResolutionError.ScheduleReadFailed))
+      case Right(None) => F.pure(Right(None))
+      case Right(Some(trip))
+          if trip.id != tripId || trip.scheduleVersionId != version.id =>
+        F.pure(Left(GtfsTripResolutionError.ScheduleReadFailed))
+      case Right(Some(trip)) =>
+        reader.findCalendar(version.id, trip.serviceId).attempt.map {
+          case Left(_)     => Left(GtfsTripResolutionError.ScheduleReadFailed)
+          case Right(None) => Right(None)
+          case Right(Some(calendar))
+              if calendar.scheduleVersionId != version.id ||
+                calendar.serviceId != trip.serviceId =>
+            Left(GtfsTripResolutionError.ScheduleReadFailed)
+          case Right(Some(calendar)) =>
+            Right(Some(ScheduleEvidence(version, trip, calendar)))
+        }
+    }
+
+  private def hintDisposition(
+      selectedVersion: Option[ScheduleVersion],
+      selection: Option[ScheduleVersionSelection],
+      date: ServiceDate,
+      sourceFeedVersionHint: Option[SourceReferenceValue]
+  ): HintDisposition =
+    sourceFeedVersionHint match
+      case None       => HintDisposition.NoHint
+      case Some(hint) =>
+        val candidates = selection.fold(Vector.empty[ScheduleVersionId])(
+          _.sourceLabelMatches
+        )
+        if candidates.size >= 2 then HintDisposition.Ambiguous
+        else
+          val matchesSelected = for
+            version <- selectedVersion
+            candidate <- candidates.headOption
+            if candidate == version.id &&
+              version.sourceVersionLabel.contains(hint.value) &&
+              version.effectivePeriod.forall(period =>
+                !date.value.isBefore(period.start) &&
+                  !date.value.isAfter(period.end)
+              )
+          yield true
+          if matchesSelected.contains(true) then HintDisposition.Accepted
+          else HintDisposition.Conflicting
 
   private def resolveOne(
       reference: TripReference,
-      versions: Map[ServiceDate, Option[ScheduleVersion]],
+      versions: VersionEvidence,
       evidence: Map[LookupKey, Option[ScheduleEvidence]],
       sourceFeedVersionHint: Option[SourceReferenceValue]
   ): GtfsResolvedTripReference =
@@ -385,42 +544,50 @@ final class GtfsTripResolver[F[_]: Async] private (
     else
       val date = source.serviceDate.get
       val key = LookupKey(date, source.tripId.get)
-      val selectedVersion = versions.get(date).flatten
-      val hintConflicts = sourceFeedVersionHint.exists(hint =>
-        !selectedVersion.exists(_.sourceVersionLabel.contains(hint.value))
-      )
-      if hintConflicts then
-        GtfsResolvedTripReference(
-          noTrip(TripResolutionReason.ConflictingHints),
-          None
-        )
-      else
-        evidence.get(key).flatten match
-          case None =>
-            GtfsResolvedTripReference(
-              noTrip(TripResolutionReason.MissingScheduleEvidence),
-              None
-            )
-          case Some(value) =>
-            TripReference
-              .resolved(
-                source,
-                value.trip,
-                Some(value.version),
-                Some(value.calendar)
+      val selectedVersion = versions.versions.get(key).flatten
+      hintDisposition(
+        selectedVersion,
+        versions.selections.get(key),
+        date,
+        sourceFeedVersionHint
+      ) match
+        case HintDisposition.Ambiguous =>
+          val ambiguous = TripReference
+            .ambiguous(source, TripResolutionReason.MultipleMatchingVersions, 2)
+            .fold(_ => reference, identity)
+          GtfsResolvedTripReference(ambiguous, None)
+        case HintDisposition.Conflicting =>
+          GtfsResolvedTripReference(
+            noTrip(TripResolutionReason.ConflictingHints),
+            None
+          )
+        case _ =>
+          evidence.get(key).flatten match
+            case None =>
+              GtfsResolvedTripReference(
+                noTrip(TripResolutionReason.MissingScheduleEvidence),
+                None
               )
-              .fold(
-                _ =>
-                  GtfsResolvedTripReference(
-                    noTrip(TripResolutionReason.ConflictingHints),
-                    None
-                  ),
-                resolved =>
-                  val trip = resolved.status match
-                    case TripReferenceStatus.Resolved(_) => Some(value.trip)
-                    case _                               => None
-                  GtfsResolvedTripReference(resolved, trip)
-              )
+            case Some(value) =>
+              TripReference
+                .resolved(
+                  source,
+                  value.trip,
+                  Some(value.version),
+                  Some(value.calendar)
+                )
+                .fold(
+                  _ =>
+                    GtfsResolvedTripReference(
+                      noTrip(TripResolutionReason.ConflictingHints),
+                      None
+                    ),
+                  resolved =>
+                    val trip = resolved.status match
+                      case TripReferenceStatus.Resolved(_) => Some(value.trip)
+                      case _                               => None
+                    GtfsResolvedTripReference(resolved, trip)
+                )
 
   private def resolveStopDelays(
       updates: Vector[StopTimeUpdate],
@@ -521,4 +688,11 @@ object GtfsTripResolver:
   ): Either[GtfsLimitError, GtfsTripResolver[F]] =
     if reader == null || limits == null then
       Left(GtfsLimitError.InvalidConfiguration)
-    else Right(new GtfsTripResolver(reader, limits.maxScheduleEvidenceReads))
+    else
+      Right(
+        new GtfsTripResolver(
+          reader,
+          limits.maxScheduleEvidenceReads,
+          limits.maxElapsed
+        )
+      )

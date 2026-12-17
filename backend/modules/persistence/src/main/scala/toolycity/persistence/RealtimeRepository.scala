@@ -1134,7 +1134,9 @@ final class RealtimeRepository private (
       "missing_schedule_evidence"
     case TripResolutionReason.InsufficientIdentity  => "insufficient_identity"
     case TripResolutionReason.MultipleMatchingTrips => "multiple_matching_trips"
-    case TripResolutionReason.ConflictingHints      => "conflicting_hints"
+    case TripResolutionReason.MultipleMatchingVersions =>
+      "multiple_matching_versions"
+    case TripResolutionReason.ConflictingHints => "conflicting_hints"
     case TripResolutionReason.RelationshipRequiresResolution =>
       "relationship_requires_resolution"
 
