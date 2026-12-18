@@ -739,10 +739,6 @@ final class AuthorizedSourceScope private[domain] (
     !IdentifierValidation.isNull(id) &&
       authorizes(id.namespace, SourceReferenceRole.Vehicle)
 
-  private[domain] def authorizesStop(id: StopId): Boolean =
-    !IdentifierValidation.isNull(id) &&
-      authorizes(id.namespace, SourceReferenceRole.Stop)
-
   private[domain] def covers(network: NetworkId): Boolean =
     !IdentifierValidation
       .isNull(network) && this.network.forall(_ == network) &&

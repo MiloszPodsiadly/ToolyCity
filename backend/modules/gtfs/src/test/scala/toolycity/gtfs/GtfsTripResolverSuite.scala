@@ -57,7 +57,8 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
     override def versionSelections(
         datasetId: DatasetId,
         tripReferences: Vector[(LocalDate, TripId)],
-        sourceVersionHint: Option[SourceReferenceValue]
+        sourceVersionHint: Option[SourceReferenceValue],
+        remaining: FiniteDuration
     ): IO[Map[(LocalDate, TripId), ScheduleVersionSelection]] =
       calls.update(_ :+ "selection") *> selectionWait *> {
         if failReads then
@@ -94,17 +95,20 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
       }
 
     override def findVersion(
-        versionId: ScheduleVersionId
+        versionId: ScheduleVersionId,
+        remaining: FiniteDuration
     ): IO[Option[ScheduleVersion]] = read("version", versions.get(versionId))
 
     override def findTrip(
         versionId: ScheduleVersionId,
-        tripId: TripId
+        tripId: TripId,
+        remaining: FiniteDuration
     ): IO[Option[Trip]] = read("trip", trips.get((versionId, tripId)))
 
     override def findCalendar(
         versionId: ScheduleVersionId,
-        serviceId: ServiceId
+        serviceId: ServiceId,
+        remaining: FiniteDuration
     ): IO[Option[ServiceCalendar]] =
       read("calendar", calendars.get((versionId, serviceId)))
 
@@ -866,25 +870,29 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
         override def versionSelections(
             id: DatasetId,
             references: Vector[(LocalDate, TripId)],
-            hint: Option[SourceReferenceValue]
+            hint: Option[SourceReferenceValue],
+            remaining: FiniteDuration
         ): IO[Map[(LocalDate, TripId), ScheduleVersionSelection]] =
-          delay *> delegate.versionSelections(id, references, hint)
+          delay *> delegate.versionSelections(id, references, hint, remaining)
 
         override def findVersion(
-            id: ScheduleVersionId
+            id: ScheduleVersionId,
+            remaining: FiniteDuration
         ): IO[Option[ScheduleVersion]] =
-          delay *> delegate.findVersion(id)
+          delay *> delegate.findVersion(id, remaining)
 
         override def findTrip(
             id: ScheduleVersionId,
-            tripId: TripId
-        ): IO[Option[Trip]] = delay *> delegate.findTrip(id, tripId)
+            tripId: TripId,
+            remaining: FiniteDuration
+        ): IO[Option[Trip]] = delay *> delegate.findTrip(id, tripId, remaining)
 
         override def findCalendar(
             id: ScheduleVersionId,
-            serviceId: ServiceId
+            serviceId: ServiceId,
+            remaining: FiniteDuration
         ): IO[Option[ServiceCalendar]] =
-          delay *> delegate.findCalendar(id, serviceId)
+          delay *> delegate.findCalendar(id, serviceId, remaining)
       limits = GtfsLimits
         .create(GtfsLimits.DefaultValues.copy(maxElapsed = 120.millis))
         .toOption

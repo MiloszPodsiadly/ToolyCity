@@ -1395,6 +1395,10 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
       .create(GtfsLimits.DefaultValues.copy(maxElapsed = 150.millis))
       .toOption
       .get
+    val queuedCancellationLimit = GtfsLimits
+      .create(GtfsLimits.DefaultValues.copy(maxElapsed = 30.minutes))
+      .toOption
+      .get
     val exclusiveLimit = GtfsLimits
       .create(
         GtfsLimits.DefaultValues.copy(
@@ -1430,6 +1434,20 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
       _ <- realtimeOpened.get.timeout(5.seconds)
       activeAtCapacity <- active.get
       peakAtCapacity <- peak.get
+      thirdQueuedOpened <- Deferred[IO, Unit]
+      queuedFiber <- GtfsRealtimeParser
+        .parse(
+          blockedRealtimeInput(thirdQueuedOpened, closed, active, peak),
+          queuedCancellationLimit
+        )
+        .start
+      _ <- awaitCapacityWaiter
+      queuedWaiters <- IO.delay(GtfsParserConcurrency.waitingCount)
+      _ <- queuedFiber.cancel.timeout(2.seconds)
+      thirdQueuedWasOpened <- thirdQueuedOpened.tryGet
+      queuedAfterCancellation <- IO.delay(
+        GtfsParserConcurrency.waitingCount
+      )
       thirdDefault <- GtfsRealtimeParser.parse(
         blockedRealtimeInput(thirdDefaultOpened, closed, active, peak),
         defaultWaitLimit
@@ -1473,6 +1491,9 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
     yield
       assertEquals(activeAtCapacity, 2)
       assertEquals(peakAtCapacity, 2)
+      assertEquals(queuedWaiters, 1)
+      assertEquals(thirdQueuedWasOpened, None)
+      assertEquals(queuedAfterCancellation, 0)
       assertEquals(
         thirdDefault.left.toOption.map(_.diagnostic.category),
         Some(GtfsFailureCategory.DeadlineExceeded)
@@ -1493,6 +1514,48 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
       )
       assertEquals(finalCloseCount, 3)
       assert(recovered.isRight)
+  }
+
+  private def awaitCapacityWaiter: IO[Unit] =
+    def waitForWaiter: IO[Unit] = IO.defer {
+      if GtfsParserConcurrency.waitingCount > 0 then IO.unit
+      else IO.cede *> waitForWaiter
+    }
+    waitForWaiter.timeout(5.seconds)
+
+  test("queued cancellation racing with permit release preserves capacity") {
+    def handoff: IO[Unit] =
+      for
+        holderEntered <- Deferred[IO, Unit]
+        releaseHolder <- Deferred[IO, Unit]
+        holder <- GtfsParserConcurrency
+          .permit[IO](1, 5.seconds)
+          .use(_ => holderEntered.complete(()).void *> releaseHolder.get)
+          .start
+        _ <- holderEntered.get
+        waiter <- GtfsParserConcurrency
+          .permit[IO](1, 5.seconds)
+          .use(_ => IO.never[Unit])
+          .start
+        _ <- awaitCapacityWaiter
+        _ <- IO
+          .both(waiter.cancel, releaseHolder.complete(()).void)
+          .timeout(
+            2.seconds
+          )
+        waiterOutcome <- waiter.join
+        _ = assert(
+          waiterOutcome match
+            case cats.effect.Outcome.Canceled() => true
+            case _                              => false
+        )
+        _ <- holder.join.timeout(2.seconds)
+        _ <- GtfsParserConcurrency
+          .permit[IO](1, 1.second)
+          .use(_ => IO.unit)
+      yield ()
+
+    List.fill(10)(()).foldLeft(IO.unit)((result, _) => result *> handoff)
   }
 
   test(

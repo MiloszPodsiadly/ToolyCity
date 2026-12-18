@@ -214,7 +214,6 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
         )
       )
       val serviceId = right(ServiceId.from(namespace, "weekday"))
-      val legacyServiceId = right(ServiceId.from(namespace, "legacy-v1-only"))
       val christmas = right(ServiceDate.from(LocalDate.parse("2026-12-25")))
       val boxingDay = right(ServiceDate.from(LocalDate.parse("2026-12-26")))
       val weekly = right(

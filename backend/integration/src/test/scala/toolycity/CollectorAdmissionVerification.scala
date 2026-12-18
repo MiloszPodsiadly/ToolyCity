@@ -13,6 +13,7 @@ object CollectorAdmissionVerification extends IOApp.Simple:
   override def run: IO[Unit] =
     for
       path <- IO.fromEither(measurementPath)
+      _ <- runProductionCollector(reconcileLegacyIdentity = true)
       input <- IO.blocking(Files.readString(path, StandardCharsets.UTF_8))
       measurement <- IO.fromEither(
         StorageMeasurement.parse(input).left.map(IllegalStateException(_))
@@ -34,6 +35,12 @@ object CollectorAdmissionVerification extends IOApp.Simple:
         val firstReservationId = UUID.randomUUID()
         val secondReservationId = UUID.randomUUID()
         for
+          _ <- verifyLegacyIdentityReconciliation(
+            database,
+            measurement,
+            input,
+            path
+          )
           _ <- database.storageAdmission
             .reserve(firstReservationId, 1L, 1L)
             .use { reservation =>
@@ -71,7 +78,7 @@ object CollectorAdmissionVerification extends IOApp.Simple:
                     )
               yield ()
             }
-          _ <- runProductionCollector
+          _ <- runProductionCollector()
           nextInput <- IO.blocking(
             Files.readString(path, StandardCharsets.UTF_8)
           )
@@ -106,6 +113,136 @@ object CollectorAdmissionVerification extends IOApp.Simple:
       }
       _ <- IO.println("Production storage collector and durable admission PASS")
     yield ()
+
+  private def verifyLegacyIdentityReconciliation(
+      database: Database,
+      measurement: StorageMeasurement,
+      input: String,
+      path: Path
+  ): IO[Unit] =
+    val legacyStorageIdentity = "a" * 64
+    val incompleteAuthorization = input.replace(
+      "\"legacy_identity_reconciliation\":true",
+      "\"legacy_identity_reconciliation\":false"
+    )
+    val mismatchedDatabase = input.replace(
+      s"\"database_incarnation_id\":\"${measurement.databaseIncarnationId.get}\"",
+      "\"database_incarnation_id\":\"00000000-0000-4000-8000-000000000002\""
+    )
+    for
+      _ <- IO.raiseWhen(incompleteAuthorization == input)(
+        new IllegalStateException(
+          "collector did not publish the explicit reconciliation evidence"
+        )
+      )
+      _ <- database.transaction { connection =>
+        Using.resource(
+          connection.prepareStatement(
+            """UPDATE toolycity.storage_budget_state
+              |SET project_name = ?, storage_identity = ?, sampled_at = ?,
+              |database_incarnation_id = ?, persistent_inventory_identity = NULL,
+              |covered_growth_watermark = ?
+              |WHERE singleton""".stripMargin
+          )
+        ) { statement =>
+          statement.setString(1, measurement.projectName)
+          statement.setString(2, legacyStorageIdentity)
+          statement.setTimestamp(
+            3,
+            java.sql.Timestamp.from(measurement.sampledAt.minusSeconds(1))
+          )
+          statement.setObject(
+            4,
+            UUID.fromString(measurement.databaseIncarnationId.get)
+          )
+          statement.setLong(5, measurement.coveredGrowthWatermark.get)
+          if statement.executeUpdate() != 1 then
+            throw new IllegalStateException(
+              "historical storage identity could not be seeded"
+            )
+        }
+      }
+      _ <- IO.blocking(
+        Files.writeString(
+          path,
+          incompleteAuthorization,
+          StandardCharsets.UTF_8
+        )
+      )
+      missingAuthorization <- database.storageAdmission
+        .reserve(UUID.randomUUID(), 1L, 1L)
+        .use(_ => IO.unit)
+        .attempt
+      _ = if missingAuthorization.isRight then
+        throw new IllegalStateException(
+          "historical storage identity was reconciled without explicit evidence"
+        )
+      afterMissingAuthorization <- storageBindingState(database)
+      _ = if afterMissingAuthorization != (Some(legacyStorageIdentity), None)
+      then
+        throw new IllegalStateException(
+          "rejected reconciliation changed the stored identity"
+        )
+      _ <- IO.blocking(
+        Files.writeString(
+          path,
+          mismatchedDatabase,
+          StandardCharsets.UTF_8
+        )
+      )
+      foreignDatabase <- database.storageAdmission
+        .reserve(UUID.randomUUID(), 1L, 1L)
+        .use(_ => IO.unit)
+        .attempt
+      _ = if foreignDatabase.isRight then
+        throw new IllegalStateException(
+          "reconciliation evidence overrode a database-incarnation mismatch"
+        )
+      afterForeignDatabase <- storageBindingState(database)
+      _ = if afterForeignDatabase != (Some(legacyStorageIdentity), None)
+      then
+        throw new IllegalStateException(
+          "foreign reconciliation evidence changed the stored identity"
+        )
+      _ <- IO.blocking(Files.writeString(path, input, StandardCharsets.UTF_8))
+      reconciled <- database.storageAdmission
+        .reserve(UUID.randomUUID(), 1L, 1L)
+        .use(_ => IO.unit)
+        .attempt
+      _ = if reconciled.isLeft then
+        throw new IllegalStateException(
+          "complete same-database reconciliation evidence was rejected"
+        )
+      afterReconciliation <- storageBindingState(database)
+      _ = if afterReconciliation != (
+          Some(measurement.storageIdentity),
+          measurement.persistentInventoryIdentity
+        )
+      then
+        throw new IllegalStateException(
+          "complete reconciliation evidence was not persisted"
+        )
+    yield ()
+
+  private def storageBindingState(
+      database: Database
+  ): IO[(Option[String], Option[String])] =
+    database.transaction { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          """SELECT storage_identity, persistent_inventory_identity
+            |FROM toolycity.storage_budget_state WHERE singleton""".stripMargin
+        )
+      ) { statement =>
+        Using.resource(statement.executeQuery()) { result =>
+          if !result.next() then
+            throw new IllegalStateException(
+              "storage budget state is unavailable"
+            )
+          (Option(result.getString(1)), Option(result.getString(2)))
+        }
+      }
+    }
 
   private def measurementPath: Either[Throwable, Path] =
     sys.env
@@ -153,7 +290,9 @@ object CollectorAdmissionVerification extends IOApp.Simple:
       }
     }
 
-  private def runProductionCollector: IO[Unit] = IO.blocking {
+  private def runProductionCollector(
+      reconcileLegacyIdentity: Boolean = false
+  ): IO[Unit] = IO.blocking {
     val root = Paths.get(requiredEnvironment("TOOLYCITY_REPOSITORY_ROOT"))
     if !root.isAbsolute then
       throw new IllegalStateException("repository root must be absolute")
@@ -181,7 +320,8 @@ object CollectorAdmissionVerification extends IOApp.Simple:
       overrideFile.toString,
       "--output",
       output
-    )
+    ) ++ (if reconcileLegacyIdentity then List("--reconcile-legacy-identity")
+          else Nil)
     val process = new ProcessBuilder(command*)
       .directory(root.toFile)
       .redirectOutput(ProcessBuilder.Redirect.DISCARD)

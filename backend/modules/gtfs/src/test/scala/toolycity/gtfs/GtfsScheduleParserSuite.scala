@@ -13,6 +13,11 @@ import toolycity.domain.*
 import toolycity.provider.*
 
 final class GtfsScheduleParserSuite extends CatsEffectSuite:
+  private final case class ParsedScheduleForTest(
+      metadata: GtfsScheduleMetadata,
+      records: Vector[ScheduleRecord]
+  )
+
   private def right[E, A](value: Either[E, A]): A =
     value.fold(error => fail(String.valueOf(error)), identity)
 
@@ -253,7 +258,7 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
   private def parse(
       bytes: Array[Byte],
       limits: GtfsLimits = GtfsLimits.defaults
-  ): IO[Either[GtfsParseFailure, GtfsParsedSchedule]] =
+  ): IO[Either[GtfsParseFailure, ParsedScheduleForTest]] =
     val source = right(
       ReplayableZipInput.from[IO](() =>
         Resource.pure(
@@ -262,7 +267,55 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
       )
     )
     val input = right(GtfsScheduleInput.from(request, source))
-    GtfsScheduleParser.parse(input, version, limits)
+    GtfsScheduleParser
+      .metadataFromBytes[IO](request, version, bytes, limits)
+      .flatMap {
+        case Left(error)           => IO.pure(Left(error))
+        case Right(parsedMetadata) =>
+          GtfsScheduleParser
+            .acquisition(input, version, limits)
+            .flatMap {
+              case Left(error)        => IO.pure(Left(parseFailure(error)))
+              case Right(acquisition) =>
+                acquisition.chunks.compile.toVector.map { chunks =>
+                  chunks.collectFirst { case Left(error) => error } match
+                    case Some(error) => Left(parseFailure(error))
+                    case None        =>
+                      Right(
+                        ParsedScheduleForTest(
+                          parsedMetadata,
+                          chunks
+                            .flatMap(_.toOption.toVector)
+                            .flatMap(_.records)
+                        )
+                      )
+                }
+            }
+      }
+
+  private def parseFailure(error: ProviderError): GtfsParseFailure =
+    val category = error match
+      case ProviderError.InvalidPayload(
+            _,
+            _,
+            PayloadProblem.UnsupportedEncoding
+          ) =>
+        GtfsFailureCategory.UnsupportedEncoding
+      case ProviderError.InvalidPayload(
+            _,
+            _,
+            PayloadProblem.InvalidReference
+          ) =>
+        GtfsFailureCategory.InvalidReference
+      case ProviderError.InvalidPayload(_, _, PayloadProblem.Malformed) =>
+        GtfsFailureCategory.Malformed
+      case ProviderError.UnsupportedFeedSemantics(_, _) =>
+        GtfsFailureCategory.UnsupportedSemantics
+      case ProviderError.Timeout(_, _) => GtfsFailureCategory.DeadlineExceeded
+      case _                           => GtfsFailureCategory.Malformed
+    GtfsParseFailure(
+      right(GtfsDiagnostic.from(None, None, None, category))
+    )
 
   test("derives feed coverage globally across trip partitions") {
     val daily = Vector.fill(7)(1)
@@ -1337,7 +1390,13 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
             identity
           )
       )
-      fiber <- GtfsScheduleParser.parse(input, version).start
+      fiber <- GtfsScheduleParser
+        .acquisition(input, version)
+        .flatMap {
+          case Left(error) => IO.raiseError(new AssertionError(error.toString))
+          case Right(acquisition) => acquisition.chunks.compile.drain
+        }
+        .start
       _ <- opened.get.timeout(5.seconds)
       _ <- fiber.cancel
       releases <- closed.get

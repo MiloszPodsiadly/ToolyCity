@@ -4,11 +4,14 @@ import cats.effect.{Async, Resource}
 import cats.syntax.all.*
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.duration.*
 
 /** A process-wide gate shared by Static and Realtime parser invocations. */
 private[toolycity] object GtfsParserConcurrency:
   private val capacity = new Semaphore(2, true)
+
+  private[gtfs] def waitingCount: Int = capacity.getQueueLength
 
   private[toolycity] final class CapacityDeadlineExceeded
       extends RuntimeException("GTFS capacity wait exceeded its time limit")
@@ -29,12 +32,27 @@ private[toolycity] object GtfsParserConcurrency:
         )
       )
     else
-      val acquire = F
-        .interruptibleMany(
-          capacity.tryAcquire(permits, wait.toNanos, TimeUnit.NANOSECONDS)
-        )
-        .flatMap {
-          case true  => F.unit
-          case false => F.raiseError(new CapacityDeadlineExceeded)
+      Resource.suspend(F.delay {
+        val acquired = new AtomicBoolean(false)
+        val releaseIfAcquired = F.delay {
+          if acquired.compareAndSet(true, false) then capacity.release(permits)
         }
-      Resource.make(acquire)(_ => F.delay(capacity.release(permits)))
+        val acquire = F
+          .interruptibleMany {
+            val obtained = capacity.tryAcquire(
+              permits,
+              wait.toNanos,
+              TimeUnit.NANOSECONDS
+            )
+            if obtained then acquired.set(true)
+            obtained
+          }
+          .flatMap {
+            case true  => F.unit
+            case false => F.raiseError(new CapacityDeadlineExceeded)
+          }
+          .handleErrorWith(error => releaseIfAcquired *> F.raiseError(error))
+        Resource.makeFull[F, Unit] { poll =>
+          F.onCancel(poll(acquire), releaseIfAcquired)
+        }(_ => releaseIfAcquired)
+      })

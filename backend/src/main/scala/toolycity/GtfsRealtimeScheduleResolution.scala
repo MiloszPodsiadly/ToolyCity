@@ -36,17 +36,6 @@ object GtfsRealtimeScheduleResolution:
           override def versionSelections(
               datasetId: DatasetId,
               tripReferences: Vector[(LocalDate, TripId)],
-              sourceVersionHint: Option[SourceReferenceValue]
-          ): IO[Map[(LocalDate, TripId), ScheduleVersionSelection]] =
-            imports.versionSelections(
-              datasetId,
-              tripReferences,
-              sourceVersionHint.map(_.value)
-            )
-
-          override def versionSelections(
-              datasetId: DatasetId,
-              tripReferences: Vector[(LocalDate, TripId)],
               sourceVersionHint: Option[SourceReferenceValue],
               remaining: scala.concurrent.duration.FiniteDuration
           ): IO[Map[(LocalDate, TripId), ScheduleVersionSelection]] =
@@ -60,10 +49,6 @@ object GtfsRealtimeScheduleResolution:
             )
 
           override def findVersion(
-              versionId: ScheduleVersionId
-          ): IO[Option[ScheduleVersion]] = schedules.findVersion(versionId)
-
-          override def findVersion(
               versionId: ScheduleVersionId,
               remaining: scala.concurrent.duration.FiniteDuration
           ): IO[Option[ScheduleVersion]] =
@@ -71,21 +56,10 @@ object GtfsRealtimeScheduleResolution:
 
           override def findTrip(
               versionId: ScheduleVersionId,
-              tripId: TripId
-          ): IO[Option[Trip]] = schedules.findTrip(versionId, tripId)
-
-          override def findTrip(
-              versionId: ScheduleVersionId,
               tripId: TripId,
               remaining: scala.concurrent.duration.FiniteDuration
           ): IO[Option[Trip]] =
             read(schedules.findTrip(versionId, tripId, remaining))
-
-          override def findCalendar(
-              versionId: ScheduleVersionId,
-              serviceId: ServiceId
-          ): IO[Option[ServiceCalendar]] =
-            schedules.findCalendar(versionId, serviceId)
 
           override def findCalendar(
               versionId: ScheduleVersionId,

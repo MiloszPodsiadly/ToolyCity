@@ -253,11 +253,11 @@ object GtfsScheduleParser:
       val request: ScheduleRequest,
       val version: ScheduleVersion,
       val limits: GtfsLimits,
-      tripPartition: Option[Int] = None,
-      partitionCount: Int = 1,
-      includeStaticRecords: Boolean = true,
-      materializeRecords: Boolean = true,
-      validateVersionPeriod: Boolean = true,
+      tripPartition: Option[Int],
+      partitionCount: Int,
+      includeStaticRecords: Boolean,
+      materializeRecords: Boolean,
+      validateVersionPeriod: Boolean,
       budget: GtfsReplayBudget
   ):
     private val agencies = mutable.ArrayBuffer.empty[AgencyRow]
@@ -1685,112 +1685,6 @@ object GtfsScheduleParser:
         ),
         periodEvidence
       )
-
-  private[toolycity] def parse[F[_]: Async](
-      input: GtfsScheduleInput[F],
-      version: ScheduleVersion,
-      limits: GtfsLimits = GtfsLimits.defaults
-  ): F[Either[GtfsParseFailure, GtfsParsedSchedule]] =
-    val F = Async[F]
-    if input == null || version == null || limits == null then
-      F.pure(Left(failure(None, None, None, GtfsFailureCategory.Malformed)))
-    else if input.request.datasetId != version.datasetId then
-      F.pure(
-        Left(failure(None, None, None, GtfsFailureCategory.InvalidReference))
-      )
-    else
-      GtfsParserConcurrency
-        .permit[F](limits.maxConcurrentAcquisitions, limits.maxElapsed)
-        .use { _ =>
-          input.source.open
-            .use { source =>
-              source
-                .take(limits.maxCompressedZipBytes + 1L)
-                .compile
-                .to(Array)
-                .flatMap { bytes =>
-                  if bytes.length.toLong > limits.maxCompressedZipBytes then
-                    F.pure(
-                      Left(
-                        failure(
-                          None,
-                          None,
-                          None,
-                          GtfsFailureCategory.LimitExceeded
-                        )
-                      )
-                    )
-                  else
-                    val budget = replayBudget(limits)
-                    if !budget.beginPass(bytes.length.toLong) then
-                      F.pure(
-                        Left(
-                          failure(
-                            None,
-                            None,
-                            None,
-                            GtfsFailureCategory.LimitExceeded
-                          )
-                        )
-                      )
-                    else
-                      val state = new State(
-                        input.request,
-                        version,
-                        limits,
-                        budget = budget
-                      )
-                      GtfsZip
-                        .entries[F](bytes, limits, budget)
-                        .evalMap {
-                          case Left(error) =>
-                            F.raiseError[Unit](abort(error.diagnostic))
-                          case Right(entry) => state.accept[F](entry)
-                        }
-                        .compile
-                        .drain
-                        .attempt
-                        .flatMap {
-                          case Left(abort: GtfsParseAbort) =>
-                            F.pure(Left(abort.failure))
-                          case Left(_) =>
-                            F.pure(
-                              Left(
-                                failure(
-                                  None,
-                                  None,
-                                  None,
-                                  GtfsFailureCategory.Malformed
-                                )
-                              )
-                            )
-                          case Right(_) =>
-                            F.blocking {
-                              try Right(state.finish())
-                              catch
-                                case abort: GtfsParseAbort =>
-                                  Left(abort.failure)
-                            }
-                        }
-                }
-            }
-        }
-        .handleError {
-          case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
-            Left(
-              failure(None, None, None, GtfsFailureCategory.DeadlineExceeded)
-            )
-          case _ =>
-            Left(failure(None, None, None, GtfsFailureCategory.Malformed))
-        }
-        .timeoutTo(
-          limits.maxElapsed,
-          F.pure(
-            Left(
-              failure(None, None, None, GtfsFailureCategory.DeadlineExceeded)
-            )
-          )
-        )
 
   private[toolycity] def metadataFromBytes[F[_]: Async](
       request: ScheduleRequest,

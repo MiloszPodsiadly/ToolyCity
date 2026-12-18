@@ -411,6 +411,9 @@ final class StorageAdmissionController private (
       throw rejected(
         "storage measurement belongs to a different storage incarnation"
       )
+    // V12 gives existing databases a new incarnation id but cannot reconstruct
+    // their previous Compose mount inventory. Bind it only from an explicitly
+    // marked complete snapshot for this same project and database.
     val legacyIdentity = current._3.nonEmpty && current._5.isEmpty
     if legacyIdentity && !measurement.legacyIdentityReconciliation then
       throw rejected(

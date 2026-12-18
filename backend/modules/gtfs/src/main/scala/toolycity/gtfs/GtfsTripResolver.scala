@@ -12,35 +12,23 @@ trait GtfsScheduleEvidenceReader[F[_]]:
   def versionSelections(
       datasetId: DatasetId,
       tripReferences: Vector[(LocalDate, TripId)],
-      sourceVersionHint: Option[SourceReferenceValue]
-  ): F[Map[(LocalDate, TripId), ScheduleVersionSelection]]
-  def versionSelections(
-      datasetId: DatasetId,
-      tripReferences: Vector[(LocalDate, TripId)],
       sourceVersionHint: Option[SourceReferenceValue],
       remaining: FiniteDuration
-  ): F[Map[(LocalDate, TripId), ScheduleVersionSelection]] =
-    versionSelections(datasetId, tripReferences, sourceVersionHint)
-  def findVersion(versionId: ScheduleVersionId): F[Option[ScheduleVersion]]
+  ): F[Map[(LocalDate, TripId), ScheduleVersionSelection]]
   def findVersion(
       versionId: ScheduleVersionId,
       remaining: FiniteDuration
-  ): F[Option[ScheduleVersion]] = findVersion(versionId)
-  def findTrip(versionId: ScheduleVersionId, tripId: TripId): F[Option[Trip]]
+  ): F[Option[ScheduleVersion]]
   def findTrip(
       versionId: ScheduleVersionId,
       tripId: TripId,
       remaining: FiniteDuration
-  ): F[Option[Trip]] = findTrip(versionId, tripId)
-  def findCalendar(
-      versionId: ScheduleVersionId,
-      serviceId: ServiceId
-  ): F[Option[ServiceCalendar]]
+  ): F[Option[Trip]]
   def findCalendar(
       versionId: ScheduleVersionId,
       serviceId: ServiceId,
       remaining: FiniteDuration
-  ): F[Option[ServiceCalendar]] = findCalendar(versionId, serviceId)
+  ): F[Option[ServiceCalendar]]
 
 private[toolycity] final class GtfsEvidenceReadTimedOut
     extends RuntimeException("GTFS evidence read exceeded its deadline")
