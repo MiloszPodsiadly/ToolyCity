@@ -33,7 +33,9 @@ final case class ScheduleImportLimits(
     maxElapsed: FiniteDuration = 30.minutes,
     maxConcurrentAttempts: Int = 2,
     materializationPageRows: Int = 1000,
-    allowEmptySource: Boolean = false
+    allowEmptySource: Boolean = false,
+    maxCompletedReuseReceiptsPerDataset: Int =
+      ScheduleImportLimits.MaximumCompletedReuseReceiptsPerDataset
 ):
   def validate: Either[String, Unit] =
     if maxRecordsPerBatch <= 0 || maxChildrenPerRecord < 0 ||
@@ -46,12 +48,19 @@ final case class ScheduleImportLimits(
       maxRecordsPerBatch.toLong > maxTotalRecords ||
       maxSqlRowsPerBatch.toLong > maxTotalSqlRows ||
       maxBytesPerBatch > maxTotalBytes ||
-      maxTotalSqlRows > Long.MaxValue / 2L ||
-      maxTotalBytes > Long.MaxValue / 2L ||
-      maxElapsed <= Duration.Zero || maxConcurrentAttempts <= 0 ||
-      materializationPageRows <= 0
+      maxCompletedReuseReceiptsPerDataset <= 0 ||
+      maxCompletedReuseReceiptsPerDataset >
+        ScheduleImportLimits.MaximumCompletedReuseReceiptsPerDataset ||
+        maxTotalSqlRows > Long.MaxValue / 2L ||
+        maxTotalBytes > Long.MaxValue / 2L ||
+        maxElapsed <= Duration.Zero || maxConcurrentAttempts <= 0 ||
+        materializationPageRows <= 0
     then Left("schedule import limits must be finite and positive")
     else Right(())
+
+object ScheduleImportLimits:
+  val MaximumCompletedReuseReceiptsPerDataset =
+    ScheduleImportRepository.MaximumCompletedReuseReceiptsPerDataset
 
 trait ScheduleStorageAdmission:
   /** reserve must reject pressure before the caller writes the attempt row. */
@@ -78,9 +87,7 @@ trait ScheduleStorageReservation:
   def commit(actualRows: Long, approximateBytes: Long): IO[Unit]
   def release: IO[Unit]
 
-/** Provider-independent orchestration. Production callers must supply the
-  * storage admission implementation; this service is intentionally not wired
-  * into Main until the durable reservation from prompt 09 is available.
+/** Provider-independent schedule import orchestration with storage admission.
   */
 final class ScheduleImportService private (
     repository: ScheduleImportRepository,
@@ -333,7 +340,8 @@ final class ScheduleImportService private (
                             normalizedContentIdentity,
                             reuse.versionId,
                             reservation.reservationId,
-                            reservation.fenceEpoch
+                            reservation.fenceEpoch,
+                            limits.maxCompletedReuseReceiptsPerDataset
                           )
                           .flatMap {
                             case Some(result) if result.created =>

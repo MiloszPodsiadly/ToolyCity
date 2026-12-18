@@ -28,6 +28,14 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
   override val munitIOTimeout = 90.seconds
   override val munitTimeout = 2.minutes
 
+  private final case class CompletedReuseRegressionState(
+      firstVersion: ScheduleVersionId,
+      firstReceiptAttemptId: UUID,
+      materializingAttemptId: UUID,
+      reuseReceiptAttemptIds: Vector[UUID],
+      secondVersion: ScheduleVersionId
+  )
+
   private val zone = ZoneId.of("Europe/Warsaw")
   private val effective =
     right(
@@ -58,7 +66,11 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         _ = assertEquals(throughV8, 7)
         _ <- IO.blocking(insertExistingRegion(admin))
         finalMigrations <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(finalMigrations, 10)
+        _ = assertEquals(finalMigrations, 12)
+        identityVersionDefault <- IO.blocking(
+          contentIdentityVersionDefault(admin)
+        )
+        _ = assert(identityVersionDefault.startsWith("2"))
         upgradedChecksum <- IO.blocking(migrationChecksum(admin, "1"))
         _ = assertEquals(upgradedChecksum, originalChecksum)
         regionPreserved <- IO.blocking(
@@ -1722,6 +1734,272 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
     }
   }
 
+  test("pre-current source identity mismatch cannot authorize archive replay") {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, request, providerId, datasetId, _) = scopeFixture()
+      val archive = gtfsArchive("Historical identity agency")
+      val retrievedAt = Instant.parse("2026-03-01T10:00:00Z")
+      val materializingAttemptId = UUID.randomUUID()
+      val receiptAttemptId = UUID.randomUUID()
+      val freshAttemptId = UUID.randomUUID()
+      val freshAttemptAgainstOldTargetId = UUID.randomUUID()
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          db.catalog.registerProviderMetadata(metadata) *>
+            IO.defer {
+              val importService = ScheduleImportService(
+                db.scheduleImports,
+                db.storageAdmission,
+                ScheduleImportLimits(
+                  maxTotalBytes = 3L * 1024L * 1024L * 1024L
+                )
+              )
+              GtfsScheduleImportService.resource(importService).use {
+                gtfsService =>
+                  for
+                    canonical <- gtfsService.importSchedule(
+                      materializingAttemptId,
+                      gtfsInput(request, archive),
+                      retrievedAt
+                    )
+                    receipt <- gtfsService.importSchedule(
+                      receiptAttemptId,
+                      gtfsInput(request, archive),
+                      retrievedAt.plusSeconds(1)
+                    )
+                    _ = assertEquals(receipt, canonical)
+                    storedVersion <- db.schedules.findVersion(canonical)
+                    _ = assert(storedVersion.nonEmpty)
+                    historicalIdentity <- preCurrentContentIdentity(
+                      importService,
+                      request,
+                      storedVersion.get,
+                      archive
+                    )
+                    canonicalIdentity <- db.transaction { connection =>
+                      Using.resource(
+                        connection.prepareStatement(
+                          "SELECT content_identity FROM toolycity.schedule_version WHERE provider_id = ? AND dataset_id = ? AND version_id = ?"
+                        )
+                      ) { statement =>
+                        statement.setString(1, providerId.value)
+                        statement.setString(2, datasetId.value)
+                        statement.setString(3, canonical.value)
+                        Using.resource(statement.executeQuery()) { result =>
+                          assert(result.next())
+                          result.getBytes(1)
+                        }
+                      }
+                    }
+                    _ = assert(
+                      !MessageDigest.isEqual(
+                        historicalIdentity,
+                        canonicalIdentity
+                      ),
+                      "station accessibility must distinguish the current identity from its pre-current normalized digest"
+                    )
+                    _ <- IO.blocking {
+                      val admin = fixture.database.target.dataSource(
+                        fixture.admin
+                      )
+                      Using.resource(admin.getConnection()) { connection =>
+                        Using.resource(
+                          connection.prepareStatement(
+                            "UPDATE toolycity.schedule_import_attempt SET content_identity_version = 1, content_identity = ?, completed_at = ? WHERE attempt_id = ?"
+                          )
+                        ) { statement =>
+                          statement.setBytes(1, historicalIdentity)
+                          statement.setObject(
+                            2,
+                            Instant
+                              .parse("2025-01-01T00:00:00Z")
+                              .atZone(ZoneId.of("UTC"))
+                              .toOffsetDateTime
+                          )
+                          statement.setObject(3, receiptAttemptId)
+                          assertEquals(statement.executeUpdate(), 1)
+                        }
+                      }
+                    }
+                    replayOfBoundAttempt <- gtfsService
+                      .importSchedule(
+                        receiptAttemptId,
+                        gtfsInput(request, archive),
+                        retrievedAt.plusSeconds(2)
+                      )
+                      .attempt
+                    _ = assertScheduleImportFailure(
+                      replayOfBoundAttempt,
+                      "content_conflict"
+                    )
+                    replayWithFreshAttempt <- gtfsService
+                      .importSchedule(
+                        freshAttemptId,
+                        gtfsInput(request, archive),
+                        retrievedAt.plusSeconds(3)
+                      )
+                      .attempt
+                    _ = assertScheduleImportFailure(
+                      replayWithFreshAttempt,
+                      "content_conflict"
+                    )
+                    freshAttemptCount <- attemptCount(db, freshAttemptId)
+                    versionCount <- scheduleVersionCount(
+                      db,
+                      providerId,
+                      datasetId
+                    )
+                    _ = assertEquals(freshAttemptCount, 0L)
+                    _ = assertEquals(versionCount, 1L)
+                    _ <- IO.blocking {
+                      val admin = fixture.database.target.dataSource(
+                        fixture.admin
+                      )
+                      Using.resource(admin.getConnection()) { connection =>
+                        Using.resource(
+                          connection.prepareStatement(
+                            "UPDATE toolycity.schedule_import_attempt SET content_identity_version = 2, content_identity = ? WHERE attempt_id = ?"
+                          )
+                        ) { statement =>
+                          statement.setBytes(1, canonicalIdentity)
+                          statement.setObject(2, receiptAttemptId)
+                          assertEquals(statement.executeUpdate(), 1)
+                        }
+                        Using.resource(
+                          connection.prepareStatement(
+                            "UPDATE toolycity.schedule_import_attempt SET content_identity_version = 1, content_identity = ? WHERE attempt_id = ?"
+                          )
+                        ) { statement =>
+                          statement.setBytes(1, historicalIdentity)
+                          statement.setObject(2, materializingAttemptId)
+                          assertEquals(statement.executeUpdate(), 1)
+                        }
+                      }
+                    }
+                    replayOfBoundReceiptWithOldTargetEvidence <- gtfsService
+                      .importSchedule(
+                        receiptAttemptId,
+                        gtfsInput(request, archive),
+                        retrievedAt.plusSeconds(4)
+                      )
+                      .attempt
+                    _ = assertScheduleImportFailure(
+                      replayOfBoundReceiptWithOldTargetEvidence,
+                      "content_conflict"
+                    )
+                    replayWithFreshIdAgainstOldTargetEvidence <- gtfsService
+                      .importSchedule(
+                        freshAttemptAgainstOldTargetId,
+                        gtfsInput(request, archive),
+                        retrievedAt.plusSeconds(5)
+                      )
+                      .attempt
+                    _ = assertScheduleImportFailure(
+                      replayWithFreshIdAgainstOldTargetEvidence,
+                      "content_conflict"
+                    )
+                    rejectedTargetReceiptCount <- attemptCount(
+                      db,
+                      freshAttemptAgainstOldTargetId
+                    )
+                    _ = assertEquals(rejectedTargetReceiptCount, 0L)
+                  yield ()
+              }
+            }
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "completed archive reuse receipts are bounded and follow target retention"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, request, providerId, datasetId, _) = scopeFixture()
+      val firstArchive = gtfsArchive("Receipt bound agency")
+      val secondArchive = gtfsArchive("Different receipt bound agency")
+      val thirdArchive = gtfsArchive("Retired receipt bound agency")
+      val retrievedAt = Instant.parse("2026-03-01T10:00:00Z")
+      val limits = ScheduleImportLimits(
+        maxTotalBytes = 3L * 1024L * 1024L * 1024L,
+        maxCompletedReuseReceiptsPerDataset = 2
+      )
+      val firstReceiptAttemptId = UUID.randomUUID()
+      val firstMaterializingAttemptId = UUID.randomUUID()
+      val racingAttemptIds = Vector.fill(2)(UUID.randomUUID())
+      val rejectedAttemptId = UUID.randomUUID()
+      val secondReceiptIds = Vector.fill(2)(UUID.randomUUID())
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        state <- Database.resource(fixture.database).use { db =>
+          db.catalog.registerProviderMetadata(metadata) *>
+            IO.defer {
+              val imports = ScheduleImportService(
+                db.scheduleImports,
+                db.storageAdmission,
+                limits
+              )
+              GtfsScheduleImportService.resource(imports).use { service =>
+                verifyCompletedReuseReceiptCap(
+                  db,
+                  service,
+                  request,
+                  providerId,
+                  datasetId,
+                  firstArchive,
+                  secondArchive,
+                  retrievedAt,
+                  firstMaterializingAttemptId,
+                  firstReceiptAttemptId,
+                  racingAttemptIds,
+                  rejectedAttemptId
+                )
+              }
+            }
+        }
+        _ <- Database.resource(fixture.database).use { db =>
+          val imports = ScheduleImportService(
+            db.scheduleImports,
+            db.storageAdmission,
+            limits
+          )
+          GtfsScheduleImportService.resource(imports).use { service =>
+            for
+              retainedRetry <- service.importSchedule(
+                state.firstReceiptAttemptId,
+                gtfsInput(request, firstArchive),
+                retrievedAt.plusSeconds(10)
+              )
+              _ = assertEquals(retainedRetry, state.firstVersion)
+              _ <- verifyCanonicalReuseAgeAndCleanup(
+                db,
+                service,
+                providerId,
+                datasetId,
+                state.firstVersion,
+                state.materializingAttemptId,
+                state.reuseReceiptAttemptIds,
+                state.secondVersion
+              )
+              _ <- verifyActiveReuseReceiptRetention(
+                db,
+                service,
+                request,
+                providerId,
+                datasetId,
+                secondArchive,
+                thirdArchive,
+                retrievedAt,
+                state.secondVersion,
+                secondReceiptIds
+              )
+            yield ()
+          }
+        }
+      yield ()
+    }
+  }
   test(
     "GTFS archive imports by content identity and activates only explicitly"
   ) {
@@ -3119,6 +3397,23 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       }
     }
 
+  private def contentIdentityVersionDefault(admin: DataSource): String =
+    Using.resource(admin.getConnection()) { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          """SELECT column_default FROM information_schema.columns
+            |WHERE table_schema = 'toolycity'
+            |  AND table_name = 'schedule_import_attempt'
+            |  AND column_name = 'content_identity_version'""".stripMargin
+        )
+      ) { statement =>
+        Using.resource(statement.executeQuery()) { result =>
+          assert(result.next())
+          result.getString(1)
+        }
+      }
+    }
+
   private def explainScheduleCapacityQueries(
       connection: java.sql.Connection,
       providerId: String,
@@ -3240,6 +3535,43 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         }
       }
     }
+
+  private def preCurrentContentIdentity(
+      imports: ScheduleImportService,
+      request: ScheduleRequest,
+      version: ScheduleVersion,
+      archive: Array[Byte]
+  ): IO[Array[Byte]] =
+    GtfsScheduleParser
+      .acquisitionFromBytes[IO](request, version, archive)
+      .flatMap {
+        case Left(error) =>
+          IO.raiseError(new AssertionError(error.toString))
+        case Right(acquisition) =>
+          val historicalChunks = acquisition.chunks.map(_.map { chunk =>
+            val records = chunk.records.map {
+              case ScheduleRecord.StopAreaValue(area) =>
+                ScheduleRecord.StopAreaValue(
+                  StopArea
+                    .from(area.id, area.name, area.position)
+                    .fold(
+                      error => throw new AssertionError(error.toString),
+                      identity
+                    )
+                )
+              case record => record
+            }
+            ScheduleChunk
+              .from(records)
+              .fold(error => throw new AssertionError(error.toString), identity)
+          })
+          imports.contentIdentityFor(
+            request,
+            version,
+            historicalChunks,
+            GtfsLimits.defaults.maxIdentityStateBytes
+          )
+      }
 
   private def version(
       datasetId: DatasetId,
@@ -3412,6 +3744,331 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         "SELECT count(*) FROM toolycity.schedule_import_attempt WHERE attempt_id = ?"
       )(_.setObject(1, attemptId))
     )
+
+  private def completedReuseReceiptCount(
+      db: Database,
+      providerId: ProviderId,
+      datasetId: DatasetId
+  ): IO[Long] =
+    db.transaction { connection =>
+      queryLong(
+        connection,
+        """SELECT count(*)
+          |FROM toolycity.schedule_import_attempt AS receipt
+          |JOIN toolycity.schedule_version AS version
+          |  ON version.provider_id = receipt.provider_id
+          | AND version.dataset_id = receipt.dataset_id
+          | AND version.version_id = receipt.content_version_id
+          |WHERE receipt.provider_id = ? AND receipt.dataset_id = ?
+          |  AND receipt.state IN ('ready', 'active', 'superseded')
+          |  AND receipt.phase = 'complete'
+          |  AND receipt.content_identity IS NOT NULL
+          |  AND receipt.attempt_id IS DISTINCT FROM version.materializing_attempt_id""".stripMargin
+      ) { statement =>
+        statement.setString(1, providerId.value)
+        statement.setString(2, datasetId.value)
+      }
+    }
+
+  private def attemptCompletionTime(
+      db: Database,
+      attemptId: UUID
+  ): IO[Option[Instant]] =
+    db.transaction { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          "SELECT completed_at FROM toolycity.schedule_import_attempt WHERE attempt_id = ?"
+        )
+      ) { statement =>
+        statement.setObject(1, attemptId)
+        Using.resource(statement.executeQuery()) { result =>
+          assert(result.next())
+          Option(result.getObject(1, classOf[java.time.OffsetDateTime]))
+            .map(_.toInstant)
+        }
+      }
+    }
+
+  private def verifyCompletedReuseReceiptCap(
+      db: Database,
+      service: GtfsScheduleImportService,
+      request: ScheduleRequest,
+      providerId: ProviderId,
+      datasetId: DatasetId,
+      firstArchive: Array[Byte],
+      secondArchive: Array[Byte],
+      retrievedAt: Instant,
+      materializingAttemptId: UUID,
+      firstReceiptAttemptId: UUID,
+      racingAttemptIds: Vector[UUID],
+      rejectedAttemptId: UUID
+  ): IO[CompletedReuseRegressionState] =
+    for
+      firstVersion <- service.importSchedule(
+        materializingAttemptId,
+        gtfsInput(request, firstArchive),
+        retrievedAt
+      )
+      firstReceipt <- service.importSchedule(
+        firstReceiptAttemptId,
+        gtfsInput(request, firstArchive),
+        retrievedAt.plusSeconds(1)
+      )
+      _ = assertEquals(firstReceipt, firstVersion)
+      racingReceiptAttemptId <- verifyCompetingReuseReceipts(
+        db,
+        service,
+        request,
+        firstArchive,
+        firstVersion,
+        racingAttemptIds,
+        retrievedAt.plusSeconds(2)
+      )
+      _ <- verifyCappedReuseBinding(
+        db,
+        service,
+        request,
+        firstArchive,
+        secondArchive,
+        firstVersion,
+        firstReceiptAttemptId,
+        rejectedAttemptId,
+        providerId,
+        datasetId,
+        retrievedAt.plusSeconds(4)
+      )
+      secondVersion <- service.importSchedule(
+        UUID.randomUUID(),
+        gtfsInput(request, secondArchive),
+        retrievedAt.plusSeconds(8)
+      )
+      _ = assertNotEquals(secondVersion, firstVersion)
+      receiptCount <- completedReuseReceiptCount(db, providerId, datasetId)
+      _ = assertEquals(receiptCount, 2L)
+      versionCount <- scheduleVersionCount(db, providerId, datasetId)
+      _ = assertEquals(versionCount, 2L)
+    yield CompletedReuseRegressionState(
+      firstVersion,
+      firstReceiptAttemptId,
+      materializingAttemptId,
+      Vector(firstReceiptAttemptId, racingReceiptAttemptId),
+      secondVersion
+    )
+
+  private def verifyCompetingReuseReceipts(
+      db: Database,
+      service: GtfsScheduleImportService,
+      request: ScheduleRequest,
+      archive: Array[Byte],
+      expectedVersion: ScheduleVersionId,
+      attemptIds: Vector[UUID],
+      retrievedAt: Instant
+  ): IO[UUID] =
+    for
+      countBefore <- completedReuseReceiptCount(
+        db,
+        request.providerId,
+        request.datasetId
+      )
+      _ = assertEquals(countBefore, 1L)
+      results <- attemptIds.parTraverse(id =>
+        service
+          .importSchedule(id, gtfsInput(request, archive), retrievedAt)
+          .attempt
+      )
+      successful = results.zip(attemptIds).collect {
+        case (Right(versionId), attemptId) if versionId == expectedVersion =>
+          attemptId
+      }
+      _ = assertEquals(successful.length, 1)
+      _ <- results.zip(attemptIds).traverse_ {
+        case (Right(versionId), _) =>
+          IO(assertEquals(versionId, expectedVersion))
+        case (Left(_: ScheduleImportInProgress), id) =>
+          service
+            .importSchedule(
+              id,
+              gtfsInput(request, archive),
+              retrievedAt.plusSeconds(1)
+            )
+            .attempt
+            .map(assertScheduleImportFailure(_, "limit_exceeded"))
+        case (Left(failure: ScheduleImportFailure), _)
+            if failure.code == "limit_exceeded" =>
+          IO.unit
+        case (Left(error), _) => IO.raiseError(error)
+      }
+      countAfter <- completedReuseReceiptCount(
+        db,
+        request.providerId,
+        request.datasetId
+      )
+      _ = assertEquals(countAfter, 2L)
+    yield successful.head
+
+  private def verifyCappedReuseBinding(
+      db: Database,
+      service: GtfsScheduleImportService,
+      request: ScheduleRequest,
+      archive: Array[Byte],
+      changedArchive: Array[Byte],
+      expectedVersion: ScheduleVersionId,
+      retainedAttemptId: UUID,
+      rejectedAttemptId: UUID,
+      providerId: ProviderId,
+      datasetId: DatasetId,
+      retrievedAt: Instant
+  ): IO[Unit] =
+    for
+      retained <- service.importSchedule(
+        retainedAttemptId,
+        gtfsInput(request, archive),
+        retrievedAt
+      )
+      _ = assertEquals(retained, expectedVersion)
+      conflict <- service
+        .importSchedule(
+          retainedAttemptId,
+          gtfsInput(request, changedArchive),
+          retrievedAt.plusSeconds(1)
+        )
+        .attempt
+      _ = assertScheduleImportFailure(conflict, "content_conflict")
+      rejected <- service
+        .importSchedule(
+          rejectedAttemptId,
+          gtfsInput(request, archive),
+          retrievedAt.plusSeconds(2)
+        )
+        .attempt
+      _ = assertScheduleImportFailure(rejected, "limit_exceeded")
+      _ = assert(
+        rejected.left.toOption
+          .collect { case error: ScheduleImportFailure => error }
+          .exists(_.getMessage.contains("reuse receipt limit"))
+      )
+      attemptRows <- attemptCount(db, rejectedAttemptId)
+      reservations <- activeScheduleReservations(db, rejectedAttemptId)
+      _ = assertEquals(attemptRows, 0L)
+      _ = assertEquals(reservations, 0L)
+      receiptCount <- completedReuseReceiptCount(db, providerId, datasetId)
+      _ = assertEquals(receiptCount, 2L)
+    yield ()
+
+  private def verifyCanonicalReuseAgeAndCleanup(
+      db: Database,
+      service: GtfsScheduleImportService,
+      providerId: ProviderId,
+      datasetId: DatasetId,
+      firstVersion: ScheduleVersionId,
+      materializingAttemptId: UUID,
+      reuseReceiptAttemptIds: Vector[UUID],
+      secondVersion: ScheduleVersionId
+  ): IO[Unit] =
+    val serviceDate = LocalDate.parse("2026-06-15")
+    for
+      _ <- service.activate(secondVersion, serviceDate)
+      canonicalCompletedAt <- attemptCompletionTime(db, materializingAttemptId)
+      reuseReceiptTimes <- reuseReceiptAttemptIds.traverse(
+        attemptCompletionTime(db, _)
+      )
+      latestReceiptAt = reuseReceiptTimes.flatten.max
+      cleanupAgeSeconds = 400L * 24L * 60L * 60L
+      retiredBefore = latestReceiptAt.plusSeconds(cleanupAgeSeconds - 1)
+      cleanupAt = latestReceiptAt.plusSeconds(cleanupAgeSeconds)
+      _ = assert(canonicalCompletedAt.exists(_.isBefore(retiredBefore)))
+      _ <- cleanupScheduleVersions(db, cleanupAt, retiredBefore)
+      firstVersionAfter <- db.schedules.findVersion(firstVersion)
+      secondVersionAfter <- db.schedules.findVersion(secondVersion)
+      receiptsAfter <- completedReuseReceiptCount(db, providerId, datasetId)
+      _ = assertEquals(firstVersionAfter, None)
+      _ = assert(secondVersionAfter.nonEmpty)
+      _ = assertEquals(receiptsAfter, 0L)
+    yield ()
+
+  private def cleanupScheduleVersions(
+      db: Database,
+      now: Instant,
+      retiredBefore: Instant
+  ): IO[Unit] =
+    db.transaction { connection =>
+      val _ = queryLong(
+        connection,
+        """SELECT schedule_rows_deleted
+          |FROM toolycity.cleanup_schedule_version_batch(?, ?, ?, ?)""".stripMargin
+      ) { statement =>
+        statement.setObject(1, now.atOffset(java.time.ZoneOffset.UTC))
+        statement.setObject(2, retiredBefore.atOffset(java.time.ZoneOffset.UTC))
+        statement.setObject(3, now.atOffset(java.time.ZoneOffset.UTC))
+        statement.setInt(4, 10000)
+      }
+    }
+
+  private def verifyActiveReuseReceiptRetention(
+      db: Database,
+      service: GtfsScheduleImportService,
+      request: ScheduleRequest,
+      providerId: ProviderId,
+      datasetId: DatasetId,
+      activeArchive: Array[Byte],
+      replacementArchive: Array[Byte],
+      retrievedAt: Instant,
+      activeVersionId: ScheduleVersionId,
+      receiptIds: Vector[UUID]
+  ): IO[Unit] =
+    val serviceDate = LocalDate.parse("2026-06-15")
+    val currentCleanupAt = Instant.now()
+    val finalCleanupAt = Instant.parse("2028-03-01T00:00:00Z")
+    for
+      _ <- receiptIds.traverse_(id =>
+        service
+          .importSchedule(
+            id,
+            gtfsInput(request, activeArchive),
+            retrievedAt.plusSeconds(11)
+          )
+          .map(versionId => assertEquals(versionId, activeVersionId))
+      )
+      activeBefore <- service.activeVersion(datasetId, serviceDate)
+      rowsBefore <- scheduleContentRowCount(
+        db,
+        providerId,
+        datasetId,
+        activeVersionId
+      )
+      _ <- cleanupScheduleVersions(db, currentCleanupAt, currentCleanupAt)
+      activeAfter <- service.activeVersion(datasetId, serviceDate)
+      receiptCount <- completedReuseReceiptCount(db, providerId, datasetId)
+      rowsAfter <- scheduleContentRowCount(
+        db,
+        providerId,
+        datasetId,
+        activeVersionId
+      )
+      _ = assertEquals(activeBefore, Some(activeVersionId))
+      _ = assertEquals(activeAfter, activeBefore)
+      _ = assertEquals(receiptCount, 2L)
+      _ = assertEquals(rowsAfter, rowsBefore)
+      replacementVersion <- service.importSchedule(
+        UUID.randomUUID(),
+        gtfsInput(request, replacementArchive),
+        retrievedAt.plusSeconds(12)
+      )
+      _ <- service.activate(replacementVersion, serviceDate)
+      _ <- cleanupScheduleVersions(
+        db,
+        finalCleanupAt,
+        finalCleanupAt.minusSeconds(1)
+      )
+      retiredVersion <- db.schedules.findVersion(activeVersionId)
+      currentVersion <- db.schedules.findVersion(replacementVersion)
+      remainingReceipts <- completedReuseReceiptCount(db, providerId, datasetId)
+      remainingReceiptAttempts <- receiptIds.traverse(attemptCount(db, _))
+      _ = assertEquals(retiredVersion, None)
+      _ = assert(currentVersion.nonEmpty)
+      _ = assertEquals(remainingReceipts, 0L)
+      _ = assertEquals(remainingReceiptAttempts, Vector(0L, 0L))
+    yield ()
 
   private def runFreshReceiptRegression(
       databaseConfig: DatabaseConfig,
@@ -3995,6 +4652,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         | AND receipt.provider_id = ? AND receipt.dataset_id = ?
         | AND receipt.feed_id = ? AND receipt.admission_purpose = ?
         | AND receipt.requested_version_id = ?
+        | AND receipt.content_identity_version = 2
         | AND receipt.content_identity = source.content_identity
         | AND receipt.content_version_id = ? AND receipt.completed_at IS NOT NULL
         | AND receipt.record_count = 0 AND receipt.sql_row_count = 0
