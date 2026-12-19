@@ -1078,6 +1078,275 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
   }
 
   test(
+    "activation promotes the canonical materializer despite earlier and tied reuse receipts"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, request, providerId, datasetId, _) = scopeFixture()
+      val firstArchive = gtfsArchive("Canonical activation agency")
+      val firstRepack = gtfsArchiveRepackaged(firstArchive)
+      val secondArchive = gtfsArchive("Next canonical activation agency")
+      val secondRepack = gtfsArchiveRepackaged(secondArchive)
+      val firstMaterializerAttemptId =
+        UUID.fromString("00000000-0000-4000-8000-0000000000f0")
+      val firstExactReceiptAttemptId =
+        UUID.fromString("00000000-0000-4000-8000-000000000001")
+      val firstRepackReceiptAttemptId =
+        UUID.fromString("00000000-0000-4000-8000-000000000002")
+      val secondMaterializerAttemptId =
+        UUID.fromString("00000000-0000-4000-8000-0000000000f1")
+      val secondRepackReceiptAttemptId =
+        UUID.fromString("00000000-0000-4000-8000-000000000003")
+      val retrievedAt = Instant.parse("2026-03-05T10:00:00Z")
+      val tiedCompletionAt = Instant.parse("2026-03-05T10:30:00Z")
+      val secondCompletionAt = tiedCompletionAt.plusSeconds(5)
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          db.catalog.registerProviderMetadata(metadata) *>
+            IO.defer {
+              GtfsScheduleImportService
+                .resource(
+                  ScheduleImportService(
+                    db.scheduleImports,
+                    db.storageAdmission,
+                    ScheduleImportLimits(
+                      maxTotalBytes = 3L * 1024L * 1024L * 1024L
+                    )
+                  )
+                )
+                .use { service =>
+                  for
+                    firstVersion <- verifyCanonicalInitialActivation(
+                      fixture,
+                      service,
+                      db,
+                      request,
+                      providerId,
+                      datasetId,
+                      firstArchive,
+                      firstRepack,
+                      firstMaterializerAttemptId,
+                      firstExactReceiptAttemptId,
+                      firstRepackReceiptAttemptId,
+                      retrievedAt,
+                      tiedCompletionAt
+                    )
+                    _ <- verifyCanonicalRetries(
+                      service,
+                      db,
+                      request,
+                      providerId,
+                      datasetId,
+                      firstArchive,
+                      firstRepack,
+                      firstExactReceiptAttemptId,
+                      firstRepackReceiptAttemptId,
+                      firstVersion,
+                      retrievedAt
+                    )
+                    _ <- verifyCanonicalSupersession(
+                      fixture,
+                      service,
+                      db,
+                      request,
+                      providerId,
+                      datasetId,
+                      firstVersion,
+                      secondArchive,
+                      secondRepack,
+                      firstMaterializerAttemptId,
+                      firstExactReceiptAttemptId,
+                      firstRepackReceiptAttemptId,
+                      secondMaterializerAttemptId,
+                      secondRepackReceiptAttemptId,
+                      retrievedAt,
+                      secondCompletionAt
+                    )
+                  yield ()
+                }
+            }
+        }
+      yield ()
+    }
+  }
+
+  private def verifyCanonicalInitialActivation(
+      fixture: IntegrationServices.Postgres,
+      service: GtfsScheduleImportService,
+      db: Database,
+      request: ScheduleRequest,
+      providerId: ProviderId,
+      datasetId: DatasetId,
+      archive: Array[Byte],
+      repack: Array[Byte],
+      materializerAttemptId: UUID,
+      exactReceiptAttemptId: UUID,
+      repackReceiptAttemptId: UUID,
+      retrievedAt: Instant,
+      tiedCompletionAt: Instant
+  ): IO[ScheduleVersionId] =
+    for
+      versionId <- service.importSchedule(
+        materializerAttemptId,
+        gtfsInput(request, archive),
+        retrievedAt
+      )
+      exactReceipt <- service.importSchedule(
+        exactReceiptAttemptId,
+        gtfsInput(request, archive),
+        retrievedAt.plusSeconds(1)
+      )
+      repackReceipt <- service.importSchedule(
+        repackReceiptAttemptId,
+        gtfsInput(request, repack),
+        retrievedAt.plusSeconds(2)
+      )
+      _ = assertEquals(exactReceipt, versionId)
+      _ = assertEquals(repackReceipt, versionId)
+      _ <- setScheduleRetentionFixtureTimes(
+        fixture,
+        versionId,
+        materializerAttemptId,
+        Vector(exactReceiptAttemptId),
+        tiedCompletionAt,
+        tiedCompletionAt,
+        clearRetiredAt = false
+      )
+      _ <- setScheduleRetentionFixtureTimes(
+        fixture,
+        versionId,
+        materializerAttemptId,
+        Vector(repackReceiptAttemptId),
+        tiedCompletionAt,
+        tiedCompletionAt.minusSeconds(1),
+        clearRetiredAt = false
+      )
+      _ <- service.activate(versionId, activationDate)
+      materializerState <- attemptState(db, materializerAttemptId)
+      exactReceiptState <- attemptState(db, exactReceiptAttemptId)
+      repackReceiptState <- attemptState(db, repackReceiptAttemptId)
+      versionState <- scheduleVersionVisibility(
+        db,
+        providerId,
+        datasetId,
+        versionId
+      )
+      activeBinding <- activeScheduleBinding(db, providerId, datasetId)
+      _ = assertEquals(materializerState, Some("active"))
+      _ = assertEquals(exactReceiptState, Some("ready"))
+      _ = assertEquals(repackReceiptState, Some("ready"))
+      _ = assertEquals(versionState, Some("active"))
+      _ = assertEquals(
+        activeBinding,
+        (Some(versionId.value), Some(materializerAttemptId))
+      )
+    yield versionId
+
+  private def verifyCanonicalRetries(
+      service: GtfsScheduleImportService,
+      db: Database,
+      request: ScheduleRequest,
+      providerId: ProviderId,
+      datasetId: DatasetId,
+      archive: Array[Byte],
+      repack: Array[Byte],
+      exactReceiptAttemptId: UUID,
+      repackReceiptAttemptId: UUID,
+      versionId: ScheduleVersionId,
+      retrievedAt: Instant
+  ): IO[Unit] =
+    for
+      exactRetry <- service.importSchedule(
+        exactReceiptAttemptId,
+        gtfsInput(request, archive),
+        retrievedAt.plusSeconds(3)
+      )
+      repackRetry <- service.importSchedule(
+        repackReceiptAttemptId,
+        gtfsInput(request, repack),
+        retrievedAt.plusSeconds(4)
+      )
+      versionCount <- scheduleVersionCount(db, providerId, datasetId)
+      _ = assertEquals(exactRetry, versionId)
+      _ = assertEquals(repackRetry, versionId)
+      _ = assertEquals(versionCount, 1L)
+    yield ()
+
+  private def verifyCanonicalSupersession(
+      fixture: IntegrationServices.Postgres,
+      service: GtfsScheduleImportService,
+      db: Database,
+      request: ScheduleRequest,
+      providerId: ProviderId,
+      datasetId: DatasetId,
+      firstVersionId: ScheduleVersionId,
+      secondArchive: Array[Byte],
+      secondRepack: Array[Byte],
+      firstMaterializerAttemptId: UUID,
+      firstExactReceiptAttemptId: UUID,
+      firstRepackReceiptAttemptId: UUID,
+      secondMaterializerAttemptId: UUID,
+      secondRepackReceiptAttemptId: UUID,
+      retrievedAt: Instant,
+      secondCompletionAt: Instant
+  ): IO[Unit] =
+    for
+      secondVersionId <- service.importSchedule(
+        secondMaterializerAttemptId,
+        gtfsInput(request, secondArchive),
+        retrievedAt.plusSeconds(5)
+      )
+      secondReceipt <- service.importSchedule(
+        secondRepackReceiptAttemptId,
+        gtfsInput(request, secondRepack),
+        retrievedAt.plusSeconds(6)
+      )
+      _ = assertEquals(secondReceipt, secondVersionId)
+      _ <- setScheduleRetentionFixtureTimes(
+        fixture,
+        secondVersionId,
+        secondMaterializerAttemptId,
+        Vector(secondRepackReceiptAttemptId),
+        secondCompletionAt,
+        secondCompletionAt.minusSeconds(1),
+        clearRetiredAt = false
+      )
+      _ <- service.activate(secondVersionId, activationDate)
+      firstVersionState <- scheduleVersionVisibility(
+        db,
+        providerId,
+        datasetId,
+        firstVersionId
+      )
+      firstMaterializerState <- attemptState(db, firstMaterializerAttemptId)
+      firstExactReceiptState <- attemptState(db, firstExactReceiptAttemptId)
+      firstRepackReceiptState <- attemptState(db, firstRepackReceiptAttemptId)
+      secondMaterializerState <- attemptState(db, secondMaterializerAttemptId)
+      secondReceiptState <- attemptState(db, secondRepackReceiptAttemptId)
+      secondVersionState <- scheduleVersionVisibility(
+        db,
+        providerId,
+        datasetId,
+        secondVersionId
+      )
+      activeBinding <- activeScheduleBinding(db, providerId, datasetId)
+      versionCount <- scheduleVersionCount(db, providerId, datasetId)
+      _ = assertEquals(firstVersionState, Some("superseded"))
+      _ = assertEquals(firstMaterializerState, Some("superseded"))
+      _ = assertEquals(firstExactReceiptState, Some("ready"))
+      _ = assertEquals(firstRepackReceiptState, Some("ready"))
+      _ = assertEquals(secondMaterializerState, Some("active"))
+      _ = assertEquals(secondReceiptState, Some("ready"))
+      _ = assertEquals(secondVersionState, Some("active"))
+      _ = assertEquals(
+        activeBinding,
+        (Some(secondVersionId.value), Some(secondMaterializerAttemptId))
+      )
+      _ = assertEquals(versionCount, 2L)
+    yield ()
+
+  test(
     "schedule import rechecks provider admission before its first mutation"
   ) {
     IntegrationServices.postgres.use { fixture =>
@@ -5752,6 +6021,52 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       statement.setString(2, datasetId.value)
       Using.resource(statement.executeQuery()) { result =>
         Option.when(result.next())(Option(result.getString(1))).flatten
+      }
+    }
+  }
+
+  private def activeScheduleBinding(
+      db: Database,
+      providerId: ProviderId,
+      datasetId: DatasetId
+  ): IO[(Option[String], Option[UUID])] = db.transaction { connection =>
+    Using.resource(
+      connection.prepareStatement(
+        """SELECT active_version_id, active_attempt_id
+          |FROM toolycity.schedule_dataset_control
+          |WHERE provider_id = ? AND dataset_id = ?""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, providerId.value)
+      statement.setString(2, datasetId.value)
+      Using.resource(statement.executeQuery()) { result =>
+        if result.next() then
+          (
+            Option(result.getString(1)),
+            Option(result.getObject(2, classOf[UUID]))
+          )
+        else (None, None)
+      }
+    }
+  }
+
+  private def scheduleVersionVisibility(
+      db: Database,
+      providerId: ProviderId,
+      datasetId: DatasetId,
+      versionId: ScheduleVersionId
+  ): IO[Option[String]] = db.transaction { connection =>
+    Using.resource(
+      connection.prepareStatement(
+        """SELECT visibility_state FROM toolycity.schedule_version
+          |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, providerId.value)
+      statement.setString(2, datasetId.value)
+      statement.setString(3, versionId.value)
+      Using.resource(statement.executeQuery()) { result =>
+        Option.when(result.next())(result.getString(1))
       }
     }
   }

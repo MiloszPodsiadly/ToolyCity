@@ -800,9 +800,10 @@ final class ScheduleImportRepository private (
       val target = queryOne(
         connection,
         """SELECT visibility_state, effective_start, effective_end, content_identity,
-          |activated_for_service_date
+          |activated_for_service_date, materializing_attempt_id
           |FROM toolycity.schedule_version
-          |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?""".stripMargin
+          |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?
+          |FOR UPDATE""".stripMargin
       ) { statement =>
         statement.setString(1, versionId.datasetId.providerId.value)
         statement.setString(2, versionId.datasetId.value)
@@ -813,7 +814,8 @@ final class ScheduleImportRepository private (
           Option(result.getObject(2, classOf[LocalDate])),
           Option(result.getObject(3, classOf[LocalDate])),
           result.getBytes(4),
-          Option(result.getObject(5, classOf[LocalDate]))
+          Option(result.getObject(5, classOf[LocalDate])),
+          Option(result.getObject(6, classOf[UUID]))
         )
       }.getOrElse(
         throw ScheduleImportFailure(
@@ -831,6 +833,45 @@ final class ScheduleImportRepository private (
           "schedule version is not eligible for the requested service date"
         )
       validateVersionCatalogAdmission(connection, versionId)
+      val materializingAttemptId = target._6.getOrElse(
+        throw ScheduleImportFailure(
+          "invalid_schedule",
+          "schedule version has no canonical materializing attempt"
+        )
+      )
+      val materializer = queryOne(
+        connection,
+        """SELECT provider_id, dataset_id, content_version_id,
+          |admission_purpose, state, phase, completed_at
+          |FROM toolycity.schedule_import_attempt
+          |WHERE attempt_id = ? FOR UPDATE""".stripMargin
+      )(_.setObject(1, materializingAttemptId))(result =>
+        (
+          result.getString(1),
+          result.getString(2),
+          Option(result.getString(3)),
+          result.getString(4),
+          result.getString(5),
+          result.getString(6),
+          Option(result.getObject(7, classOf[java.time.OffsetDateTime]))
+        )
+      ).getOrElse(
+        throw ScheduleImportFailure(
+          "invalid_schedule",
+          "canonical materializing attempt is unavailable"
+        )
+      )
+      if materializer._1 != versionId.datasetId.providerId.value ||
+        materializer._2 != versionId.datasetId.value ||
+        materializer._3 != Some(versionId.value) ||
+        materializer._4 != "production" ||
+        materializer._5 != target._1 || materializer._6 != "complete" ||
+        materializer._7.isEmpty
+      then
+        throw ScheduleImportFailure(
+          "invalid_schedule",
+          "canonical materializing attempt is inconsistent with the schedule version"
+        )
       val previous = queryOne(
         connection,
         """SELECT active_version_id, active_attempt_id, revision FROM toolycity.schedule_dataset_control
@@ -845,6 +886,14 @@ final class ScheduleImportRepository private (
           result.getLong(3)
         )
       ).getOrElse((None, None, 0L))
+      if target._1 == "active" &&
+        (previous._1 != Some(versionId.value) ||
+          previous._2 != Some(materializingAttemptId))
+      then
+        throw ScheduleImportFailure(
+          "invalid_schedule",
+          "active schedule control does not reference its canonical materializer"
+        )
       val nextRevision = try Math.addExact(previous._3, 1L)
       catch
         case _: ArithmeticException =>
@@ -880,23 +929,6 @@ final class ScheduleImportRepository private (
           statement.setString(5, versionId.value)
         }
       else
-        val nextAttempt = queryOne(
-          connection,
-          """SELECT attempt_id FROM toolycity.schedule_import_attempt
-            |WHERE provider_id = ? AND dataset_id = ? AND state = 'ready'
-            |AND admission_purpose = 'production' AND content_version_id = ?
-            |ORDER BY completed_at, attempt_id LIMIT 1""".stripMargin
-        ) { statement =>
-          statement.setString(1, versionId.datasetId.providerId.value)
-          statement.setString(2, versionId.datasetId.value)
-          statement.setString(3, versionId.value)
-        }(_.getObject(1, classOf[UUID]))
-          .getOrElse(
-            throw ScheduleImportFailure(
-              "invalid_schedule",
-              "ready schedule has no completed import attempt"
-            )
-          )
         previous._1.filter(_ != versionId.value).foreach { oldVersion =>
           execute(
             connection,
@@ -936,9 +968,14 @@ final class ScheduleImportRepository private (
         execute(
           connection,
           """UPDATE toolycity.schedule_import_attempt SET state = 'active', updated_at = clock_timestamp()
-            |WHERE attempt_id = ? AND state = 'ready'""".stripMargin
+            |WHERE attempt_id = ? AND state = 'ready' AND phase = 'complete'
+            |AND provider_id = ? AND dataset_id = ? AND content_version_id = ?
+            |AND admission_purpose = 'production'""".stripMargin
         ) { statement =>
-          statement.setObject(1, nextAttempt)
+          statement.setObject(1, materializingAttemptId)
+          statement.setString(2, versionId.datasetId.providerId.value)
+          statement.setString(3, versionId.datasetId.value)
+          statement.setString(4, versionId.value)
           if statement.executeUpdate() != 1 then
             throw ScheduleImportFailure(
               "content_conflict",
@@ -953,7 +990,7 @@ final class ScheduleImportRepository private (
             |WHERE provider_id = ? AND dataset_id = ?""".stripMargin
         ) { statement =>
           statement.setString(1, versionId.value)
-          statement.setObject(2, nextAttempt)
+          statement.setObject(2, materializingAttemptId)
           statement.setObject(3, serviceDate)
           statement.setLong(4, nextRevision)
           statement.setString(5, versionId.datasetId.providerId.value)

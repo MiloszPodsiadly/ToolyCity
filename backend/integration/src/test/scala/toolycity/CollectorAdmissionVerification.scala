@@ -11,6 +11,7 @@ import java.nio.file.{
   Paths,
   StandardCopyOption
 }
+import java.nio.file.attribute.PosixFilePermission
 import java.sql.Connection
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -158,6 +159,69 @@ private[toolycity] object CollectorReconciliationSnapshot:
       )
     yield ()
 
+private[toolycity] object CollectorSnapshotFile:
+  def posixPermissions(
+      path: Path
+  ): Option[java.util.Set[PosixFilePermission]] =
+    if !Files.exists(path) then None
+    else
+      try Some(Files.getPosixFilePermissions(path))
+      catch case _: UnsupportedOperationException => None
+
+  def writeAtomically(path: Path, contents: String): Unit =
+    writeAtomically(path, contents, posixPermissions(path))
+
+  private def writeAtomically(
+      path: Path,
+      contents: String,
+      permissions: Option[java.util.Set[PosixFilePermission]]
+  ): Unit =
+    val parent = Option(path.getParent).getOrElse(
+      throw new IllegalArgumentException(
+        "measurement snapshot must be absolute"
+      )
+    )
+    val temporary = Files.createTempFile(
+      parent,
+      path.getFileName.toString,
+      ".replacement"
+    )
+    try
+      Files.writeString(temporary, contents, StandardCharsets.UTF_8)
+      permissions.foreach(p => Files.setPosixFilePermissions(temporary, p))
+      try
+        Files.move(
+          temporary,
+          path,
+          StandardCopyOption.ATOMIC_MOVE,
+          StandardCopyOption.REPLACE_EXISTING
+        )
+      catch
+        case _: AtomicMoveNotSupportedException =>
+          Files.move(
+            temporary,
+            path,
+            StandardCopyOption.REPLACE_EXISTING
+          )
+    finally Files.deleteIfExists(temporary)
+
+  def withMeasurementSnapshot[A](
+      path: Path,
+      original: String,
+      replacement: String
+  )(effect: IO[A]): IO[A] =
+    Resource
+      .make(
+        IO.blocking {
+          val originalPermissions = posixPermissions(path)
+          writeAtomically(path, replacement, originalPermissions)
+          originalPermissions
+        }
+      )(originalPermissions =>
+        IO.blocking(writeAtomically(path, original, originalPermissions))
+      )
+      .use(_ => effect)
+
 object CollectorAdmissionVerification extends IOApp.Simple:
   override def run: IO[Unit] =
     for
@@ -278,6 +342,23 @@ object CollectorAdmissionVerification extends IOApp.Simple:
       path: Path
   ): IO[Unit] =
     val legacyStorageIdentity = "a" * 64
+    val observedBytes = measurement.observedAllocatedBytes.getOrElse(
+      throw new IllegalStateException(
+        "complete collector measurement has no observed allocation"
+      )
+    )
+    val postgresBytes = measurement.allocatedBytesByService.getOrElse(
+      "postgres",
+      throw new IllegalStateException(
+        "complete collector measurement has no PostgreSQL allocation"
+      )
+    )
+    val availableBytes = measurement.spaceAvailability.availableBytes.getOrElse(
+      throw new IllegalStateException(
+        "complete collector measurement has no available-space value"
+      )
+    )
+    val historicalSampledAt = measurement.sampledAt.minusSeconds(1)
     val operation =
       for
         _ <- database.transaction { connection =>
@@ -285,6 +366,7 @@ object CollectorAdmissionVerification extends IOApp.Simple:
             connection.prepareStatement(
               """UPDATE toolycity.storage_budget_state
                 |SET project_name = ?, storage_identity = ?, sampled_at = ?,
+                |observed_bytes = ?, postgres_bytes = ?, available_bytes = ?,
                 |database_incarnation_id = ?, persistent_inventory_identity = NULL,
                 |covered_growth_watermark = ?
                 |WHERE singleton""".stripMargin
@@ -294,20 +376,23 @@ object CollectorAdmissionVerification extends IOApp.Simple:
             statement.setString(2, legacyStorageIdentity)
             statement.setTimestamp(
               3,
-              java.sql.Timestamp.from(measurement.sampledAt.minusSeconds(1))
+              java.sql.Timestamp.from(historicalSampledAt)
             )
+            statement.setLong(4, observedBytes)
+            statement.setLong(5, postgresBytes)
+            statement.setLong(6, availableBytes)
             statement.setObject(
-              4,
+              7,
               UUID.fromString(measurement.databaseIncarnationId.get)
             )
-            statement.setLong(5, measurement.coveredGrowthWatermark.get)
+            statement.setLong(8, measurement.coveredGrowthWatermark.get)
             if statement.executeUpdate() != 1 then
               throw new IllegalStateException(
                 "historical storage identity could not be seeded"
               )
           }
         }
-        missingAuthorization <- withMeasurementSnapshot(
+        missingAuthorization <- CollectorSnapshotFile.withMeasurementSnapshot(
           path,
           input,
           negativeSnapshots.incompleteAuthorization
@@ -327,7 +412,7 @@ object CollectorAdmissionVerification extends IOApp.Simple:
           throw new IllegalStateException(
             "rejected reconciliation changed the stored identity"
           )
-        foreignDatabase <- withMeasurementSnapshot(
+        foreignDatabase <- CollectorSnapshotFile.withMeasurementSnapshot(
           path,
           input,
           negativeSnapshots.mismatchedDatabase
@@ -365,7 +450,9 @@ object CollectorAdmissionVerification extends IOApp.Simple:
             "complete reconciliation evidence was not persisted"
           )
       yield ()
-    operation.guarantee(IO.blocking(writeSnapshotAtomically(path, input)))
+    operation.guarantee(
+      IO.blocking(CollectorSnapshotFile.writeAtomically(path, input))
+    )
 
   private def storageBindingState(
       database: Database
@@ -386,46 +473,6 @@ object CollectorAdmissionVerification extends IOApp.Simple:
         }
       }
     }
-
-  private def withMeasurementSnapshot[A](
-      path: Path,
-      original: String,
-      replacement: String
-  )(effect: IO[A]): IO[A] =
-    Resource
-      .make(IO.blocking(writeSnapshotAtomically(path, replacement)))(_ =>
-        IO.blocking(writeSnapshotAtomically(path, original))
-      )
-      .use(_ => effect)
-
-  private def writeSnapshotAtomically(path: Path, contents: String): Unit =
-    val parent = Option(path.getParent).getOrElse(
-      throw new IllegalArgumentException(
-        "measurement snapshot must be absolute"
-      )
-    )
-    val temporary = Files.createTempFile(
-      parent,
-      path.getFileName.toString,
-      ".replacement"
-    )
-    try
-      Files.writeString(temporary, contents, StandardCharsets.UTF_8)
-      try
-        Files.move(
-          temporary,
-          path,
-          StandardCopyOption.ATOMIC_MOVE,
-          StandardCopyOption.REPLACE_EXISTING
-        )
-      catch
-        case _: AtomicMoveNotSupportedException =>
-          Files.move(
-            temporary,
-            path,
-            StandardCopyOption.REPLACE_EXISTING
-          )
-    finally Files.deleteIfExists(temporary)
 
   private def measurementPath: Either[Throwable, Path] =
     sys.env

@@ -228,6 +228,10 @@ jobs:
           export TOOLYCITY_STORAGE_MEASUREMENT_PATH="$TOOLYCITY_CI_MEASUREMENT_PATH"
           export TOOLYCITY_REPOSITORY_ROOT="$GITHUB_WORKSPACE"
           (cd "$GITHUB_WORKSPACE/backend" && sbt --server "integration/Test/runMain toolycity.CollectorAdmissionVerification")
+          docker exec --user 10001:10001 "$backend_id" cat /run/toolycity/storage/measurement.json > /dev/null
+          host_snapshot_sha="$(sha256sum "$TOOLYCITY_CI_MEASUREMENT_PATH" | cut -d' ' -f1)"
+          backend_snapshot_sha="$(docker exec --user 10001:10001 "$backend_id" cat /run/toolycity/storage/measurement.json | sha256sum | cut -d' ' -f1)"
+          test "$host_snapshot_sha" = "$backend_snapshot_sha"
           curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/health/live > /dev/null
           metrics="$(curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/metrics)"
           for dependency in postgres kafka redis; do
