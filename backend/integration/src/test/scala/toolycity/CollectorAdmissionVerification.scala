@@ -1,13 +1,162 @@
 package toolycity
 
-import cats.effect.{IO, IOApp}
+import cats.effect.{IO, IOApp, Resource}
+import io.circe.{Json, Printer}
+import io.circe.jawn.{parse as parseJson}
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path, Paths}
+import java.nio.file.{
+  AtomicMoveNotSupportedException,
+  Files,
+  Path,
+  Paths,
+  StandardCopyOption
+}
 import java.sql.Connection
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import scala.util.Using
 import toolycity.persistence.StorageReservationGate
+
+private[toolycity] object CollectorReconciliationSnapshot:
+  final case class NegativeSnapshots(
+      incompleteAuthorization: String,
+      mismatchedDatabase: String
+  )
+
+  private val replacementDatabaseIds = Vector(
+    "00000000-0000-4000-8000-000000000002",
+    "00000000-0000-4000-8000-000000000003"
+  )
+
+  def create(
+      input: String,
+      decodedDatabaseIncarnationId: Option[String]
+  ): Either[String, NegativeSnapshots] =
+    for
+      original <- parseJson(input).left.map(_ =>
+        "collector published invalid JSON during the explicit reconciliation scan"
+      )
+      _ <- Either.cond(
+        original.isObject,
+        (),
+        "collector reconciliation snapshot must be a top-level JSON object"
+      )
+      explicitReconciliation <- original.hcursor
+        .get[Boolean]("legacy_identity_reconciliation")
+        .left
+        .map(_ =>
+          "explicit complete collector scan is missing boolean legacy_identity_reconciliation evidence"
+        )
+      _ <- Either.cond(
+        explicitReconciliation,
+        (),
+        "explicit complete collector scan must publish legacy_identity_reconciliation=true"
+      )
+      originalDatabaseId <- original.hcursor
+        .get[String]("database_incarnation_id")
+        .left
+        .map(_ =>
+          "explicit complete collector scan is missing database_incarnation_id evidence"
+        )
+      decodedDatabaseId <- decodedDatabaseIncarnationId
+        .toRight(
+          "decoded complete collector measurement has no database incarnation"
+        )
+      _ <- Either.cond(
+        originalDatabaseId == decodedDatabaseId,
+        (),
+        "published database_incarnation_id does not match the decoded measurement"
+      )
+      replacementDatabaseId <- replacementDatabaseIds
+        .find(_ != originalDatabaseId)
+        .toRight("no distinct valid database incarnation fixture is available")
+      authorizationJson <- replaceTopLevelField(
+        original,
+        "legacy_identity_reconciliation",
+        Json.fromBoolean(false)
+      )
+      foreignDatabaseJson <- replaceTopLevelField(
+        original,
+        "database_incarnation_id",
+        Json.fromString(replacementDatabaseId)
+      )
+      authorizationSnapshot = Printer.spaces2.print(authorizationJson)
+      foreignDatabaseSnapshot = Printer.spaces2.print(foreignDatabaseJson)
+      serializedAuthorization <- parseJson(authorizationSnapshot).left.map(_ =>
+        "serialized negative authorization snapshot is invalid JSON"
+      )
+      serializedForeignDatabase <- parseJson(foreignDatabaseSnapshot).left.map(
+        _ => "serialized negative database snapshot is invalid JSON"
+      )
+      _ <- verifySingleFieldChange(
+        original,
+        serializedAuthorization,
+        "legacy_identity_reconciliation"
+      )
+      _ <- verifySingleFieldChange(
+        original,
+        serializedForeignDatabase,
+        "database_incarnation_id"
+      )
+      _ <- Either.cond(
+        serializedAuthorization.hcursor
+          .get[Boolean]("legacy_identity_reconciliation")
+          .contains(false) &&
+          serializedAuthorization.hcursor
+            .get[String]("database_incarnation_id")
+            .contains(originalDatabaseId),
+        (),
+        "negative authorization snapshot did not preserve the intended evidence"
+      )
+      _ <- Either.cond(
+        serializedForeignDatabase.hcursor
+          .get[String]("database_incarnation_id")
+          .contains(replacementDatabaseId) &&
+          serializedForeignDatabase.hcursor
+            .get[Boolean]("legacy_identity_reconciliation")
+            .contains(true),
+        (),
+        "negative database snapshot did not preserve the intended evidence"
+      )
+    yield NegativeSnapshots(authorizationSnapshot, foreignDatabaseSnapshot)
+
+  private def replaceTopLevelField(
+      original: Json,
+      field: String,
+      replacement: Json
+  ): Either[String, Json] =
+    original.asObject
+      .toRight("collector reconciliation snapshot must be a JSON object")
+      .flatMap { fields =>
+        Either
+          .cond(
+            fields.contains(field),
+            (),
+            s"collector snapshot is missing $field"
+          )
+          .map(_ => Json.fromJsonObject(fields.add(field, replacement)))
+      }
+
+  private def verifySingleFieldChange(
+      original: Json,
+      changed: Json,
+      changedField: String
+  ): Either[String, Unit] =
+    for
+      originalFields <- original.asObject.toRight(
+        "collector reconciliation snapshot must be a JSON object"
+      )
+      changedFields <- changed.asObject.toRight(
+        "mutated collector reconciliation snapshot must be a JSON object"
+      )
+      _ <- Either.cond(
+        originalFields.remove(changedField) == changedFields.remove(
+          changedField
+        ),
+        (),
+        s"negative collector snapshot changed unrelated fields beside $changedField"
+      )
+    yield ()
 
 object CollectorAdmissionVerification extends IOApp.Simple:
   override def run: IO[Unit] =
@@ -26,6 +175,12 @@ object CollectorAdmissionVerification extends IOApp.Simple:
       )(
         new IllegalStateException("production collector evidence is incomplete")
       )
+      negativeSnapshots <- IO.fromEither(
+        CollectorReconciliationSnapshot
+          .create(input, measurement.databaseIncarnationId)
+          .left
+          .map(IllegalStateException(_))
+      )
       config <- DatabaseConfig.load
       migration <- DatabaseConfig.migration
       metrics <- IntegrationServices.runtimeMetrics
@@ -39,6 +194,7 @@ object CollectorAdmissionVerification extends IOApp.Simple:
             database,
             measurement,
             input,
+            negativeSnapshots,
             path
           )
           _ <- database.storageAdmission
@@ -118,111 +274,98 @@ object CollectorAdmissionVerification extends IOApp.Simple:
       database: Database,
       measurement: StorageMeasurement,
       input: String,
+      negativeSnapshots: CollectorReconciliationSnapshot.NegativeSnapshots,
       path: Path
   ): IO[Unit] =
     val legacyStorageIdentity = "a" * 64
-    val incompleteAuthorization = input.replace(
-      "\"legacy_identity_reconciliation\":true",
-      "\"legacy_identity_reconciliation\":false"
-    )
-    val mismatchedDatabase = input.replace(
-      s"\"database_incarnation_id\":\"${measurement.databaseIncarnationId.get}\"",
-      "\"database_incarnation_id\":\"00000000-0000-4000-8000-000000000002\""
-    )
-    for
-      _ <- IO.raiseWhen(incompleteAuthorization == input)(
-        new IllegalStateException(
-          "collector did not publish the explicit reconciliation evidence"
-        )
-      )
-      _ <- database.transaction { connection =>
-        Using.resource(
-          connection.prepareStatement(
-            """UPDATE toolycity.storage_budget_state
-              |SET project_name = ?, storage_identity = ?, sampled_at = ?,
-              |database_incarnation_id = ?, persistent_inventory_identity = NULL,
-              |covered_growth_watermark = ?
-              |WHERE singleton""".stripMargin
-          )
-        ) { statement =>
-          statement.setString(1, measurement.projectName)
-          statement.setString(2, legacyStorageIdentity)
-          statement.setTimestamp(
-            3,
-            java.sql.Timestamp.from(measurement.sampledAt.minusSeconds(1))
-          )
-          statement.setObject(
-            4,
-            UUID.fromString(measurement.databaseIncarnationId.get)
-          )
-          statement.setLong(5, measurement.coveredGrowthWatermark.get)
-          if statement.executeUpdate() != 1 then
-            throw new IllegalStateException(
-              "historical storage identity could not be seeded"
+    val operation =
+      for
+        _ <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """UPDATE toolycity.storage_budget_state
+                |SET project_name = ?, storage_identity = ?, sampled_at = ?,
+                |database_incarnation_id = ?, persistent_inventory_identity = NULL,
+                |covered_growth_watermark = ?
+                |WHERE singleton""".stripMargin
             )
+          ) { statement =>
+            statement.setString(1, measurement.projectName)
+            statement.setString(2, legacyStorageIdentity)
+            statement.setTimestamp(
+              3,
+              java.sql.Timestamp.from(measurement.sampledAt.minusSeconds(1))
+            )
+            statement.setObject(
+              4,
+              UUID.fromString(measurement.databaseIncarnationId.get)
+            )
+            statement.setLong(5, measurement.coveredGrowthWatermark.get)
+            if statement.executeUpdate() != 1 then
+              throw new IllegalStateException(
+                "historical storage identity could not be seeded"
+              )
+          }
         }
-      }
-      _ <- IO.blocking(
-        Files.writeString(
+        missingAuthorization <- withMeasurementSnapshot(
           path,
-          incompleteAuthorization,
-          StandardCharsets.UTF_8
-        )
-      )
-      missingAuthorization <- database.storageAdmission
-        .reserve(UUID.randomUUID(), 1L, 1L)
-        .use(_ => IO.unit)
-        .attempt
-      _ = if missingAuthorization.isRight then
-        throw new IllegalStateException(
-          "historical storage identity was reconciled without explicit evidence"
-        )
-      afterMissingAuthorization <- storageBindingState(database)
-      _ = if afterMissingAuthorization != (Some(legacyStorageIdentity), None)
-      then
-        throw new IllegalStateException(
-          "rejected reconciliation changed the stored identity"
-        )
-      _ <- IO.blocking(
-        Files.writeString(
+          input,
+          negativeSnapshots.incompleteAuthorization
+        ) {
+          database.storageAdmission
+            .reserve(UUID.randomUUID(), 1L, 1L)
+            .use(_ => IO.unit)
+            .attempt
+        }
+        _ = if missingAuthorization.isRight then
+          throw new IllegalStateException(
+            "historical storage identity was reconciled without explicit evidence"
+          )
+        afterMissingAuthorization <- storageBindingState(database)
+        _ = if afterMissingAuthorization != (Some(legacyStorageIdentity), None)
+        then
+          throw new IllegalStateException(
+            "rejected reconciliation changed the stored identity"
+          )
+        foreignDatabase <- withMeasurementSnapshot(
           path,
-          mismatchedDatabase,
-          StandardCharsets.UTF_8
-        )
-      )
-      foreignDatabase <- database.storageAdmission
-        .reserve(UUID.randomUUID(), 1L, 1L)
-        .use(_ => IO.unit)
-        .attempt
-      _ = if foreignDatabase.isRight then
-        throw new IllegalStateException(
-          "reconciliation evidence overrode a database-incarnation mismatch"
-        )
-      afterForeignDatabase <- storageBindingState(database)
-      _ = if afterForeignDatabase != (Some(legacyStorageIdentity), None)
-      then
-        throw new IllegalStateException(
-          "foreign reconciliation evidence changed the stored identity"
-        )
-      _ <- IO.blocking(Files.writeString(path, input, StandardCharsets.UTF_8))
-      reconciled <- database.storageAdmission
-        .reserve(UUID.randomUUID(), 1L, 1L)
-        .use(_ => IO.unit)
-        .attempt
-      _ = if reconciled.isLeft then
-        throw new IllegalStateException(
-          "complete same-database reconciliation evidence was rejected"
-        )
-      afterReconciliation <- storageBindingState(database)
-      _ = if afterReconciliation != (
-          Some(measurement.storageIdentity),
-          measurement.persistentInventoryIdentity
-        )
-      then
-        throw new IllegalStateException(
-          "complete reconciliation evidence was not persisted"
-        )
-    yield ()
+          input,
+          negativeSnapshots.mismatchedDatabase
+        ) {
+          database.storageAdmission
+            .reserve(UUID.randomUUID(), 1L, 1L)
+            .use(_ => IO.unit)
+            .attempt
+        }
+        _ = if foreignDatabase.isRight then
+          throw new IllegalStateException(
+            "reconciliation evidence overrode a database-incarnation mismatch"
+          )
+        afterForeignDatabase <- storageBindingState(database)
+        _ = if afterForeignDatabase != (Some(legacyStorageIdentity), None)
+        then
+          throw new IllegalStateException(
+            "foreign reconciliation evidence changed the stored identity"
+          )
+        reconciled <- database.storageAdmission
+          .reserve(UUID.randomUUID(), 1L, 1L)
+          .use(_ => IO.unit)
+          .attempt
+        _ = if reconciled.isLeft then
+          throw new IllegalStateException(
+            "complete same-database reconciliation evidence was rejected"
+          )
+        afterReconciliation <- storageBindingState(database)
+        _ = if afterReconciliation != (
+            Some(measurement.storageIdentity),
+            measurement.persistentInventoryIdentity
+          )
+        then
+          throw new IllegalStateException(
+            "complete reconciliation evidence was not persisted"
+          )
+      yield ()
+    operation.guarantee(IO.blocking(writeSnapshotAtomically(path, input)))
 
   private def storageBindingState(
       database: Database
@@ -243,6 +386,46 @@ object CollectorAdmissionVerification extends IOApp.Simple:
         }
       }
     }
+
+  private def withMeasurementSnapshot[A](
+      path: Path,
+      original: String,
+      replacement: String
+  )(effect: IO[A]): IO[A] =
+    Resource
+      .make(IO.blocking(writeSnapshotAtomically(path, replacement)))(_ =>
+        IO.blocking(writeSnapshotAtomically(path, original))
+      )
+      .use(_ => effect)
+
+  private def writeSnapshotAtomically(path: Path, contents: String): Unit =
+    val parent = Option(path.getParent).getOrElse(
+      throw new IllegalArgumentException(
+        "measurement snapshot must be absolute"
+      )
+    )
+    val temporary = Files.createTempFile(
+      parent,
+      path.getFileName.toString,
+      ".replacement"
+    )
+    try
+      Files.writeString(temporary, contents, StandardCharsets.UTF_8)
+      try
+        Files.move(
+          temporary,
+          path,
+          StandardCopyOption.ATOMIC_MOVE,
+          StandardCopyOption.REPLACE_EXISTING
+        )
+      catch
+        case _: AtomicMoveNotSupportedException =>
+          Files.move(
+            temporary,
+            path,
+            StandardCopyOption.REPLACE_EXISTING
+          )
+    finally Files.deleteIfExists(temporary)
 
   private def measurementPath: Either[Throwable, Path] =
     sys.env

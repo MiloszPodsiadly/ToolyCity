@@ -111,10 +111,15 @@ final class ScheduleImportRepository private (
       attemptId: UUID,
       owner: ScheduleImportOwner,
       version: ScheduleVersion,
-      expectedContentIdentity: Array[Byte]
+      expectedContentIdentity: Array[Byte],
+      maxCompletedReuseReceiptsPerDataset: Int =
+        ScheduleImportRepository.MaximumCompletedReuseReceiptsPerDataset
   ): IO[Option[ScheduleImportReuse]] =
     if attemptId == null || owner == null || version == null ||
-      expectedContentIdentity == null || expectedContentIdentity.length != 32
+      expectedContentIdentity == null || expectedContentIdentity.length != 32 ||
+      maxCompletedReuseReceiptsPerDataset <= 0 ||
+      maxCompletedReuseReceiptsPerDataset >
+        ScheduleImportRepository.MaximumCompletedReuseReceiptsPerDataset
     then
       IO.raiseError(
         ScheduleImportFailure(
@@ -204,14 +209,44 @@ final class ScheduleImportRepository private (
                 owner,
                 version,
                 expectedContentIdentity
-              ).map(ScheduleImportReuse(_, receiptRequired = true))
+              ).map { canonicalVersionId =>
+                requireReuseReceiptCapacity(
+                  connection,
+                  owner.datasetId,
+                  maxCompletedReuseReceiptsPerDataset
+                )
+                ScheduleImportReuse(
+                  canonicalVersionId,
+                  receiptRequired = true
+                )
+              }
             else if sourceStatus._2 > 0L then throw new ScheduleImportInProgress
             else if sourceStatus._3 > 0L then
               throw ScheduleImportFailure(
                 "interrupted",
                 "a previous import of this archive failed and requires cleanup"
               )
-            else None
+            else
+              val canonicalTarget = existingCanonicalVersion(
+                connection,
+                owner,
+                expectedContentIdentity
+              )
+              canonicalTarget.foreach(targetId =>
+                verifyReusableTargetEvidence(
+                  connection,
+                  targetId,
+                  owner,
+                  expectedContentIdentity
+                )
+              )
+              if canonicalTarget.nonEmpty then
+                requireReuseReceiptCapacity(
+                  connection,
+                  owner.datasetId,
+                  maxCompletedReuseReceiptsPerDataset
+                )
+              None
       }
 
   private[toolycity] def recordCompletedSourceVersionReceipt(
@@ -346,15 +381,11 @@ final class ScheduleImportRepository private (
                   "content_conflict",
                   "archive fingerprint resolved to a different canonical version"
                 )
-              val reuseReceiptCount = completedReuseReceiptCount(
+              requireReuseReceiptCapacity(
                 connection,
-                owner.datasetId
+                owner.datasetId,
+                maxCompletedReuseReceiptsPerDataset
               )
-              if reuseReceiptCount >= maxCompletedReuseReceiptsPerDataset then
-                throw ScheduleImportFailure(
-                  "limit_exceeded",
-                  "completed schedule reuse receipt limit reached for dataset"
-                )
               StorageReservationGate.consume(
                 connection,
                 reservationId,
@@ -623,13 +654,19 @@ final class ScheduleImportRepository private (
       reservationId: UUID,
       fenceEpoch: Long,
       beforeMaterializationPage: IO[Unit],
-      expectedContentIdentity: Option[Array[Byte]] = None
+      expectedContentIdentity: Option[Array[Byte]] = None,
+      maxCompletedReuseReceiptsPerDataset: Int =
+        ScheduleImportRepository.MaximumCompletedReuseReceiptsPerDataset
   ): IO[Option[ScheduleVersionId]] =
-    if materializationPageRows <= 0 then
+    if materializationPageRows <= 0 ||
+      maxCompletedReuseReceiptsPerDataset <= 0 ||
+      maxCompletedReuseReceiptsPerDataset >
+        ScheduleImportRepository.MaximumCompletedReuseReceiptsPerDataset
+    then
       IO.raiseError(
         ScheduleImportFailure(
           "limit_exceeded",
-          "materialization batch limit must be positive"
+          "materialization and reuse receipt limits must be valid"
         )
       )
     else
@@ -638,7 +675,8 @@ final class ScheduleImportRepository private (
         allowEmpty,
         reservationId,
         fenceEpoch,
-        expectedContentIdentity
+        expectedContentIdentity,
+        maxCompletedReuseReceiptsPerDataset
       ).flatMap {
         case CompleteResult.Ready(versionId)       => IO.pure(Some(versionId))
         case CompleteResult.Materialize(versionId) =>
@@ -1142,7 +1180,8 @@ final class ScheduleImportRepository private (
       allowEmpty: Boolean,
       reservationId: UUID,
       fenceEpoch: Long,
-      expectedContentIdentity: Option[Array[Byte]]
+      expectedContentIdentity: Option[Array[Byte]],
+      maxCompletedReuseReceiptsPerDataset: Int
   ): IO[CompleteResult] = transactions.transaction { connection =>
     val owner = lockControlThenAttempt(
       connection,
@@ -1206,24 +1245,26 @@ final class ScheduleImportRepository private (
         Some(contentIdentity),
         expectedContentIdentity
       )
-      val existing = queryOne(
+      val existing = existingCanonicalVersion(
         connection,
-        """SELECT version_id FROM toolycity.schedule_version
-          |WHERE provider_id = ? AND dataset_id = ? AND content_identity = ?
-          |AND visibility_state IN ('ready', 'active', 'superseded')
-          |AND NOT EXISTS (
-          |  SELECT 1 FROM toolycity.schedule_import_attempt AS attempt
-          |  WHERE attempt.attempt_id = schedule_version.materializing_attempt_id
-          |    AND attempt.admission_purpose = 'controlled_validation'
-          |)""".stripMargin
-      ) { statement =>
-        statement.setString(1, owner.providerId.value)
-        statement.setString(2, owner.datasetId.value)
-        statement.setBytes(3, contentIdentity)
-      }(_.getString(1))
+        owner,
+        contentIdentity
+      ).map(_.value)
       val currentVersion = requestVersionId(connection, attemptId)
       existing match
         case Some(existingId) if existingId != currentVersion.value =>
+          val canonicalId = versionIdFor(owner.datasetId, existingId)
+          verifyReusableTargetEvidence(
+            connection,
+            canonicalId,
+            owner,
+            contentIdentity
+          )
+          requireReuseReceiptCapacity(
+            connection,
+            owner.datasetId,
+            maxCompletedReuseReceiptsPerDataset
+          )
           execute(
             connection,
             """UPDATE toolycity.schedule_version
@@ -1245,7 +1286,8 @@ final class ScheduleImportRepository private (
             statement.setString(2, existingId)
             statement.setObject(3, attemptId)
           }
-          CompleteResult.Ready(versionIdFor(owner.datasetId, existingId))
+          pinReadyVersionRetentionAge(connection, owner, canonicalId)
+          CompleteResult.Ready(canonicalId)
         case _ =>
           execute(
             connection,
@@ -2161,6 +2203,38 @@ final class ScheduleImportRepository private (
       statement.setString(2, datasetId.value)
     }
 
+  private def requireReuseReceiptCapacity(
+      connection: Connection,
+      datasetId: DatasetId,
+      maximum: Int
+  ): Unit =
+    if completedReuseReceiptCount(connection, datasetId) >= maximum then
+      throw ScheduleImportFailure(
+        "limit_exceeded",
+        "completed schedule reuse receipt limit reached for dataset"
+      )
+
+  private def existingCanonicalVersion(
+      connection: Connection,
+      owner: ScheduleImportOwner,
+      contentIdentity: Array[Byte]
+  ): Option[ScheduleVersionId] =
+    owner.purpose match
+      case AdmissionPurpose.ControlledValidation => None
+      case AdmissionPurpose.Production           =>
+        queryOne(
+          connection,
+          """SELECT version_id FROM toolycity.schedule_version
+            |WHERE provider_id = ? AND dataset_id = ? AND content_identity = ?
+            |AND visibility_state IN ('ready', 'active', 'superseded')
+            |ORDER BY version_id
+            |LIMIT 1""".stripMargin
+        ) { statement =>
+          statement.setString(1, owner.providerId.value)
+          statement.setString(2, owner.datasetId.value)
+          statement.setBytes(3, contentIdentity)
+        }(result => versionIdFor(owner.datasetId, result.getString(1)))
+
   private def pinReadyVersionRetentionAge(
       connection: Connection,
       owner: ScheduleImportOwner,
@@ -2243,66 +2317,101 @@ final class ScheduleImportRepository private (
             "completed archive evidence has no canonical schedule version"
           )
         )
-      val targetEvidence = queryOne(
+      verifyReusableTargetEvidence(
         connection,
-        """SELECT source.admission_purpose, source.content_identity_version,
-          |source.content_identity, version.content_identity
-          |FROM toolycity.schedule_version AS version
-          |JOIN toolycity.schedule_import_attempt AS source
-          |  ON source.attempt_id = version.materializing_attempt_id
-          |WHERE version.provider_id = ? AND version.dataset_id = ?
-          |  AND version.version_id = ? AND version.visibility_state IN ('ready', 'active', 'superseded')""".stripMargin
-      ) { statement =>
-        statement.setString(1, owner.providerId.value)
-        statement.setString(2, owner.datasetId.value)
-        statement.setString(3, targetId.value)
-      }(result =>
-        (
-          result.getString(1),
-          result.getInt(2),
-          Option(result.getBytes(3)),
-          Option(result.getBytes(4))
-        )
+        targetId,
+        owner,
+        expectedContentIdentity
       )
-      val expectedPurpose = encodePurpose(owner.purpose)
-      val targetMatchesPurpose = targetEvidence.exists { (purpose, _, _, _) =>
-        purpose == expectedPurpose
-      }
-      if !targetMatchesPurpose then
-        throw ScheduleImportFailure(
-          "invalid_schedule",
-          "completed archive evidence does not resolve to an authorized readable version"
-        )
-      val targetMatchesIdentity = targetEvidence.exists {
-        (purpose, identityVersion, sourceIdentity, targetIdentity) =>
-          purpose == expectedPurpose &&
-          SupportedContentIdentityVersions(identityVersion) &&
-          sourceIdentity.exists(value =>
-            MessageDigest.isEqual(value, expectedContentIdentity)
-          ) &&
-          (owner.purpose match
-            case AdmissionPurpose.Production =>
-              targetIdentity.exists(value =>
-                MessageDigest.isEqual(value, expectedContentIdentity)
-              )
-            case AdmissionPurpose.ControlledValidation =>
-              targetIdentity.isEmpty)
-      }
-      if !targetMatchesIdentity then
-        throw ScheduleImportFailure(
-          "content_conflict",
-          "canonical schedule content identity does not match current normalized content"
-        )
       val targetExists = owner.purpose match
         case AdmissionPurpose.Production =>
           schedules.findVersion(connection, targetId).nonEmpty
-        case AdmissionPurpose.ControlledValidation => targetEvidence.nonEmpty
+        case AdmissionPurpose.ControlledValidation => true
       if !targetExists then
         throw ScheduleImportFailure(
           "invalid_schedule",
           "completed archive evidence does not resolve to an authorized readable version"
         )
       Some(targetId)
+
+  private def verifyReusableTargetEvidence(
+      connection: Connection,
+      targetId: ScheduleVersionId,
+      owner: ScheduleImportOwner,
+      expectedContentIdentity: Array[Byte]
+  ): Unit =
+    val targetEvidence = queryOne(
+      connection,
+      """SELECT source.provider_id, source.dataset_id,
+        |source.admission_purpose, source.state, source.phase,
+        |source.content_version_id, source.content_identity_version,
+        |source.content_identity, source.completed_at,
+        |version.visibility_state, version.content_identity
+        |FROM toolycity.schedule_version AS version
+        |JOIN toolycity.schedule_import_attempt AS source
+        |  ON source.attempt_id = version.materializing_attempt_id
+        |WHERE version.provider_id = ? AND version.dataset_id = ?
+        |  AND version.version_id = ?
+        |  AND version.visibility_state IN ('ready', 'active', 'superseded')""".stripMargin
+    ) { statement =>
+      statement.setString(1, owner.providerId.value)
+      statement.setString(2, owner.datasetId.value)
+      statement.setString(3, targetId.value)
+    }(result =>
+      (
+        result.getString(1),
+        result.getString(2),
+        result.getString(3),
+        result.getString(4),
+        result.getString(5),
+        result.getString(6),
+        result.getInt(7),
+        Option(result.getBytes(8)),
+        Option(
+          result.getObject(9, classOf[java.time.OffsetDateTime])
+        ),
+        result.getString(10),
+        Option(result.getBytes(11))
+      )
+    )
+    val evidence = targetEvidence.getOrElse(
+      throw ScheduleImportFailure(
+        "invalid_schedule",
+        "completed archive evidence does not resolve to an eligible schedule version"
+      )
+    )
+    if evidence._1 != owner.providerId.value ||
+      evidence._2 != owner.datasetId.value ||
+      evidence._3 != encodePurpose(owner.purpose)
+    then
+      throw ScheduleImportFailure(
+        "invalid_schedule",
+        "completed archive evidence does not resolve to an authorized schedule version"
+      )
+    if !Set("ready", "active", "superseded")(evidence._4) ||
+      evidence._4 != evidence._10 || evidence._5 != "complete" ||
+      evidence._6 != targetId.value ||
+      evidence._9.isEmpty ||
+      !SupportedContentIdentityVersions(evidence._7)
+    then
+      throw ScheduleImportFailure(
+        "invalid_schedule",
+        "canonical schedule materializer evidence is incomplete"
+      )
+    val sourceIdentityMatches = evidence._8.exists(value =>
+      MessageDigest.isEqual(value, expectedContentIdentity)
+    )
+    val targetIdentityMatches = owner.purpose match
+      case AdmissionPurpose.Production =>
+        evidence._11.exists(value =>
+          MessageDigest.isEqual(value, expectedContentIdentity)
+        )
+      case AdmissionPurpose.ControlledValidation => evidence._11.isEmpty
+    if !sourceIdentityMatches || !targetIdentityMatches then
+      throw ScheduleImportFailure(
+        "content_conflict",
+        "canonical schedule content identity does not match current normalized content"
+      )
 
   private def lockExistingControlRow(
       connection: Connection,

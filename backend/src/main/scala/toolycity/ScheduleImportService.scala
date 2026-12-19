@@ -316,7 +316,8 @@ final class ScheduleImportService private (
                   attemptId,
                   owner,
                   version,
-                  normalizedContentIdentity
+                  normalizedContentIdentity,
+                  limits.maxCompletedReuseReceiptsPerDataset
                 )
                 .flatMap {
                   case Some(reuse) if !reuse.receiptRequired =>
@@ -498,7 +499,8 @@ final class ScheduleImportService private (
                               0L,
                               0L
                             ),
-                            expectedContentIdentity
+                            expectedContentIdentity,
+                            limits.maxCompletedReuseReceiptsPerDataset
                           )
                           .flatMap(
                             _.liftTo[IO](
@@ -532,7 +534,8 @@ final class ScheduleImportService private (
                               0L,
                               0L
                             ),
-                            expectedContentIdentity
+                            expectedContentIdentity,
+                            limits.maxCompletedReuseReceiptsPerDataset
                           )
                           .flatMap(
                             _.liftTo[IO](
