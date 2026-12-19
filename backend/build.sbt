@@ -54,9 +54,21 @@ lazy val persistence = (project in file("modules/persistence"))
     )
   )
 
+lazy val gtfs = (project in file("modules/gtfs"))
+  .dependsOn(domain, providerSpi)
+  .settings(
+    name := "toolycity-gtfs",
+    libraryDependencies ++= Seq(
+      "org.typelevel" %% "cats-effect" % catsEffectVersion,
+      "co.fs2" %% "fs2-core" % fs2Version,
+      "org.gnieh" %% "fs2-data-csv" % "1.15.0",
+      "org.mobilitydata" % "gtfs-realtime-bindings" % "0.2.0"
+    ) ++ effectTestLibraries
+  )
+
 lazy val root = (project in file("."))
-  .aggregate(domain, providerSpi, persistence)
-  .dependsOn(providerSpi, persistence, domain)
+  .aggregate(domain, providerSpi, persistence, gtfs)
+  .dependsOn(providerSpi, persistence, domain, gtfs)
   .settings(
     name := "toolycity-backend",
     Compile / run / fork := true,
@@ -71,11 +83,13 @@ lazy val root = (project in file("."))
         converter.toPath((providerSpi / Compile / packageBin).value).toFile
       val persistenceJar =
         converter.toPath((persistence / Compile / packageBin).value).toFile
+      val gtfsJar = converter.toPath((gtfs / Compile / packageBin).value).toFile
       val projectJars = Vector(
         applicationJar,
         domainJar,
         providerSpiJar,
-        persistenceJar
+        persistenceJar,
+        gtfsJar
       ).map { jar =>
         require(
           jar.isFile,
@@ -90,7 +104,8 @@ lazy val root = (project in file("."))
         (Compile / classDirectory).value,
         (domain / Compile / classDirectory).value,
         (providerSpi / Compile / classDirectory).value,
-        (persistence / Compile / classDirectory).value
+        (persistence / Compile / classDirectory).value,
+        (gtfs / Compile / classDirectory).value
       ).map(_.getCanonicalFile)
       val unhandledDirectories =
         classpath.filter(_.isDirectory).filterNot { entry =>
@@ -137,6 +152,12 @@ lazy val root = (project in file("."))
         }
       }
 
+      def containsEntry(jar: File, entry: String): Boolean = {
+        val archive = new JarFile(jar)
+        try archive.getEntry(entry) != null
+        finally archive.close()
+      }
+
       requireEntries(
         applicationJar,
         Set(
@@ -148,7 +169,10 @@ lazy val root = (project in file("."))
           "db/migration/V12__persistent_storage_identity.sql",
           "db/migration/V13__retention_progress_and_validation_staging.sql",
           "db/migration/V14__completed_staging_global_progress.sql",
-          "db/migration/V15__atomic_realtime_authorization.sql"
+          "db/migration/V15__atomic_realtime_authorization.sql",
+          "db/migration/V16__atomic_schedule_import_authorization.sql",
+          "db/migration/V20__canonical_schedule_retention_age.sql",
+          "db/migration/V21__backfill_canonical_schedule_retention_age.sql"
         )
       )
       requireEntries(domainJar, Set("toolycity/domain/ProviderMetadata.class"))
@@ -160,6 +184,20 @@ lazy val root = (project in file("."))
         persistenceJar,
         Set("toolycity/persistence/JdbcTransactionRunner.class")
       )
+      requireEntries(
+        gtfsJar,
+        Set("toolycity/gtfs/GtfsLimits.class")
+      )
+      val realtimeFeedMessageClass =
+        "com/google/transit/realtime/GtfsRealtime$FeedMessage.class"
+      val realtimeFeedMessageCopies = runtimeEntries.count { case (jar, _) =>
+        containsEntry(jar, realtimeFeedMessageClass)
+      }
+      if (realtimeFeedMessageCopies != 1) {
+        sys.error(
+          s"Runtime distribution must contain $realtimeFeedMessageClass exactly once (found $realtimeFeedMessageCopies)"
+        )
+      }
       val runtimeLibraries = output / "lib"
 
       IO.delete(output)

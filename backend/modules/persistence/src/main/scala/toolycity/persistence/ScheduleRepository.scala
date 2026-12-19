@@ -3,6 +3,7 @@ package toolycity.persistence
 import cats.effect.IO
 import java.sql.{Connection, PreparedStatement, ResultSet, Types}
 import java.time.{DayOfWeek, Instant, LocalDate, ZoneId, ZoneOffset}
+import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 import toolycity.domain.*
 
@@ -59,6 +60,14 @@ final class ScheduleRepository private (
 
   def findVersion(id: ScheduleVersionId): IO[Option[ScheduleVersion]] =
     transactions.transaction(connection => findVersion(connection, id))
+
+  def findVersion(
+      id: ScheduleVersionId,
+      timeout: FiniteDuration
+  ): IO[Option[ScheduleVersion]] =
+    transactions.readTransaction(timeout)(connection =>
+      findVersion(connection, id)
+    )
 
   def findVersion(
       connection: Connection,
@@ -307,13 +316,19 @@ final class ScheduleRepository private (
     execute(
       connection,
       """INSERT INTO toolycity.schedule_stop_area
-        |  (provider_id, dataset_id, version_id, stop_area_id, name, latitude, longitude)
-        |VALUES (?, ?, ?, ?, ?, ?, ?)""".stripMargin
+        |  (provider_id, dataset_id, version_id, stop_area_id, name, latitude, longitude,
+        |   wheelchair_boarding, wheelchair_boarding_code)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
     ) { statement =>
       bindVersion(statement, versionId)
       statement.setString(4, stopArea.id.value)
       setOptionalString(statement, 5, stopArea.name)
       setPosition(statement, 6, 7, stopArea.position)
+      val (boarding, code) = stopArea.wheelchairBoarding
+        .map(encodeAccessibility)
+        .getOrElse((None, None))
+      setOptionalString(statement, 8, boarding)
+      setOptionalString(statement, 9, code)
     }
 
   def findStopArea(
@@ -332,13 +347,21 @@ final class ScheduleRepository private (
     requireNamespace(versionId.datasetId, id.namespace)
     query(
       connection,
-      """SELECT name, latitude, longitude FROM toolycity.schedule_stop_area_readable
+      """SELECT name, latitude, longitude, wheelchair_boarding, wheelchair_boarding_code
+        |FROM toolycity.schedule_stop_area_readable
         |WHERE provider_id = ? AND dataset_id = ? AND version_id = ? AND stop_area_id = ?""".stripMargin
     ) { statement =>
       bindVersion(statement, versionId)
       statement.setString(4, id.value)
     } { result =>
-      valid(StopArea.from(id, optional(result, 1), readPosition(result, 2, 3)))
+      valid(
+        StopArea.from(
+          id,
+          optional(result, 1),
+          readPosition(result, 2, 3),
+          decodeAccessibility(optional(result, 4), optional(result, 5))
+        )
+      )
     }.headOption
 
   private[persistence] def putStop(
@@ -553,6 +576,15 @@ final class ScheduleRepository private (
   ): IO[Option[ServiceCalendar]] = transactions.transaction(connection =>
     findCalendar(connection, versionId, serviceId)
   )
+
+  def findCalendar(
+      versionId: ScheduleVersionId,
+      serviceId: ServiceId,
+      timeout: FiniteDuration
+  ): IO[Option[ServiceCalendar]] =
+    transactions.readTransaction(timeout)(connection =>
+      findCalendar(connection, versionId, serviceId)
+    )
 
   def findCalendar(
       connection: Connection,
@@ -810,6 +842,15 @@ final class ScheduleRepository private (
 
   def findTrip(versionId: ScheduleVersionId, id: TripId): IO[Option[Trip]] =
     transactions.transaction(connection => findTrip(connection, versionId, id))
+
+  def findTrip(
+      versionId: ScheduleVersionId,
+      id: TripId,
+      timeout: FiniteDuration
+  ): IO[Option[Trip]] =
+    transactions.readTransaction(timeout)(connection =>
+      findTrip(connection, versionId, id)
+    )
 
   def findTrip(
       connection: Connection,
@@ -1257,10 +1298,14 @@ final class ScheduleRepository private (
     Using.Manager { use =>
       val statement = use(connection.prepareStatement(sql))
       bind(statement)
-      val result = use(statement.executeQuery())
-      val values = Vector.newBuilder[A]
-      while result.next() do values += read(result)
-      values.result()
+      JdbcTransactionRunner.applyReadDeadline(connection)
+      JdbcTransactionRunner.registerReadStatement(statement)
+      try
+        val result = use(statement.executeQuery())
+        val values = Vector.newBuilder[A]
+        while result.next() do values += read(result)
+        values.result()
+      finally JdbcTransactionRunner.clearReadStatement(statement)
     }.get
 
   private def valid[A](result: Either[DomainError, A]): A =

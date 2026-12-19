@@ -692,6 +692,8 @@ final class AuthorizedSourceScope private[domain] (
 ):
   def providerId: ProviderId = metadata.providerId
   def feedId: FeedId = feed.id
+  def datasetTimeZone: Option[ZoneId] =
+    metadata.datasets.find(_.id == datasetId).flatMap(_.timeZone)
   private[domain] def updateSemantics: FeedUpdateSemantics =
     feed.updateSemantics
 
@@ -736,10 +738,6 @@ final class AuthorizedSourceScope private[domain] (
   private[domain] def authorizesVehicle(id: VehicleId): Boolean =
     !IdentifierValidation.isNull(id) &&
       authorizes(id.namespace, SourceReferenceRole.Vehicle)
-
-  private[domain] def authorizesStop(id: StopId): Boolean =
-    !IdentifierValidation.isNull(id) &&
-      authorizes(id.namespace, SourceReferenceRole.Stop)
 
   private[domain] def covers(network: NetworkId): Boolean =
     !IdentifierValidation

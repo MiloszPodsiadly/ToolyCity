@@ -3,9 +3,12 @@ package toolycity
 import cats.effect.{IO, Outcome, Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 import java.io.{DataOutputStream, OutputStream}
 import java.security.MessageDigest
 import java.time.{DayOfWeek, LocalDate}
+import java.util.Arrays
 import java.util.UUID
 import scala.concurrent.duration.*
 import toolycity.domain.*
@@ -13,6 +16,7 @@ import toolycity.persistence.*
 import toolycity.provider.{
   ProviderError,
   ScheduleAcquisition,
+  ScheduleChunk,
   ScheduleRecord,
   ScheduleRequest
 }
@@ -29,7 +33,9 @@ final case class ScheduleImportLimits(
     maxElapsed: FiniteDuration = 30.minutes,
     maxConcurrentAttempts: Int = 2,
     materializationPageRows: Int = 1000,
-    allowEmptySource: Boolean = false
+    allowEmptySource: Boolean = false,
+    maxCompletedReuseReceiptsPerDataset: Int =
+      ScheduleImportLimits.MaximumCompletedReuseReceiptsPerDataset
 ):
   def validate: Either[String, Unit] =
     if maxRecordsPerBatch <= 0 || maxChildrenPerRecord < 0 ||
@@ -42,12 +48,19 @@ final case class ScheduleImportLimits(
       maxRecordsPerBatch.toLong > maxTotalRecords ||
       maxSqlRowsPerBatch.toLong > maxTotalSqlRows ||
       maxBytesPerBatch > maxTotalBytes ||
-      maxTotalSqlRows > Long.MaxValue / 2L ||
-      maxTotalBytes > Long.MaxValue / 2L ||
-      maxElapsed <= Duration.Zero || maxConcurrentAttempts <= 0 ||
-      materializationPageRows <= 0
+      maxCompletedReuseReceiptsPerDataset <= 0 ||
+      maxCompletedReuseReceiptsPerDataset >
+        ScheduleImportLimits.MaximumCompletedReuseReceiptsPerDataset ||
+        maxTotalSqlRows > Long.MaxValue / 2L ||
+        maxTotalBytes > Long.MaxValue / 2L ||
+        maxElapsed <= Duration.Zero || maxConcurrentAttempts <= 0 ||
+        materializationPageRows <= 0
     then Left("schedule import limits must be finite and positive")
     else Right(())
+
+object ScheduleImportLimits:
+  val MaximumCompletedReuseReceiptsPerDataset =
+    ScheduleImportRepository.MaximumCompletedReuseReceiptsPerDataset
 
 trait ScheduleStorageAdmission:
   /** reserve must reject pressure before the caller writes the attempt row. */
@@ -58,6 +71,15 @@ trait ScheduleStorageAdmission:
       maxBytes: Long
   ): IO[ScheduleStorageReservation]
 
+  /** Reserves additional storage while retaining ownership by the attempt. */
+  def reserveForAttempt(
+      attemptId: UUID,
+      datasetId: DatasetId,
+      maxRows: Long,
+      maxBytes: Long
+  ): IO[ScheduleStorageReservation] =
+    reserve(attemptId, datasetId, maxRows, maxBytes)
+
 trait ScheduleStorageReservation:
   def reservationId: UUID
   def fenceEpoch: Long
@@ -65,9 +87,7 @@ trait ScheduleStorageReservation:
   def commit(actualRows: Long, approximateBytes: Long): IO[Unit]
   def release: IO[Unit]
 
-/** Provider-independent orchestration. Production callers must supply the
-  * storage admission implementation; this service is intentionally not wired
-  * into Main until the durable reservation from prompt 09 is available.
+/** Provider-independent schedule import orchestration with storage admission.
   */
 final class ScheduleImportService private (
     repository: ScheduleImportRepository,
@@ -101,11 +121,265 @@ final class ScheduleImportService private (
         }
     }
 
+  private def trackImport(
+      operation: IO[ScheduleVersionId]
+  ): IO[ScheduleVersionId] =
+    IO.monotonic.flatMap { started =>
+      operation.guaranteeCase { outcome =>
+        IO.monotonic.flatMap { finished =>
+          val result = outcome match
+            case Outcome.Succeeded(_) => TelemetryOutcome.Success
+            case Outcome.Errored(_)   => TelemetryOutcome.Failure
+            case Outcome.Canceled()   => TelemetryOutcome.Canceled
+          IO.delay {
+            if result != TelemetryOutcome.Success then
+              telemetry.importPhase(ScheduleImportMetricPhase.Failed)
+            telemetry.importCompleted(
+              result,
+              math.max(0L, (finished - started).toNanos)
+            )
+          }
+        }
+      }
+    }
+
+  private[toolycity] def contentIdentityFor(
+      request: ScheduleRequest,
+      version: ScheduleVersion,
+      chunks: Stream[IO, Either[ProviderError, ScheduleChunk]],
+      maxIdentityStateBytes: Long
+  ): IO[Array[Byte]] =
+    if request == null || version == null || chunks == null ||
+      maxIdentityStateBytes <= 0L ||
+      version.datasetId != request.datasetId
+    then
+      IO.raiseError(
+        ScheduleImportFailure(
+          "invalid_schedule",
+          "schedule content identity input is incomplete"
+        )
+      )
+    else
+      limits.validate match
+        case Left(message) =>
+          IO.raiseError(ScheduleImportFailure("limit_exceeded", message))
+        case Right(_) =>
+          val unique = scala.collection.mutable.HashMap
+            .empty[(String, String), Array[Byte]]
+          var retainedBytes = 0L
+          var totalRecords = 0L
+          var totalRows = 0L
+          var totalBytes = 0L
+          val records = chunks
+            .evalMap {
+              case Left(_) =>
+                IO.raiseError[Vector[ScheduleRecord]](
+                  ScheduleImportFailure(
+                    "provider_error",
+                    "GTFS schedule parsing failed during content verification"
+                  )
+                )
+              case Right(chunk) => IO.pure(chunk.records)
+            }
+            .flatMap(Stream.emits)
+          val consume = records
+            .evalMap { record =>
+              IO.blocking(toPersistedRecord(record))
+                .flatMap(IO.fromEither)
+                .flatMap { persisted =>
+                  IO.delay {
+                    totalRecords = Math.addExact(totalRecords, 1L)
+                    if totalRecords > limits.maxTotalRecords then
+                      throw ScheduleImportFailure(
+                        "limit_exceeded",
+                        "schedule import exceeds its configured total record limit"
+                      )
+                    val key = persisted.kind -> persisted.sourceId
+                    val isNew = unique.get(key) match
+                      case Some(previous)
+                          if !MessageDigest.isEqual(
+                            previous,
+                            persisted.identity
+                          ) =>
+                        throw ScheduleImportFailure(
+                          "content_conflict",
+                          "schedule contains conflicting duplicate records"
+                        )
+                      case Some(_) => false
+                      case None    =>
+                        val keyBytes =
+                          persisted.kind
+                            .getBytes(StandardCharsets.UTF_8)
+                            .length
+                            .toLong +
+                            persisted.sourceId
+                              .getBytes(StandardCharsets.UTF_8)
+                              .length
+                              .toLong
+                        val nextRetained = Math.addExact(
+                          retainedBytes,
+                          Math.addExact(192L + 32L, keyBytes)
+                        )
+                        if nextRetained > maxIdentityStateBytes then
+                          throw ScheduleImportFailure(
+                            "limit_exceeded",
+                            "schedule identity state exceeds its configured limit"
+                          )
+                        unique.put(key, persisted.identity)
+                        retainedBytes = nextRetained
+                        true
+                    if isNew then
+                      totalRows =
+                        Math.addExact(totalRows, persisted.sqlRows.toLong)
+                      totalBytes =
+                        Math.addExact(totalBytes, persisted.approximateBytes)
+                      if totalRows > limits.maxTotalSqlRows ||
+                        totalBytes > limits.maxTotalBytes
+                      then
+                        throw ScheduleImportFailure(
+                          "limit_exceeded",
+                          "schedule import exceeds its configured total content limit"
+                        )
+                  }
+                }
+            }
+            .compile
+            .drain
+          consume *> IO.blocking {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val metadata = Vector(
+              Some(request.providerId.value),
+              Some(request.datasetId.value),
+              version.sourceVersionLabel,
+              version.effectivePeriod.map(_.start.toString),
+              version.effectivePeriod.map(_.end.toString),
+              version.timeZone.map(_.getId)
+            )
+            metadata.foreach(value =>
+              updateContentIdentity(digest, value.getOrElse(""))
+            )
+            val ordered = unique.iterator.toVector.sortWith {
+              case (
+                    ((leftKind, leftId), _),
+                    ((rightKind, rightId), _)
+                  ) =>
+                val kindOrder = compareUtf8(leftKind, rightKind)
+                if kindOrder != 0 then kindOrder < 0
+                else compareUtf8(leftId, rightId) < 0
+            }
+            ordered.foreach { case ((kind, sourceId), identity) =>
+              updateContentIdentity(digest, kind)
+              updateContentIdentity(digest, sourceId)
+              digest.update(identity)
+            }
+            digest.digest()
+          }
+
+  def importContentAddressedSchedule(
+      attemptId: UUID,
+      request: ScheduleRequest,
+      version: ScheduleVersion,
+      acquisition: Resource[IO, Either[ProviderError, ScheduleAcquisition[IO]]],
+      archiveFingerprint: String,
+      normalizedContentIdentity: Array[Byte]
+  ): IO[ScheduleVersionId] =
+    if request == null || version == null || acquisition == null ||
+      archiveFingerprint == null || normalizedContentIdentity == null ||
+      normalizedContentIdentity.length != 32 ||
+      !GtfsArchiveIdentity.matches(request, version.id, archiveFingerprint)
+    then
+      IO.raiseError(
+        ScheduleImportFailure(
+          "invalid_schedule",
+          "content-addressed schedule identity is inconsistent"
+        )
+      )
+    else
+      val owner = ScheduleImportOwner(
+        request.providerId,
+        request.datasetId,
+        request.feedId,
+        request.purpose
+      )
+      trackImport(
+        repository
+          .importContentAddressedLocks(
+            attemptId,
+            owner,
+            normalizedContentIdentity
+          )
+          .use {
+            case false => IO.raiseError(new ScheduleImportInProgress)
+            case true  =>
+              repository
+                .completedSourceVersion(
+                  attemptId,
+                  owner,
+                  version,
+                  normalizedContentIdentity,
+                  limits.maxCompletedReuseReceiptsPerDataset
+                )
+                .flatMap {
+                  case Some(reuse) if !reuse.receiptRequired =>
+                    IO.pure(reuse.versionId)
+                  case Some(reuse) =>
+                    Resource
+                      .make(
+                        admission.reserveForAttempt(
+                          attemptId,
+                          request.datasetId,
+                          1L,
+                          8192L
+                        )
+                      )(_.release)
+                      .use { reservation =>
+                        repository
+                          .recordCompletedSourceVersionReceipt(
+                            attemptId,
+                            owner,
+                            version,
+                            normalizedContentIdentity,
+                            reuse.versionId,
+                            reservation.reservationId,
+                            reservation.fenceEpoch,
+                            limits.maxCompletedReuseReceiptsPerDataset
+                          )
+                          .flatMap {
+                            case Some(result) if result.created =>
+                              reservation.commit(0L, 0L).as(result.versionId)
+                            case Some(result) =>
+                              reservation.release.as(result.versionId)
+                            case None =>
+                              reservation.release *> runImportSchedule(
+                                attemptId,
+                                request,
+                                version,
+                                acquisition,
+                                Some(normalizedContentIdentity),
+                                contentAddressedLocksHeld = true
+                              )
+                          }
+                      }
+                  case None =>
+                    runImportSchedule(
+                      attemptId,
+                      request,
+                      version,
+                      acquisition,
+                      Some(normalizedContentIdentity),
+                      contentAddressedLocksHeld = true
+                    )
+                }
+          }
+      )
+
   private def runImportSchedule(
       attemptId: UUID,
       request: ScheduleRequest,
       version: ScheduleVersion,
-      acquisition: Resource[IO, Either[ProviderError, ScheduleAcquisition[IO]]]
+      acquisition: Resource[IO, Either[ProviderError, ScheduleAcquisition[IO]]],
+      expectedContentIdentity: Option[Array[Byte]] = None,
+      contentAddressedLocksHeld: Boolean = false
   ): IO[ScheduleVersionId] =
     if attemptId == null || request == null || version == null || acquisition == null
     then
@@ -148,8 +422,10 @@ final class ScheduleImportService private (
             ),
             8192L
           )
-          repository
-            .importOwnerLock(attemptId)
+          val ownerLock =
+            if contentAddressedLocksHeld then Resource.pure[IO, Boolean](true)
+            else repository.importOwnerLock(attemptId)
+          ownerLock
             .flatMap {
               case true =>
                 Resource.make(
@@ -222,7 +498,9 @@ final class ScheduleImportService private (
                             checkDeadline(started) *> reservation.beforeBatch(
                               0L,
                               0L
-                            )
+                            ),
+                            expectedContentIdentity,
+                            limits.maxCompletedReuseReceiptsPerDataset
                           )
                           .flatMap(
                             _.liftTo[IO](
@@ -255,7 +533,9 @@ final class ScheduleImportService private (
                             checkDeadline(started) *> reservation.beforeBatch(
                               0L,
                               0L
-                            )
+                            ),
+                            expectedContentIdentity,
+                            limits.maxCompletedReuseReceiptsPerDataset
                           )
                           .flatMap(
                             _.liftTo[IO](
@@ -321,6 +601,55 @@ final class ScheduleImportService private (
         )
       )
     else repository.activeVersion(datasetId, serviceDate)
+
+  def versionSelections(
+      datasetId: DatasetId,
+      tripReferences: Vector[(LocalDate, TripId)],
+      sourceVersionLabel: Option[String]
+  ): IO[Map[(LocalDate, TripId), ScheduleVersionSelection]] =
+    if datasetId == null || tripReferences == null || sourceVersionLabel == null ||
+      tripReferences.exists(reference =>
+        reference == null || reference._1 == null
+      ) || sourceVersionLabel.exists(_.isEmpty)
+    then
+      IO.raiseError(
+        ScheduleImportFailure(
+          "invalid_schedule",
+          "schedule version selection input is invalid"
+        )
+      )
+    else
+      repository.versionSelections(
+        datasetId,
+        tripReferences,
+        sourceVersionLabel
+      )
+
+  def versionSelections(
+      datasetId: DatasetId,
+      tripReferences: Vector[(LocalDate, TripId)],
+      sourceVersionLabel: Option[String],
+      timeout: FiniteDuration
+  ): IO[Map[(LocalDate, TripId), ScheduleVersionSelection]] =
+    if datasetId == null || tripReferences == null || sourceVersionLabel == null ||
+      timeout == null || timeout <= Duration.Zero ||
+      tripReferences.exists(reference =>
+        reference == null || reference._1 == null
+      ) || sourceVersionLabel.exists(_.isEmpty)
+    then
+      IO.raiseError(
+        ScheduleImportFailure(
+          "invalid_schedule",
+          "schedule version selection input is invalid"
+        )
+      )
+    else
+      repository.versionSelections(
+        datasetId,
+        tripReferences,
+        sourceVersionLabel,
+        timeout
+      )
 
   private def consume(
       resource: Resource[IO, Either[ProviderError, ScheduleAcquisition[IO]]],
@@ -492,6 +821,20 @@ final class ScheduleImportService private (
       case ScheduleImportPhase.Failed => ScheduleImportMetricPhase.Failed
     IO.delay(telemetry.importPhase(metric))
 
+  private def updateContentIdentity(
+      digest: MessageDigest,
+      value: String
+  ): Unit =
+    val bytes = value.getBytes(StandardCharsets.UTF_8)
+    digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array())
+    digest.update(bytes)
+
+  private def compareUtf8(left: String, right: String): Int =
+    Arrays.compareUnsigned(
+      left.getBytes(StandardCharsets.UTF_8),
+      right.getBytes(StandardCharsets.UTF_8)
+    )
+
   private def sameVersion(
       left: ScheduleVersion,
       right: ScheduleVersion
@@ -563,7 +906,7 @@ final class ScheduleImportService private (
               ScheduleImportEntity.StopAreaValue(value),
               0,
               2,
-              9
+              11
             )
           case ScheduleRecord.StopValue(value) =>
             (
@@ -768,6 +1111,20 @@ private object CanonicalScheduleRecord:
         string(data, value.id.value)
         optionalString(data, value.name)
         optionalPosition(data, value.position)
+        value.wheelchairBoarding.foreach {
+          case AccessibilityStatus.Unknown => ()
+          case status                      =>
+            data.writeUTF("stop_area_wheelchair_boarding_v1")
+            string(
+              data,
+              status match
+                case AccessibilityStatus.Accessible          => "accessible"
+                case AccessibilityStatus.NotAccessible       => "not_accessible"
+                case AccessibilityStatus.InheritedFromParent => "inherited"
+                case AccessibilityStatus.Unknown             => "unknown"
+                case AccessibilityStatus.Other(code)         => s"other:$code"
+            )
+        }
       case ScheduleImportEntity.StopValue(value) =>
         data.writeUTF("stop")
         string(data, value.id.value)

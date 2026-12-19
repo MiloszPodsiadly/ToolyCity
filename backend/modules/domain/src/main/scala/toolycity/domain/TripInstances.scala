@@ -245,6 +245,7 @@ enum TripResolutionReason:
   case MissingScheduleEvidence
   case InsufficientIdentity
   case MultipleMatchingTrips
+  case MultipleMatchingVersions
   case ConflictingHints
   case RelationshipRequiresResolution
 

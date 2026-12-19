@@ -57,6 +57,30 @@ class StorageMeasurementTests(unittest.TestCase):
         self.assertEqual(invalid["completeness"], "invalid")
         self.assertIsNone(invalid["observed_allocated_bytes"])
 
+    def test_explicit_identity_reconciliation_requires_complete_evidence(self):
+        expected = ("postgres_volume",)
+        common = dict(
+            database_incarnation_id="00000000-0000-4000-8000-000000000001",
+            persistent_inventory="1" * 64,
+            covered_growth_watermark=25,
+            legacy_identity_reconciliation=True,
+        )
+        complete = storage_usage.measurement(
+            {expected[0]: lambda: 10}, expected,
+            "custom-project", "0" * 64, [], **common,
+        )
+        self.assertEqual(complete["completeness"], "complete")
+        self.assertTrue(complete["legacy_identity_reconciliation"])
+
+        partial = storage_usage.measurement(
+            {expected[0]: lambda: 10}, expected,
+            "custom-project", "0" * 64,
+            ["another expected source was unavailable"],
+            **common,
+        )
+        self.assertEqual(partial["completeness"], "partial")
+        self.assertNotIn("legacy_identity_reconciliation", partial)
+
     def test_unavailable_inventory_downgrades_complete_physical_sources(self):
         expected = ("postgres_volume",)
         result = storage_usage.measurement(

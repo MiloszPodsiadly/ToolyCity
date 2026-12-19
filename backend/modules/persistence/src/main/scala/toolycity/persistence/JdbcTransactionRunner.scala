@@ -3,9 +3,11 @@ package toolycity.persistence
 import cats.effect.{IO, Outcome, Resource}
 import cats.effect.std.Semaphore
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
-import java.sql.{Connection, SQLException}
+import java.sql.{Connection, SQLException, Statement}
 import javax.sql.DataSource
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.ForkJoinPool
+import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
@@ -64,64 +66,83 @@ final class JdbcTransactionRunner private (
     telemetry: PersistenceTelemetry
 ):
   def advisoryLock(key: String): Resource[IO, Boolean] =
-    Resource
-      .makeFull[IO, Unit] { poll =>
-        poll {
-          lockPermits.acquire.timeoutTo(
-            JdbcTransactionRunner.AdvisoryLockWait,
-            IO.raiseError(new AdvisoryLockCapacityExceeded)
-          )
-        }.void
-      }(_ => lockPermits.release)
-      .flatMap(_ =>
-        Resource.make(
-          IO.blocking(acquireAdvisorySession(key))
-            .flatTap(_ =>
-              IO.delay {
-                val active = sessionLockConnections.incrementAndGet()
+    advisoryLocks(Vector(key))
+
+  def advisoryLocks(keys: Vector[String]): Resource[IO, Boolean] =
+    if keys == null || keys.isEmpty || keys.size > 2 || keys.exists(key =>
+        key == null || key.isEmpty
+      )
+    then
+      Resource.eval(
+        IO.raiseError(new IllegalArgumentException("invalid advisory lock set"))
+      )
+    else
+      val orderedKeys = keys.distinct.sorted
+      Resource
+        .makeFull[IO, Unit] { poll =>
+          poll {
+            lockPermits.acquire.timeoutTo(
+              JdbcTransactionRunner.AdvisoryLockWait,
+              IO.raiseError(new AdvisoryLockCapacityExceeded)
+            )
+          }.void
+        }(_ => lockPermits.release)
+        .flatMap(_ =>
+          Resource.make(
+            IO.blocking(acquireAdvisorySession(orderedKeys))
+              .flatTap(_ =>
+                IO.delay {
+                  val active = sessionLockConnections.incrementAndGet()
+                  recordTelemetry(
+                    telemetry.sessionLockSnapshot(
+                      active,
+                      JdbcTransactionRunner.AdvisoryLockConnections
+                    )
+                  )
+                }
+              )
+          ) { case (connection, acquiredKeys, _) =>
+            IO.blocking(releaseAdvisorySession(connection, acquiredKeys))
+              .guarantee(IO.delay {
+                val active = sessionLockConnections.decrementAndGet()
                 recordTelemetry(
                   telemetry.sessionLockSnapshot(
                     active,
                     JdbcTransactionRunner.AdvisoryLockConnections
                   )
                 )
-              }
-            )
-        ) { case (connection, acquired) =>
-          IO.blocking(releaseAdvisorySession(connection, key, acquired))
-            .guarantee(IO.delay {
-              val active = sessionLockConnections.decrementAndGet()
-              recordTelemetry(
-                telemetry.sessionLockSnapshot(
-                  active,
-                  JdbcTransactionRunner.AdvisoryLockConnections
-                )
-              )
-            })
-        }
-      )
-      .map(_._2)
+              })
+          }
+        )
+        .map(_._3)
 
   private val sessionLockConnections = new AtomicInteger(0)
 
   private def acquireAdvisorySession(
-      key: String
-  ): (Connection, Boolean) =
+      keys: Vector[String]
+  ): (Connection, Vector[String], Boolean) =
     val connection = lockDataSource.getConnection()
     try
       val statement = connection.prepareStatement(
         "SELECT pg_try_advisory_lock(hashtextextended(?, 0))"
       )
       try
-        statement.setString(1, key)
-        val result = statement.executeQuery()
-        try
-          if !result.next() then
-            throw new IllegalStateException(
-              "database advisory lock returned no result"
-            )
-          (connection, result.getBoolean(1))
-        finally result.close()
+        val acquired = Vector.newBuilder[String]
+        var index = 0
+        var complete = true
+        while index < keys.size && complete do
+          statement.setString(1, keys(index))
+          val result = statement.executeQuery()
+          try
+            if !result.next() then
+              throw new IllegalStateException(
+                "database advisory lock returned no result"
+              )
+            complete = result.getBoolean(1)
+            if complete then acquired += keys(index)
+          finally result.close()
+          index += 1
+        (connection, acquired.result(), complete)
       finally statement.close()
     catch
       case error =>
@@ -131,26 +152,35 @@ final class JdbcTransactionRunner private (
 
   private def releaseAdvisorySession(
       connection: Connection,
-      key: String,
-      acquired: Boolean
+      acquiredKeys: Vector[String]
   ): Unit =
     var failure: Throwable = null
-    if acquired then
+    if acquiredKeys.nonEmpty then
       try
         val statement = connection.prepareStatement(
           "SELECT pg_advisory_unlock(hashtextextended(?, 0))"
         )
         try
-          statement.setString(1, key)
-          val result = statement.executeQuery()
-          try
-            if !result.next() || !result.getBoolean(1) then
-              throw new IllegalStateException(
-                "database advisory lock could not be released"
-              )
-          finally result.close()
+          acquiredKeys.reverse.foreach { key =>
+            try
+              statement.setString(1, key)
+              val result = statement.executeQuery()
+              try
+                if !result.next() || !result.getBoolean(1) then
+                  throw new IllegalStateException(
+                    "database advisory lock could not be released"
+                  )
+              finally result.close()
+            catch
+              case error =>
+                if failure == null then failure = error
+                else failure.addSuppressed(error)
+          }
         finally statement.close()
-      catch case error => failure = error
+      catch
+        case error =>
+          if failure == null then failure = error
+          else failure.addSuppressed(error)
     try connection.close()
     catch
       case closeError =>
@@ -191,6 +221,61 @@ final class JdbcTransactionRunner private (
         }
       }
     }
+
+  /** Runs bounded, read-only evidence work without changing write transactions.
+    */
+  def readTransaction[A](
+      timeout: FiniteDuration
+  )(work: Connection => A): IO[A] =
+    if timeout <= Duration.Zero || work == null then
+      IO.raiseError(JdbcTransactionRunner.readDeadlineExceeded())
+    else
+      IO.monotonic.flatMap { started =>
+        val checkout = IO
+          .interruptibleMany(pool.getConnection())
+          .timeoutTo(
+            timeout,
+            IO.raiseError(JdbcTransactionRunner.readDeadlineExceeded())
+          )
+        val operation = Resource
+          .makeFull[IO, Connection](poll =>
+            poll(checkout).flatTap(_ => IO.delay(recordPoolSnapshot()))
+          )(connection =>
+            IO.blocking(connection.close())
+              .guarantee(IO.delay(recordPoolSnapshot()))
+          )
+          .use { connection =>
+            IO.monotonic.flatMap { now =>
+              val remaining = timeout - (now - started)
+              if remaining <= Duration.Zero then
+                IO.raiseError(JdbcTransactionRunner.readDeadlineExceeded())
+              else
+                val context = new JdbcTransactionRunner.ReadOperationContext
+                IO.interruptibleMany(
+                  runReadTransaction(connection, remaining, context, work)
+                ).onCancel(
+                  IO.blocking(context.cancel()).handleError(_ => ())
+                )
+            }
+          }
+        operation.guaranteeCase { outcome =>
+          IO.monotonic.flatMap { finished =>
+            val result = outcome match
+              case Outcome.Succeeded(_) => TelemetryOutcome.Success
+              case Outcome.Errored(_)   => TelemetryOutcome.Failure
+              case Outcome.Canceled()   => TelemetryOutcome.Canceled
+            IO.delay {
+              recordPoolSnapshot()
+              recordTelemetry(
+                telemetry.transactionCompleted(
+                  result,
+                  math.max(0L, (finished - started).toNanos)
+                )
+              )
+            }
+          }
+        }
+      }
 
   private def recordPoolSnapshot(): Unit =
     val bean = pool.getHikariPoolMXBean
@@ -248,6 +333,83 @@ final class JdbcTransactionRunner private (
             case failure => restorationErrors.foreach(failure.addSuppressed)
       }
 
+  private def runReadTransaction[A](
+      connection: Connection,
+      timeout: FiniteDuration,
+      context: JdbcTransactionRunner.ReadOperationContext,
+      work: Connection => A
+  ): A =
+    var originalState: Option[ReadConnectionState] = None
+    var transactionStarted = false
+    var primaryFailure: Throwable = null
+    var deadlineNanos = 0L
+
+    try
+      val state = ReadConnectionState(
+        autoCommit = connection.getAutoCommit,
+        readOnly = connection.isReadOnly,
+        isolation = connection.getTransactionIsolation,
+        networkTimeoutMillis = connection.getNetworkTimeout
+      )
+      originalState = Some(state)
+      connection.setNetworkTimeout(
+        ForkJoinPool.commonPool(),
+        JdbcTransactionRunner.networkTimeoutMillis(timeout)
+      )
+      connection.setAutoCommit(false)
+      transactionStarted = true
+      deadlineNanos = System.nanoTime() + timeout.toNanos
+      JdbcTransactionRunner.withReadDeadline(deadlineNanos, context) {
+        JdbcTransactionRunner.applyReadDeadline(connection)
+        val result = work(connection)
+        JdbcTransactionRunner.ensureReadDeadline()
+        connection.commit()
+        result
+      }
+    catch
+      case error =>
+        val mapped = PersistenceError.from(error)
+        if transactionStarted then
+          try connection.rollback()
+          catch
+            case rollbackError =>
+              mapped.addSuppressed(rollbackError)
+              pool.evictConnection(connection)
+        primaryFailure = mapped
+        throw mapped
+    finally
+      originalState.foreach { state =>
+        val restorationErrors = restoreReadState(connection, state)
+        if restorationErrors.nonEmpty then
+          pool.evictConnection(connection)
+          primaryFailure match
+            case null =>
+              val mapped = PersistenceError.from(restorationErrors.head)
+              restorationErrors.tail.foreach(mapped.addSuppressed)
+              throw mapped
+            case failure => restorationErrors.foreach(failure.addSuppressed)
+      }
+
+  private def restoreReadState(
+      connection: Connection,
+      state: ReadConnectionState
+  ): List[Throwable] =
+    val errors = List.newBuilder[Throwable]
+    def restore(action: => Unit): Unit =
+      try action
+      catch case error => errors += error
+
+    restore(connection.setTransactionIsolation(state.isolation))
+    restore(connection.setReadOnly(state.readOnly))
+    restore(connection.setAutoCommit(state.autoCommit))
+    restore(
+      connection.setNetworkTimeout(
+        ForkJoinPool.commonPool(),
+        state.networkTimeoutMillis
+      )
+    )
+    errors.result()
+
   private def restoreState(
       connection: Connection,
       state: ConnectionState
@@ -268,9 +430,93 @@ private final case class ConnectionState(
     isolation: Int
 )
 
+private final case class ReadConnectionState(
+    autoCommit: Boolean,
+    readOnly: Boolean,
+    isolation: Int,
+    networkTimeoutMillis: Int
+)
+
 object JdbcTransactionRunner:
   private val AdvisoryLockConnections = 2
   private val AdvisoryLockWait = 5.seconds
+  private val activeReadDeadline = new ThreadLocal[java.lang.Long]
+  private val activeReadContext = new ThreadLocal[ReadOperationContext]
+
+  private[persistence] final class ReadOperationContext:
+    private val activeStatement = new AtomicReference[Statement](null)
+
+    private[persistence] def register(statement: Statement): Unit =
+      activeStatement.set(statement)
+
+    private[persistence] def clear(statement: Statement): Unit =
+      activeStatement.compareAndSet(statement, null)
+
+    private[persistence] def cancel(): Unit =
+      Option(activeStatement.get()).foreach(_.cancel())
+
+  private[persistence] def withReadDeadline[A](
+      deadlineNanos: Long,
+      context: ReadOperationContext
+  )(operation: => A): A =
+    val previous = activeReadDeadline.get()
+    val previousContext = activeReadContext.get()
+    activeReadDeadline.set(deadlineNanos)
+    activeReadContext.set(context)
+    try operation
+    finally
+      if previous == null then activeReadDeadline.remove()
+      else activeReadDeadline.set(previous)
+      if previousContext == null then activeReadContext.remove()
+      else activeReadContext.set(previousContext)
+
+  private[persistence] def registerReadStatement(statement: Statement): Unit =
+    Option(activeReadContext.get()).foreach(_.register(statement))
+
+  private[persistence] def clearReadStatement(statement: Statement): Unit =
+    Option(activeReadContext.get()).foreach(_.clear(statement))
+
+  private[persistence] def applyReadDeadline(connection: Connection): Unit =
+    Option(activeReadDeadline.get()).foreach { deadline =>
+      val remainingNanos = deadline.longValue() - System.nanoTime()
+      if remainingNanos <= 0L then throw readDeadlineExceeded()
+      val millis = math.max(1L, (remainingNanos + 999999L) / 1000000L)
+      val statement = connection.prepareStatement(
+        "SELECT set_config('statement_timeout', ?, true), set_config('lock_timeout', ?, true)"
+      )
+      registerReadStatement(statement)
+      try
+        statement.setString(1, s"${millis}ms")
+        statement.setString(2, s"${millis}ms")
+        val result = statement.executeQuery()
+        try
+          if !result.next() then
+            throw new SQLException(
+              "could not apply read deadline",
+              "57014"
+            )
+        finally result.close()
+      finally
+        clearReadStatement(statement)
+        statement.close()
+    }
+
+  private[persistence] def ensureReadDeadline(): Unit =
+    Option(activeReadDeadline.get()).foreach { deadline =>
+      if System.nanoTime() >= deadline.longValue() then
+        throw readDeadlineExceeded()
+    }
+
+  private def readDeadlineExceeded(): PersistenceError =
+    PersistenceError
+      .from(
+        new SQLException("read deadline exceeded", "57014")
+      )
+      .asInstanceOf[PersistenceError]
+
+  private def networkTimeoutMillis(timeout: FiniteDuration): Int =
+    val millis = math.max(1L, (timeout.toNanos + 999999L) / 1000000L)
+    math.min(Int.MaxValue.toLong, millis + 1000L).toInt
 
   def resource(
       dataSource: DataSource,

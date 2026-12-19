@@ -44,6 +44,26 @@ final class StorageAdmissionController private (
         scheduleMaxBytes
       )
 
+  override def reserveForAttempt(
+      attemptId: UUID,
+      datasetId: toolycity.domain.DatasetId,
+      maxRows: Long,
+      maxBytes: Long
+  ): IO[ScheduleStorageReservation] =
+    if attemptId == null || datasetId == null then
+      IO.raiseError(rejected("schedule import reservation is invalid"))
+    else
+      reserveDurably(
+        UUID.randomUUID(),
+        "schedule_import",
+        attemptId.toString,
+        StorageGrowthKind.ScheduleImport,
+        maxRows,
+        maxBytes,
+        scheduleMaxRows,
+        scheduleMaxBytes
+      )
+
   override def reserve(
       reservationId: UUID,
       rows: Long,
@@ -391,6 +411,9 @@ final class StorageAdmissionController private (
       throw rejected(
         "storage measurement belongs to a different storage incarnation"
       )
+    // V12 gives existing databases a new incarnation id but cannot reconstruct
+    // their previous Compose mount inventory. Bind it only from an explicitly
+    // marked complete snapshot for this same project and database.
     val legacyIdentity = current._3.nonEmpty && current._5.isEmpty
     if legacyIdentity && !measurement.legacyIdentityReconciliation then
       throw rejected(

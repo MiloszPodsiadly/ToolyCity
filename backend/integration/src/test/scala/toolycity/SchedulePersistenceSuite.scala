@@ -214,7 +214,6 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
         )
       )
       val serviceId = right(ServiceId.from(namespace, "weekday"))
-      val legacyServiceId = right(ServiceId.from(namespace, "legacy-v1-only"))
       val christmas = right(ServiceDate.from(LocalDate.parse("2026-12-25")))
       val boxingDay = right(ServiceDate.from(LocalDate.parse("2026-12-26")))
       val weekly = right(
@@ -545,6 +544,7 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
             )
             storedArea <- db.schedules.findStopArea(v1, areaId)
             _ = assertEquals(storedArea.flatMap(_.position), Some(position))
+            _ = assertEquals(storedArea.flatMap(_.wheelchairBoarding), None)
             storedStop <- db.schedules.findStop(v1, stopId)
             _ = assertEquals(storedStop.flatMap(_.parentAreaId), Some(areaId))
             _ = assertEquals(

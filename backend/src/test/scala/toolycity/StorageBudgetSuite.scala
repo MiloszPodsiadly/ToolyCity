@@ -183,6 +183,34 @@ class StorageBudgetSuite extends ScalaCheckSuite:
     assert(StorageMeasurement.parse(measurement, now).isRight)
   }
 
+  test("explicit storage identity reconciliation is opt-in evidence") {
+    val now = Instant.now()
+    val ordinary = StorageMeasurement
+      .parse(withTimestamp(completeMeasurement(10L), now), now)
+      .toOption
+      .get
+    val explicit = completeMeasurement(10L).replace(
+      "\"covered_growth_watermark\":0,",
+      "\"covered_growth_watermark\":0,\"legacy_identity_reconciliation\":true,"
+    )
+    val reconciled = StorageMeasurement
+      .parse(withTimestamp(explicit, now), now)
+      .toOption
+      .get
+
+    assert(!ordinary.legacyIdentityReconciliation)
+    assert(reconciled.legacyIdentityReconciliation)
+    val withoutDatabaseIdentity = explicit.replace(
+      "\"database_incarnation_id\":",
+      "\"unknown_database_incarnation_id\":"
+    )
+    assert(
+      StorageMeasurement
+        .parse(withTimestamp(withoutDatabaseIdentity, now), now)
+        .isLeft
+    )
+  }
+
   property("partial classifications never claim a complete severity") {
     forAll(Gen.chooseNum(0L, Long.MaxValue)) { bytes =>
       val assessment = StorageBudget.initial.assess(partialMeasurement(bytes))
