@@ -12,6 +12,10 @@ final class RealtimeFeedScope private (
   def identityNamespace: SourceNamespace = sourceScope.identityNamespace
   def capability: TransitCapability = sourceScope.capability
   def purpose: AdmissionPurpose = sourceScope.purpose
+  def hasReferenceAuthority(
+      namespace: SourceNamespace,
+      role: SourceReferenceRole
+  ): Boolean = sourceScope.hasReferenceAuthority(namespace, role)
 
 object RealtimeFeedScope:
   def from(

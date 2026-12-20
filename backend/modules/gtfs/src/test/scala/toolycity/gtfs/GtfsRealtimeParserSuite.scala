@@ -1046,7 +1046,7 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
     }
   }
 
-  test("unauthorized schedule identifiers fail closed") {
+  test("unproven schedule identifiers remain unresolved feed candidates") {
     val tripUpdate = GtfsRealtime.TripUpdate
       .newBuilder()
       .setTrip(
@@ -1062,12 +1062,30 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
 
     GtfsRealtimeParser
       .parse(input(TransitCapability.TripUpdates, feed(entity), roles))
-      .map(result =>
+      .map { result =>
+        val snapshot = unwrap(result)
+          .asInstanceOf[GtfsRealtimeSnapshot.TripUpdates]
+          .value
+        val records = snapshot.result
+          .asInstanceOf[AdmittedFeedSnapshotResult.Records[TripUpdate]]
+        val update = records.upserts.head.value
+        val reference = update.tripReference.get
+        assertEquals(records.completeness, SnapshotCompleteness.Partial)
         assertEquals(
-          result.left.toOption.map(_.diagnostic.category),
-          Some(GtfsFailureCategory.InvalidReference)
+          reference.status,
+          TripReferenceStatus.Unresolved(
+            TripResolutionReason.MissingScheduleEvidence
+          )
         )
-      )
+        assertEquals(
+          reference.source.namespace,
+          identityNamespace
+        )
+        assertEquals(
+          reference.source.tripId.map(_.value),
+          Some("trip-unauthorized")
+        )
+      }
   }
 
   test("duplicate feed entity IDs fail the envelope across entity kinds") {
@@ -1252,7 +1270,7 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
       }
   }
 
-  test("alert selector references require the request's declared roles") {
+  test("unproven alert selectors remain feed scoped and partial") {
     val alert = GtfsRealtime.Alert
       .newBuilder()
       .setHeaderText(
@@ -1286,12 +1304,21 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
 
     GtfsRealtimeParser
       .parse(input(TransitCapability.ServiceAlerts, feed(entity), roles))
-      .map(result =>
-        assertEquals(
-          result.left.toOption.map(_.diagnostic.category),
-          Some(GtfsFailureCategory.InvalidReference)
-        )
-      )
+      .map { result =>
+        val snapshot = unwrap(result)
+          .asInstanceOf[GtfsRealtimeSnapshot.ServiceAlerts]
+          .value
+        val records = snapshot.result
+          .asInstanceOf[AdmittedFeedSnapshotResult.Records[ServiceAlert]]
+        val routeTarget =
+          records.upserts.head.value.selectors.get.head.targets.head
+        val route = routeTarget match
+          case AlertTarget.Route(value) => value
+          case other => fail(s"unexpected alert selector: $other")
+        assertEquals(records.completeness, SnapshotCompleteness.Partial)
+        assertEquals(route.namespace, identityNamespace)
+        assertEquals(route.value, "route-1")
+      }
   }
 
   test("malformed and oversized wire input return typed failures") {

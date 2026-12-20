@@ -297,50 +297,82 @@ final class GtfsTripResolver[F[_]: Async] private (
     then F.pure(Left(GtfsTripResolutionError.InvalidScope))
     else
       val expectedNamespace = SourceNamespace.forDataset(scope.datasetId)
-      val referencesInScope = references.forall { reference =>
+      def usesNamespace(reference: TripReference, namespace: SourceNamespace) =
         val source = reference.source
-        source.namespace == expectedNamespace &&
-        source.tripId.forall(_.namespace == expectedNamespace) &&
-        source.routeId.forall(_.namespace == expectedNamespace) &&
-        source.directionId.forall(_.namespace == expectedNamespace) &&
-        source.newOccurrenceTripId.forall(_.namespace == expectedNamespace)
-      }
-      if !referencesInScope then
-        F.pure(Left(GtfsTripResolutionError.InvalidScope))
+        source.namespace == namespace &&
+        source.tripId.forall(_.namespace == namespace) &&
+        source.routeId.forall(_.namespace == namespace) &&
+        source.directionId.forall(_.namespace == namespace) &&
+        source.newOccurrenceTripId.forall(_.namespace == namespace)
+      def hasDatasetAuthority(reference: TripReference): Boolean =
+        usesNamespace(reference, expectedNamespace) &&
+          scope.hasReferenceAuthority(
+            expectedNamespace,
+            SourceReferenceRole.Trip
+          ) && scope.authorizesTripReference(reference)
+      def isUnresolvedFeedCandidate(reference: TripReference): Boolean =
+        reference.status.isInstanceOf[TripReferenceStatus.Unresolved] &&
+          usesNamespace(reference, scope.identityNamespace)
+      val validEvidence = references.forall(reference =>
+        hasDatasetAuthority(reference) || isUnresolvedFeedCandidate(reference)
+      )
+      if !validEvidence then F.pure(Left(GtfsTripResolutionError.InvalidScope))
       else
-        val lookupKeys = references.flatMap(lookupKey).distinct
-        val dates = lookupKeys.map(_.date).distinct
-        val requiredReads =
-          if dates.isEmpty then 0L
-          else 1L + dates.size.toLong + 2L * lookupKeys.size.toLong
-        if requiredReads > maxEvidenceReads.toLong then
-          F.pure(Left(GtfsTripResolutionError.ReadLimitExceeded))
-        else
-          loadVersions(
-            scope.datasetId,
-            lookupKeys,
-            sourceFeedVersionHint,
-            deadline
+        val authorized = references.zipWithIndex.collect {
+          case (reference, index) if hasDatasetAuthority(reference) =>
+            index -> reference
+        }
+        if authorized.isEmpty then
+          F.pure(
+            Right(
+              references.map(reference =>
+                GtfsResolvedTripReference(reference, None)
+              )
+            )
           )
-            .flatMap {
-              case Left(error)     => F.pure(Left(error))
-              case Right(versions) =>
-                loadTripEvidence(
-                  versions,
-                  lookupKeys,
-                  sourceFeedVersionHint,
-                  deadline
-                ).map(_.map { evidence =>
-                  references.map { reference =>
-                    resolveOne(
-                      reference,
-                      versions,
-                      evidence,
-                      sourceFeedVersionHint
-                    )
-                  }
-                })
-            }
+        else
+          val authorizedReferences = authorized.map(_._2)
+          val lookupKeys = authorizedReferences.flatMap(lookupKey).distinct
+          val dates = lookupKeys.map(_.date).distinct
+          val requiredReads =
+            if dates.isEmpty then 0L
+            else 1L + dates.size.toLong + 2L * lookupKeys.size.toLong
+          if requiredReads > maxEvidenceReads.toLong then
+            F.pure(Left(GtfsTripResolutionError.ReadLimitExceeded))
+          else
+            loadVersions(
+              scope.datasetId,
+              lookupKeys,
+              sourceFeedVersionHint,
+              deadline
+            )
+              .flatMap {
+                case Left(error)     => F.pure(Left(error))
+                case Right(versions) =>
+                  loadTripEvidence(
+                    versions,
+                    lookupKeys,
+                    sourceFeedVersionHint,
+                    deadline
+                  ).map(_.map { evidence =>
+                    val resolved = authorizedReferences.map { reference =>
+                      resolveOne(
+                        reference,
+                        versions,
+                        evidence,
+                        sourceFeedVersionHint
+                      )
+                    }
+                    val resolvedByIndex =
+                      authorized.map(_._1).zip(resolved).toMap
+                    references.zipWithIndex.map { case (reference, index) =>
+                      resolvedByIndex.getOrElse(
+                        index,
+                        GtfsResolvedTripReference(reference, None)
+                      )
+                    }
+                  })
+              }
 
   private def lookupKey(reference: TripReference): Option[LookupKey] =
     if reference == null then None

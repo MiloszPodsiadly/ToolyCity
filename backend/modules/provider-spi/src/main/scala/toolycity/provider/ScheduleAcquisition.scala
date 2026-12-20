@@ -32,7 +32,9 @@ object ScheduleRequest:
       feedId: FeedId,
       datasetId: DatasetId,
       identityNamespace: SourceNamespace,
-      purpose: AdmissionPurpose = AdmissionPurpose.Production
+      purpose: AdmissionPurpose = AdmissionPurpose.Production,
+      region: Option[RegionId] = None,
+      network: Option[NetworkId] = None
   ): Either[DomainError, ScheduleRequest] =
     if metadata == null then
       Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
@@ -44,6 +46,8 @@ object ScheduleRequest:
           datasetId,
           identityNamespace,
           TransitCapability.StaticSchedule,
+          region = region,
+          network = network,
           purpose = purpose
         )
         .map(new ScheduleRequest(_))

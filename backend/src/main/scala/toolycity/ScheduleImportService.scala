@@ -12,6 +12,7 @@ import java.util.Arrays
 import java.util.UUID
 import scala.concurrent.duration.*
 import toolycity.domain.*
+import toolycity.gtfs.GtfsArchiveIdentity
 import toolycity.persistence.*
 import toolycity.provider.{
   ProviderError,
@@ -299,7 +300,9 @@ final class ScheduleImportService private (
         request.providerId,
         request.datasetId,
         request.feedId,
-        request.purpose
+        request.purpose,
+        request.sourceScope.region,
+        request.sourceScope.network
       )
       trackImport(
         repository
@@ -405,7 +408,9 @@ final class ScheduleImportService private (
             request.providerId,
             request.datasetId,
             request.feedId,
-            request.purpose
+            request.purpose,
+            request.sourceScope.region,
+            request.sourceScope.network
           )
           val reserveRows =
             Math.addExact(Math.multiplyExact(limits.maxTotalSqlRows, 2L), 1L)

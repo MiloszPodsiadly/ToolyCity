@@ -240,7 +240,10 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
   ): SourceReferenceValue =
     right(SourceReferenceValue.from(fixture.version.sourceVersionLabel.get))
 
-  private def requestFixture(datasetId: DatasetId): RequestFixture =
+  private def requestFixture(
+      datasetId: DatasetId,
+      referenceRoles: Set[SourceReferenceRole] = roles
+  ): RequestFixture =
     val providerId = datasetId.providerId
     val identityAuthority = right(
       IdentityAuthorityId.from(providerId, s"identity-${datasetId.value}")
@@ -249,13 +252,17 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
       SourceNamespace.forIdentityAuthority(identityAuthority)
     val feedId = right(FeedId.from(providerId, s"realtime-${datasetId.value}"))
     val identityScope = right(
-      FeedIdentityScope.from(identityNamespace, Set(datasetId), roles)
+      FeedIdentityScope.from(
+        identityNamespace,
+        Set(datasetId),
+        referenceRoles
+      )
     )
     val datasetScope = right(
       FeedIdentityScope.from(
         SourceNamespace.forDataset(datasetId),
         Set(datasetId),
-        roles
+        referenceRoles
       )
     )
     val declaration = right(
@@ -316,6 +323,30 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
       right(FeedSnapshotScope.from(scope.sourceScope)),
       feedId,
       identityNamespace
+    )
+
+  private def unresolvedFeedCandidate(
+      fixture: ScheduleFixture,
+      namespace: SourceNamespace
+  ): TripReference =
+    val source = right(
+      SourceTripReference.from(
+        namespace,
+        Some(right(TripId.from(namespace, fixture.trip.id.value))),
+        Some(right(RouteId.from(namespace, "route"))),
+        None,
+        Some(fixture.serviceDate),
+        None,
+        None,
+        None,
+        SourceTripRelationship.Scheduled
+      )
+    )
+    right(
+      TripReference.unresolved(
+        source,
+        TripResolutionReason.MissingScheduleEvidence
+      )
     )
 
   private def reader(
@@ -382,6 +413,33 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
       assertEquals(keyA.trip.datasetId, datasetA)
       assertEquals(keyB.trip.datasetId, datasetB)
       assertNotEquals(keyA.trip.scheduleVersionId, keyB.trip.scheduleVersionId)
+  }
+
+  test(
+    "unproven realtime identifiers remain unresolved and trigger no schedule reads"
+  ) {
+    val provider = right(ProviderId.from("resolver-candidate-provider"))
+    val datasetId = right(DatasetId.from(provider, "schedule"))
+    val fixture = schedule(datasetId, "trusted", date("2026-06-15"))
+    val request = requestFixture(datasetId, Set.empty)
+    val candidate = unresolvedFeedCandidate(fixture, request.identityNamespace)
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      resolver = GtfsTripResolver[IO](
+        reader(calls, Vector(fixture))
+      ).toOption.get
+      result <- resolver.resolveReferences(
+        request.scope,
+        Vector(candidate),
+        Some(sourceVersionHint(fixture))
+      )
+      readCalls <- calls.get
+    yield
+      val resolved = result.toOption.get.head
+      assertEquals(resolved.status, candidate.status)
+      assertEquals(resolved.source.namespace, request.identityNamespace)
+      assertEquals(readCalls, Vector.empty)
   }
 
   test("one acquisition selects date-eligible versions in a single batch") {

@@ -9,6 +9,8 @@ import scala.concurrent.duration.*
 import scala.util.Using
 import toolycity.domain.*
 import toolycity.persistence.{PersistenceError, PersistenceFailureKind}
+import toolycity.provider.ScheduleRequest
+import toolycity.provider.krakow.{KrakowFeedKind, KrakowProviderCatalog}
 
 class CatalogPersistenceSuite extends CatsEffectSuite:
   override val munitIOTimeout = 90.seconds
@@ -263,6 +265,107 @@ class CatalogPersistenceSuite extends CatsEffectSuite:
                 case error: PersistenceError => error.kind
               },
               Some(PersistenceFailureKind.ConstraintViolation)
+            )
+          yield ()
+        }
+      yield ()
+    }
+  }
+
+  test("Krakow bootstrap preserves disabled and rejected authorization state") {
+    IntegrationServices.postgres.use { fixture =>
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { database =>
+          for
+            first <- KrakowProviderBootstrap.registerIfMissing(database)
+            _ = assertEquals(
+              first.certification,
+              ProviderCertification.Proposed
+            )
+            _ = assertEquals(
+              first.operationalState,
+              ProviderOperationalState.NotMeasured
+            )
+            region <- database.catalog.findRegion(
+              KrakowProviderCatalog.regionId
+            )
+            city <- database.catalog.findCity(KrakowProviderCatalog.cityId)
+            networks <- database.catalog.networksForProvider(
+              KrakowProviderCatalog.providerId
+            )
+            cities <- database.catalog.citiesInNetwork(
+              KrakowProviderCatalog.networkId
+            )
+            _ = assertEquals(
+              region.map(_.id),
+              Some(KrakowProviderCatalog.regionId)
+            )
+            _ = assertEquals(
+              city.map(_.regionId),
+              Some(KrakowProviderCatalog.regionId)
+            )
+            _ = assertEquals(
+              networks.map(_.id),
+              Vector(KrakowProviderCatalog.networkId)
+            )
+            _ = assertEquals(
+              cities.map(_.id),
+              Vector(KrakowProviderCatalog.cityId)
+            )
+            updated <- IO.blocking {
+              val admin = fixture.database.target.dataSource(fixture.admin)
+              Using.resource(
+                admin.getConnection()
+              ) { connection =>
+                Using.resource(
+                  connection.prepareStatement(
+                    """UPDATE toolycity.catalog_provider
+                      |SET certification = 'rejected', operational_state = 'disabled'
+                      |WHERE provider_id = ?""".stripMargin
+                  )
+                ) { statement =>
+                  statement.setString(
+                    1,
+                    KrakowProviderCatalog.providerId.value
+                  )
+                  statement.executeUpdate()
+                }
+              }
+            }
+            _ = assertEquals(updated, 1)
+            second <- KrakowProviderBootstrap.registerIfMissing(database)
+            _ = assertEquals(
+              second.certification,
+              ProviderCertification.Rejected
+            )
+            _ = assertEquals(
+              second.operationalState,
+              ProviderOperationalState.Disabled
+            )
+            schedule = KrakowProviderCatalog
+              .feed(
+                KrakowProviderCatalog.datasetIdFor(
+                  KrakowProviderCatalog.datasetCodes.head
+                ),
+                KrakowFeedKind.StaticSchedule
+              )
+              .get
+            dataset = KrakowProviderCatalog.datasets.head
+            admission = ScheduleRequest.from(
+              second,
+              schedule.id,
+              dataset.id,
+              schedule.identityNamespace,
+              AdmissionPurpose.ControlledValidation,
+              region = Some(KrakowProviderCatalog.regionId),
+              network = Some(KrakowProviderCatalog.networkId)
+            )
+            _ = assertEquals(
+              admission.left.toOption.collect {
+                case error: RequestNotAdmitted => error.problem
+              },
+              Some(RequestAdmissionProblem.CertificationRejected)
             )
           yield ()
         }
