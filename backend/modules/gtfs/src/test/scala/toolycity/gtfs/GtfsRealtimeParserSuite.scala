@@ -1046,7 +1046,7 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
     }
   }
 
-  test("unauthorized schedule identifiers fail closed") {
+  test("unproven schedule identifiers remain unresolved feed candidates") {
     val tripUpdate = GtfsRealtime.TripUpdate
       .newBuilder()
       .setTrip(
@@ -1062,12 +1062,30 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
 
     GtfsRealtimeParser
       .parse(input(TransitCapability.TripUpdates, feed(entity), roles))
-      .map(result =>
+      .map { result =>
+        val snapshot = unwrap(result)
+          .asInstanceOf[GtfsRealtimeSnapshot.TripUpdates]
+          .value
+        val records = snapshot.result
+          .asInstanceOf[AdmittedFeedSnapshotResult.Records[TripUpdate]]
+        val update = records.upserts.head.value
+        val reference = update.tripReference.get
+        assertEquals(records.completeness, SnapshotCompleteness.Partial)
         assertEquals(
-          result.left.toOption.map(_.diagnostic.category),
-          Some(GtfsFailureCategory.InvalidReference)
+          reference.status,
+          TripReferenceStatus.Unresolved(
+            TripResolutionReason.MissingScheduleEvidence
+          )
         )
-      )
+        assertEquals(
+          reference.source.namespace,
+          identityNamespace
+        )
+        assertEquals(
+          reference.source.tripId.map(_.value),
+          Some("trip-unauthorized")
+        )
+      }
   }
 
   test("duplicate feed entity IDs fail the envelope across entity kinds") {
@@ -1252,7 +1270,7 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
       }
   }
 
-  test("alert selector references require the request's declared roles") {
+  test("unproven alert selectors remain feed scoped and partial") {
     val alert = GtfsRealtime.Alert
       .newBuilder()
       .setHeaderText(
@@ -1286,12 +1304,21 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
 
     GtfsRealtimeParser
       .parse(input(TransitCapability.ServiceAlerts, feed(entity), roles))
-      .map(result =>
-        assertEquals(
-          result.left.toOption.map(_.diagnostic.category),
-          Some(GtfsFailureCategory.InvalidReference)
-        )
-      )
+      .map { result =>
+        val snapshot = unwrap(result)
+          .asInstanceOf[GtfsRealtimeSnapshot.ServiceAlerts]
+          .value
+        val records = snapshot.result
+          .asInstanceOf[AdmittedFeedSnapshotResult.Records[ServiceAlert]]
+        val routeTarget =
+          records.upserts.head.value.selectors.get.head.targets.head
+        val route = routeTarget match
+          case AlertTarget.Route(value) => value
+          case other => fail(s"unexpected alert selector: $other")
+        assertEquals(records.completeness, SnapshotCompleteness.Partial)
+        assertEquals(route.namespace, identityNamespace)
+        assertEquals(route.value, "route-1")
+      }
   }
 
   test("malformed and oversized wire input return typed failures") {
@@ -1435,15 +1462,17 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
       activeAtCapacity <- active.get
       peakAtCapacity <- peak.get
       thirdQueuedOpened <- Deferred[IO, Unit]
+      queuedWaitersBefore <- IO.delay(GtfsParserConcurrency.waitingCount)
       queuedFiber <- GtfsRealtimeParser
         .parse(
           blockedRealtimeInput(thirdQueuedOpened, closed, active, peak),
           queuedCancellationLimit
         )
         .start
-      _ <- awaitCapacityWaiter
+      _ <- awaitCapacityWaiterAbove(queuedWaitersBefore)
       queuedWaiters <- IO.delay(GtfsParserConcurrency.waitingCount)
       _ <- queuedFiber.cancel.timeout(2.seconds)
+      _ <- awaitCapacityWaitersAtMost(queuedWaitersBefore)
       thirdQueuedWasOpened <- thirdQueuedOpened.tryGet
       queuedAfterCancellation <- IO.delay(
         GtfsParserConcurrency.waitingCount
@@ -1491,9 +1520,9 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
     yield
       assertEquals(activeAtCapacity, 2)
       assertEquals(peakAtCapacity, 2)
-      assertEquals(queuedWaiters, 1)
+      assert(queuedWaiters > queuedWaitersBefore)
       assertEquals(thirdQueuedWasOpened, None)
-      assertEquals(queuedAfterCancellation, 0)
+      assert(queuedAfterCancellation <= queuedWaitersBefore)
       assertEquals(
         thirdDefault.left.toOption.map(_.diagnostic.category),
         Some(GtfsFailureCategory.DeadlineExceeded)
@@ -1517,11 +1546,21 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
   }
 
   private def awaitCapacityWaiter: IO[Unit] =
+    awaitCapacityWaiterAbove(0)
+
+  private def awaitCapacityWaiterAbove(baseline: Int): IO[Unit] =
     def waitForWaiter: IO[Unit] = IO.defer {
-      if GtfsParserConcurrency.waitingCount > 0 then IO.unit
+      if GtfsParserConcurrency.waitingCount > baseline then IO.unit
       else IO.cede *> waitForWaiter
     }
     waitForWaiter.timeout(5.seconds)
+
+  private def awaitCapacityWaitersAtMost(maximum: Int): IO[Unit] =
+    def waitForQueue: IO[Unit] = IO.defer {
+      if GtfsParserConcurrency.waitingCount <= maximum then IO.unit
+      else IO.cede *> waitForQueue
+    }
+    waitForQueue.timeout(2.seconds)
 
   test("queued cancellation racing with permit release preserves capacity") {
     def handoff: IO[Unit] =

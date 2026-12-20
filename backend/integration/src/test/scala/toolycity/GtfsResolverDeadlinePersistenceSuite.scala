@@ -205,6 +205,20 @@ final class GtfsResolverDeadlinePersistenceSuite extends CatsEffectSuite:
       _ <- holderFiber.joinWithNever.timeout(4.seconds)
       healthy <- resolver.tripUpdates(snapshot)
       _ = assert(healthy.isRight, "resolver did not recover after the timeout")
+      statuses = healthy.toOption.toVector.flatMap { value =>
+        value.result match
+          case records: AdmittedFeedSnapshotResult.Records[TripUpdate] =>
+            records.upserts.flatMap(_.value.tripReference.map(_.status))
+          case AdmittedFeedSnapshotResult.Unchanged => Vector.empty
+      }
+      _ = assert(
+        statuses.exists(_.isInstanceOf[TripReferenceStatus.Resolved]),
+        "authorized synthetic matching trip should resolve through the canonical importer"
+      )
+      _ = assert(
+        statuses.exists(_.isInstanceOf[TripReferenceStatus.Unresolved]),
+        "conflicting synthetic route hint should remain unresolved"
+      )
       settingsAfterRead <- timeoutSettings(db)
       _ = assertEquals(settingsAfterRead, initialSettings)
       _ <- db.catalog.registerProviderMetadata(writeMetadata)
@@ -459,7 +473,7 @@ final class GtfsResolverDeadlinePersistenceSuite extends CatsEffectSuite:
             datasetId,
             namespace,
             TransitCapability.TripUpdates,
-            purpose = AdmissionPurpose.ControlledValidation
+            purpose = AdmissionPurpose.Production
           )
           .left
           .map(error => new IllegalStateException(error.toString))
@@ -516,6 +530,21 @@ final class GtfsResolverDeadlinePersistenceSuite extends CatsEffectSuite:
       .setId("trip-update-entity")
       .setTripUpdate(update)
       .build()
+    val conflictingTrip = GtfsRealtime.TripDescriptor
+      .newBuilder()
+      .setTripId("trip")
+      .setRouteId("conflicting-route")
+      .setStartDate("20260615")
+      .setStartTime("08:00:00")
+    val conflictingUpdate = GtfsRealtime.TripUpdate
+      .newBuilder()
+      .setTrip(conflictingTrip)
+      .build()
+    val conflictingEntity = GtfsRealtime.FeedEntity
+      .newBuilder()
+      .setId("conflicting-trip-update-entity")
+      .setTripUpdate(conflictingUpdate)
+      .build()
     GtfsRealtime.FeedMessage
       .newBuilder()
       .setHeader(
@@ -528,7 +557,7 @@ final class GtfsResolverDeadlinePersistenceSuite extends CatsEffectSuite:
           .setTimestamp(Instant.parse("2026-06-15T08:29:00Z").getEpochSecond)
           .setFeedVersion("same-source-label")
       )
-      .addAllEntity(Vector(entity).asJava)
+      .addAllEntity(Vector(entity, conflictingEntity).asJava)
       .build()
       .toByteArray
 

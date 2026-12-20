@@ -75,7 +75,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         _ = assertEquals(throughV8, 7)
         _ <- IO.blocking(insertExistingRegion(admin))
         finalMigrations <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(finalMigrations, 13)
+        _ = assertEquals(finalMigrations, 14)
         identityVersionDefault <- IO.blocking(
           contentIdentityVersionDefault(admin)
         )
@@ -90,6 +90,63 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         _ = assert(ready)
         secondStart <- IntegrationServices.migrate(fixture)
         _ = assertEquals(secondStart, 0)
+      yield ()
+    }
+  }
+
+  test("V21 backfills canonical retention age for completed aliases") {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, request, providerId, datasetId, _) = scopeFixture()
+      val versionId = right(
+        ScheduleVersionId.from(datasetId, "legacy-retention-v21")
+      )
+      val materializerAttemptId = UUID.randomUUID()
+      val aliasAttemptId = UUID.randomUUID()
+      val completedAt = Instant.parse("2025-01-01T00:00:00Z")
+      val contentIdentity = Array.fill[Byte](32)(0x2a)
+
+      for
+        throughV20 <- IO.blocking(
+          migrateTo(fixture.database.target, fixture.migrator, "20")
+        )
+        _ = assertEquals(throughV20, 20)
+        _ <- IntegrationServices.restoreStorageMeasurementIdentity(fixture)
+        _ <- Database
+          .resource(fixture.database)
+          .use(
+            _.catalog.registerProviderMetadata(metadata)
+          )
+        _ <- IO.blocking(
+          seedCompletedRetentionAlias(
+            fixture,
+            providerId,
+            datasetId,
+            request.feedId,
+            versionId.value,
+            materializerAttemptId,
+            aliasAttemptId,
+            completedAt,
+            contentIdentity
+          )
+        )
+        beforeMigration <- scheduleVersionRetentionAge(
+          fixture,
+          providerId,
+          datasetId,
+          versionId
+        )
+        _ = assertEquals(beforeMigration, None)
+        migrated <- IO.blocking(
+          migrateTo(fixture.database.target, fixture.migrator, "21")
+        )
+        _ = assertEquals(migrated, 1)
+        afterMigration <- scheduleVersionRetentionAge(
+          fixture,
+          providerId,
+          datasetId,
+          versionId
+        )
+        _ = assertEquals(afterMigration, Some(completedAt))
       yield ()
     }
   }
@@ -906,6 +963,9 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       val productionFirstAttemptId = UUID.randomUUID()
       val validationAfterProductionAttemptId = UUID.randomUUID()
       val validationFirstAttemptId = UUID.randomUUID()
+      val singleParserPermit = GtfsLimits
+        .create(GtfsLimits.DefaultValues.copy(maxConcurrentAcquisitions = 1))
+        .fold(error => fail(error.toString), identity)
 
       for
         _ <- IntegrationServices.migrate(fixture)
@@ -919,7 +979,8 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                   ScheduleImportLimits(
                     maxTotalBytes = 3L * 1024L * 1024L * 1024L
                   )
-                )
+                ),
+                singleParserPermit
               )
               service.use { gtfsService =>
                 for
@@ -1392,6 +1453,116 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                 _ = assertEquals(attempts, 0L)
               yield ()
             }
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "schedule imports reject an unfiltered multi-region scope before reservation"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val regionA = right(RegionId.from("multi-region-a"))
+      val regionB = right(RegionId.from("multi-region-b"))
+      val (metadata, request, providerId, datasetId, namespace) = scopeFixture(
+        providerRegions = Some(Set(regionA, regionB))
+      )
+      val pendingVersion =
+        version(
+          datasetId,
+          "partial-region-version",
+          effective,
+          "partial-region"
+        )
+      val records = scheduleRecords(pendingVersion, namespace, "Transit")
+      val attemptId = UUID.randomUUID()
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          for
+            _ <- db.catalog.putRegion(right(Region.from(regionA, Some("A"))))
+            _ <- db.catalog.putRegion(right(Region.from(regionB, Some("B"))))
+            _ <- db.catalog.registerProviderMetadata(metadata)
+            service = ScheduleImportService(
+              db.scheduleImports,
+              db.storageAdmission,
+              ScheduleImportLimits(maxTotalBytes = 3L * 1024L * 1024L * 1024L)
+            )
+            imported <- service
+              .importSchedule(
+                attemptId,
+                request,
+                pendingVersion,
+                acquisition(request, pendingVersion, records)
+              )
+              .attempt
+            attempts <- attemptCount(db, attemptId)
+            _ = assert(imported.isLeft)
+            _ = assertEquals(attempts, 0L)
+            _ = assertEquals(request.sourceScope.region, Some(regionA))
+            _ = assert(!request.sourceScope.isEntireDeclaredCoverageSelection)
+            _ = assertEquals(providerId, request.providerId)
+          yield ()
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "schedule imports recheck that current catalog subset scopes remain singletons"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val regionA = right(RegionId.from("current-single-region"))
+      val regionB = right(RegionId.from("current-extra-region"))
+      val (metadata, request, providerId, datasetId, namespace) = scopeFixture(
+        providerRegions = Some(Set(regionA)),
+        capabilityRegions = Some(Set(regionA))
+      )
+      val pendingVersion =
+        version(datasetId, "catalog-scope-version", effective, "catalog-scope")
+      val records = scheduleRecords(pendingVersion, namespace, "Transit")
+      val attemptId = UUID.randomUUID()
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          for
+            _ <- db.catalog.putRegion(right(Region.from(regionA, Some("A"))))
+            _ <- db.catalog.putRegion(right(Region.from(regionB, Some("B"))))
+            _ <- db.catalog.registerProviderMetadata(metadata)
+            _ <- IO.blocking {
+              val admin = fixture.database.target.dataSource(fixture.admin)
+              Using.resource(admin.getConnection()) { connection =>
+                Using.resource(
+                  connection.prepareStatement(
+                    "INSERT INTO toolycity.catalog_provider_region_coverage (provider_id, region_id) VALUES (?, ?)"
+                  )
+                ) { statement =>
+                  statement.setString(1, providerId.value)
+                  statement.setString(2, regionB.value)
+                  assertEquals(statement.executeUpdate(), 1)
+                }
+              }
+            }
+            service = ScheduleImportService(
+              db.scheduleImports,
+              db.storageAdmission,
+              ScheduleImportLimits(maxTotalBytes = 3L * 1024L * 1024L * 1024L)
+            )
+            imported <- service
+              .importSchedule(
+                attemptId,
+                request,
+                pendingVersion,
+                acquisition(request, pendingVersion, records)
+              )
+              .attempt
+            attempts <- attemptCount(db, attemptId)
+            _ = assert(request.sourceScope.isEntireDeclaredCoverageSelection)
+            _ = assert(imported.isLeft)
+            _ = assertEquals(attempts, 0L)
+          yield ()
         }
       yield ()
     }
@@ -2810,10 +2981,8 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       )
 
       for
-        migratedToV20 <- IO.blocking(
-          migrateTo(fixture.database.target, fixture.migrator, "20")
-        )
-        _ = assertEquals(migratedToV20, 20)
+        migratedToV22 <- IntegrationServices.migrate(fixture)
+        _ = assertEquals(migratedToV22, 22)
         _ <- IntegrationServices.restoreStorageMeasurementIdentity(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           db.catalog.registerProviderMetadata(metadata) *>
@@ -2899,21 +3068,18 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                     _ = assertEquals(oldAgeResult.versionsMarkedDeleting, 0)
                     _ = assert(!oldAgeResult.workRemains)
                     _ = assert(oldAgeVisible.nonEmpty)
-                    migratedToV21 <- IO.blocking(
-                      migrateTo(
-                        fixture.database.target,
-                        fixture.migrator,
-                        "21"
-                      )
+                    _ <- setScheduleVersionRetiredAt(
+                      fixture,
+                      repackedCanonical,
+                      materializedAt
                     )
-                    _ = assertEquals(migratedToV21, 1)
-                    backfilledAge <- scheduleVersionRetentionAge(
+                    materializedAge <- scheduleVersionRetentionAge(
                       fixture,
                       providerId,
                       datasetId,
                       repackedCanonical
                     )
-                    _ = assertEquals(backfilledAge, Some(materializedAt))
+                    _ = assertEquals(materializedAge, Some(materializedAt))
                     tooYoung <- scheduleVersionRetentionBatch(
                       db,
                       cleanupAt,
@@ -2978,6 +3144,11 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                       materializedAt,
                       aliasAt,
                       clearRetiredAt = false
+                    )
+                    _ <- setScheduleVersionRetiredAt(
+                      fixture,
+                      exactCanonical,
+                      materializedAt
                     )
                     exactAge <- scheduleVersionRetentionAge(
                       fixture,
@@ -3981,7 +4152,9 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
   }
 
   private def scopeFixture(
-      providerValue: String = "schedule-import-provider"
+      providerValue: String = "schedule-import-provider",
+      providerRegions: Option[Set[RegionId]] = None,
+      capabilityRegions: Option[Set[RegionId]] = None
   ): (
       ProviderMetadata,
       ScheduleRequest,
@@ -4007,7 +4180,9 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       CapabilityDeclaration.from(
         TransitCapability.StaticSchedule,
         CapabilitySupport.Supported,
-        DeclaredCoverage.ProviderWide,
+        capabilityRegions.fold[DeclaredCoverage[RegionId]](
+          DeclaredCoverage.ProviderWide
+        )(values => right(DeclaredCoverage.subset(values))),
         DeclaredCoverage.ProviderWide
       )
     )
@@ -4065,7 +4240,9 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         Some("Schedule import provider"),
         right(
           ProviderCoverage.from(
-            DeclaredCoverage.ProviderWide,
+            providerRegions.fold[DeclaredCoverage[RegionId]](
+              DeclaredCoverage.ProviderWide
+            )(values => right(DeclaredCoverage.subset(values))),
             DeclaredCoverage.ProviderWide
           )
         ),
@@ -4081,7 +4258,10 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         feedId,
         datasetId,
         namespace,
-        AdmissionPurpose.Production
+        AdmissionPurpose.Production,
+        region = providerRegions
+          .orElse(capabilityRegions)
+          .flatMap(_.toVector.sortBy(_.value).headOption)
       )
     )
     (metadata, request, providerId, datasetId, namespace)
@@ -4564,7 +4744,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
   ): IO[Array[Byte]] =
     GtfsScheduleParser
       .acquisitionFromBytes[IO](request, version, archive)
-      .flatMap {
+      .use {
         case Left(error) =>
           IO.raiseError(new AssertionError(error.toString))
         case Right(acquisition) =>
@@ -4867,6 +5047,109 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       finally if !committed then connection.rollback()
     }
   }
+
+  private def setScheduleVersionRetiredAt(
+      fixture: IntegrationServices.Postgres,
+      versionId: ScheduleVersionId,
+      retiredAt: Instant
+  ): IO[Unit] = IO.blocking {
+    val admin = fixture.database.target.dataSource(fixture.admin)
+    Using.resource(admin.getConnection()) { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          """UPDATE toolycity.schedule_version SET retired_at = ?
+            |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?""".stripMargin
+        )
+      ) { statement =>
+        statement.setObject(
+          1,
+          retiredAt.atZone(ZoneId.of("UTC")).toOffsetDateTime
+        )
+        statement.setString(2, versionId.datasetId.providerId.value)
+        statement.setString(3, versionId.datasetId.value)
+        statement.setString(4, versionId.value)
+        assertEquals(statement.executeUpdate(), 1)
+      }
+    }
+  }
+
+  private def seedCompletedRetentionAlias(
+      fixture: IntegrationServices.Postgres,
+      providerId: ProviderId,
+      datasetId: DatasetId,
+      feedId: FeedId,
+      versionId: String,
+      materializerAttemptId: UUID,
+      aliasAttemptId: UUID,
+      completedAt: Instant,
+      contentIdentity: Array[Byte]
+  ): Unit =
+    val admin = fixture.database.target.dataSource(fixture.admin)
+    Using.resource(admin.getConnection()) { connection =>
+      def insertStagingAttempt(
+          attemptId: UUID,
+          requestedVersionId: String
+      ): Unit =
+        Using.resource(
+          connection.prepareStatement(
+            """INSERT INTO toolycity.schedule_import_attempt
+              |  (attempt_id, provider_id, dataset_id, requested_version_id,
+              |   feed_id, admission_purpose, state, phase)
+              |VALUES (?, ?, ?, ?, ?, 'production', 'staging', 'staging')""".stripMargin
+          )
+        ) { statement =>
+          statement.setObject(1, attemptId)
+          statement.setString(2, providerId.value)
+          statement.setString(3, datasetId.value)
+          statement.setString(4, requestedVersionId)
+          statement.setString(5, feedId.value)
+          assertEquals(statement.executeUpdate(), 1)
+        }
+
+      def completeAttempt(attemptId: UUID): Unit =
+        Using.resource(
+          connection.prepareStatement(
+            """UPDATE toolycity.schedule_import_attempt
+              |SET state = 'ready', phase = 'complete', content_version_id = ?,
+              |    content_identity = ?, completed_at = ?
+              |WHERE attempt_id = ?""".stripMargin
+          )
+        ) { statement =>
+          statement.setString(1, versionId)
+          statement.setBytes(2, contentIdentity)
+          statement.setObject(
+            3,
+            completedAt.atZone(ZoneId.of("UTC")).toOffsetDateTime
+          )
+          statement.setObject(4, attemptId)
+          assertEquals(statement.executeUpdate(), 1)
+        }
+
+      insertStagingAttempt(materializerAttemptId, versionId)
+      Using.resource(
+        connection.prepareStatement(
+          """INSERT INTO toolycity.schedule_version
+            |  (provider_id, dataset_id, version_id, source_version_label,
+            |   retrieved_at, visibility_state, content_identity,
+            |   materializing_attempt_id)
+            |VALUES (?, ?, ?, 'legacy-retention-fixture', ?, 'ready', ?, ?)""".stripMargin
+        )
+      ) { statement =>
+        statement.setString(1, providerId.value)
+        statement.setString(2, datasetId.value)
+        statement.setString(3, versionId)
+        statement.setObject(
+          4,
+          completedAt.atZone(ZoneId.of("UTC")).toOffsetDateTime
+        )
+        statement.setBytes(5, contentIdentity)
+        statement.setObject(6, materializerAttemptId)
+        assertEquals(statement.executeUpdate(), 1)
+      }
+      completeAttempt(materializerAttemptId)
+      insertStagingAttempt(aliasAttemptId, s"$versionId-alias")
+      completeAttempt(aliasAttemptId)
+    }
 
   private def verifyCompletedReuseReceiptCap(
       fixture: IntegrationServices.Postgres,

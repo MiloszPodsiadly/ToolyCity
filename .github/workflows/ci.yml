@@ -53,7 +53,7 @@ jobs:
           disk-cache: 'false'
       - name: Check formatting, compile, and run unit tests
         if: matrix.job.id == 'unit'
-        run: sbt "set root / scalafmtCheckAll / aggregate := false ; set root / Compile / compile / aggregate := false ; set root / Test / testFull / aggregate := false ; scalafmtSbtCheck ; root/scalafmtCheckAll ; domain/scalafmtCheckAll ; providerSpi/scalafmtCheckAll ; persistence/scalafmtCheckAll ; gtfs/scalafmtCheckAll ; integration/scalafmtCheckAll ; domain/compile ; domain/testFull ; providerSpi/compile ; providerSpi/testFull ; persistence/compile ; persistence/testFull ; gtfs/compile ; gtfs/testFull ; root/compile ; root/testFull"
+        run: sbt "set root / scalafmtCheckAll / aggregate := false ; set root / Compile / compile / aggregate := false ; set root / Test / testFull / aggregate := false ; scalafmtSbtCheck ; root/scalafmtCheckAll ; domain/scalafmtCheckAll ; providerSpi/scalafmtCheckAll ; persistence/scalafmtCheckAll ; gtfs/scalafmtCheckAll ; krakowProvider/scalafmtCheckAll ; integration/scalafmtCheckAll ; domain/compile ; domain/testFull ; providerSpi/compile ; providerSpi/testFull ; persistence/compile ; persistence/testFull ; gtfs/compile ; gtfs/testFull ; krakowProvider/compile ; krakowProvider/testFull ; root/compile ; root/testFull"
       - name: Run storage script unit tests
         if: matrix.job.id == 'unit'
         working-directory: .
@@ -121,11 +121,21 @@ jobs:
             docker cp "$artifact_container:/opt/toolycity/lib/." "$artifact_dir/"
             for entry in \
               toolycity/Main.class \
+              toolycity/KrakowProviderBootstrap\$.class \
               toolycity/HealthProbe.class \
               toolycity/domain/ProviderMetadata.class \
               toolycity/provider/TransitProvider.class \
               toolycity/persistence/JdbcTransactionRunner.class \
               toolycity/gtfs/GtfsLimits.class \
+              toolycity/provider/krakow/KrakowProviderCatalog\$.class \
+              toolycity/provider/krakow/KrakowValidationSession\$.class \
+              toolycity/provider/krakow/KrakowValidationSession.class \
+              toolycity/provider/krakow/KrakowValidationSessionConfig\$.class \
+              toolycity/provider/krakow/KrakowValidationSessionConfig.class \
+              toolycity/provider/krakow/KrakowFeedOperationalState.class \
+              toolycity/provider/krakow/KrakowFeedFreshness.class \
+              toolycity/provider/krakow/KrakowTimestampQuality.class \
+              toolycity/provider/krakow/KrakowStaticDateCoverage.class \
               com/google/transit/realtime/GtfsRealtime\$FeedMessage.class \
               toolycity/persistence/RealtimeRepository.class \
               db/migration/V1__grant_foundation_access.sql \

@@ -29,7 +29,9 @@ final case class ScheduleImportOwner(
     providerId: ProviderId,
     datasetId: DatasetId,
     feedId: FeedId,
-    purpose: AdmissionPurpose
+    purpose: AdmissionPurpose,
+    regionId: Option[RegionId] = None,
+    networkId: Option[NetworkId] = None
 )
 
 private[toolycity] final case class ScheduleImportReuse(
@@ -1760,8 +1762,8 @@ final class ScheduleImportRepository private (
         |(attempt_id, provider_id, dataset_id, requested_version_id, feed_id,
         | admission_purpose, source_version_label, published_at, retrieved_at,
         | effective_start, effective_end, time_zone_id,
-        | content_identity_version, state, phase)
-        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2, 'staging', 'staging')""".stripMargin
+        | content_identity_version, state, phase, region_id, network_id)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2, 'staging', 'staging', ?, ?)""".stripMargin
     ) { statement =>
       statement.setObject(1, attemptId)
       statement.setString(2, owner.providerId.value)
@@ -1780,6 +1782,8 @@ final class ScheduleImportRepository private (
           statement.setNull(10, Types.DATE)
           statement.setNull(11, Types.DATE)
       setOptionalString(statement, 12, version.timeZone.map(_.getId))
+      setOptionalString(statement, 13, owner.regionId.map(_.value))
+      setOptionalString(statement, 14, owner.networkId.map(_.value))
     }
 
   private def insertCompletedReceipt(
@@ -1797,9 +1801,10 @@ final class ScheduleImportRepository private (
         |(attempt_id, provider_id, dataset_id, requested_version_id, feed_id,
         | admission_purpose, source_version_label, published_at, retrieved_at,
         | effective_start, effective_end, time_zone_id, content_identity_version,
-        | state, phase, content_identity, content_version_id, completed_at, updated_at)
+        | state, phase, content_identity, content_version_id, completed_at, updated_at,
+        | region_id, network_id)
         |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', 'complete', ?, ?,
-        |        clock_timestamp(), clock_timestamp())""".stripMargin
+        |        clock_timestamp(), clock_timestamp(), ?, ?)""".stripMargin
     ) { statement =>
       statement.setObject(1, attemptId)
       statement.setString(2, owner.providerId.value)
@@ -1821,6 +1826,8 @@ final class ScheduleImportRepository private (
       statement.setInt(13, contentIdentityVersion)
       statement.setBytes(14, contentIdentity)
       statement.setString(15, canonicalVersionId.value)
+      setOptionalString(statement, 16, owner.regionId.map(_.value))
+      setOptionalString(statement, 17, owner.networkId.map(_.value))
     }
 
   private def findAttempt(
@@ -1916,7 +1923,8 @@ final class ScheduleImportRepository private (
   ): ScheduleImportOwner =
     queryOne(
       connection,
-      """SELECT feed_id, admission_purpose FROM toolycity.schedule_import_attempt
+      """SELECT feed_id, admission_purpose, region_id, network_id
+        |FROM toolycity.schedule_import_attempt
         |WHERE attempt_id = ?""".stripMargin
     )(_.setObject(1, attemptId)) { result =>
       val providerId = ProviderId
@@ -1957,7 +1965,38 @@ final class ScheduleImportRepository private (
             "invalid_schedule",
             "stored import purpose is invalid"
           )
-      ScheduleImportOwner(providerId, datasetId, feedId, purpose)
+      val regionId = Option(result.getString(3)).map { value =>
+        RegionId
+          .from(value)
+          .fold(
+            _ =>
+              throw ScheduleImportFailure(
+                "invalid_schedule",
+                "stored schedule region is invalid"
+              ),
+            identity
+          )
+      }
+      val networkId = Option(result.getString(4)).map { value =>
+        NetworkId
+          .from(value)
+          .fold(
+            _ =>
+              throw ScheduleImportFailure(
+                "invalid_schedule",
+                "stored schedule network is invalid"
+              ),
+            identity
+          )
+      }
+      ScheduleImportOwner(
+        providerId,
+        datasetId,
+        feedId,
+        purpose,
+        regionId,
+        networkId
+      )
     }.getOrElse(
       throw ScheduleImportFailure(
         "interrupted",
@@ -2510,8 +2549,18 @@ final class ScheduleImportRepository private (
         |  AND feed.feed_id = ?
         |  AND dataset.source_format IN ('gtfs_schedule', 'json')
         |  AND provider.operational_state NOT IN ('unavailable', 'disabled')
-        |  AND provider.region_coverage_kind = 'provider_wide'
-        |  AND provider.network_coverage_kind = 'provider_wide'
+        |  AND ((provider.region_coverage_kind = 'provider_wide' AND ? IS NULL)
+        |    OR (provider.region_coverage_kind = 'subset' AND ? IS NOT NULL
+        |      AND (SELECT count(*) FROM toolycity.catalog_provider_region_coverage AS declared_region
+        |        WHERE declared_region.provider_id = provider.provider_id) = 1
+        |      AND EXISTS (SELECT 1 FROM toolycity.catalog_provider_region_coverage AS region
+        |        WHERE region.provider_id = provider.provider_id AND region.region_id = ?)))
+        |  AND ((provider.network_coverage_kind = 'provider_wide' AND ? IS NULL)
+        |    OR (provider.network_coverage_kind = 'subset' AND ? IS NOT NULL
+        |      AND (SELECT count(*) FROM toolycity.catalog_provider_network_coverage AS declared_network
+        |        WHERE declared_network.provider_id = provider.provider_id) = 1
+        |      AND EXISTS (SELECT 1 FROM toolycity.catalog_provider_network_coverage AS network
+        |        WHERE network.provider_id = provider.provider_id AND network.network_id = ?)))
         |  AND feed.feed_kind = 'static_schedule'
         |  AND feed.source_format IN ('gtfs_schedule', 'json')
         |  AND feed.update_semantics = 'not_applicable'
@@ -2520,7 +2569,17 @@ final class ScheduleImportRepository private (
         |  AND scope_dataset.dataset_id = dataset.dataset_id
         |  AND capability.capability = 'static_schedule'
         |  AND capability.support = 'supported'
-        |  AND capability.region_coverage_kind = 'provider_wide'
+        |  AND ((capability.region_coverage_kind = 'provider_wide' AND ? IS NULL)
+        |    OR (capability.region_coverage_kind = 'subset' AND ? IS NOT NULL
+        |      AND (SELECT count(*) FROM toolycity.catalog_feed_capability_region AS declared_region
+        |        WHERE declared_region.provider_id = capability.provider_id
+        |          AND declared_region.feed_id = capability.feed_id
+        |          AND declared_region.capability = capability.capability) = 1
+        |      AND EXISTS (SELECT 1 FROM toolycity.catalog_feed_capability_region AS region
+        |        WHERE region.provider_id = capability.provider_id
+        |          AND region.feed_id = capability.feed_id
+        |          AND region.capability = capability.capability
+        |          AND region.region_id = ?)))
         |  AND capability.mode_coverage_kind = 'provider_wide'
         |  AND ((? = 'production' AND provider.certification = 'verified')
         |    OR (? = 'controlled_validation'
@@ -2529,9 +2588,18 @@ final class ScheduleImportRepository private (
       statement.setString(1, owner.providerId.value)
       statement.setString(2, owner.datasetId.value)
       statement.setString(3, owner.feedId.value)
+      setOptionalString(statement, 4, owner.regionId.map(_.value))
+      setOptionalString(statement, 5, owner.regionId.map(_.value))
+      setOptionalString(statement, 6, owner.regionId.map(_.value))
+      setOptionalString(statement, 7, owner.networkId.map(_.value))
+      setOptionalString(statement, 8, owner.networkId.map(_.value))
+      setOptionalString(statement, 9, owner.networkId.map(_.value))
+      setOptionalString(statement, 10, owner.regionId.map(_.value))
+      setOptionalString(statement, 11, owner.regionId.map(_.value))
+      setOptionalString(statement, 12, owner.regionId.map(_.value))
       val purpose = encodePurpose(owner.purpose)
-      statement.setString(4, purpose)
-      statement.setString(5, purpose)
+      statement.setString(13, purpose)
+      statement.setString(14, purpose)
     }
     if admitted != 1L then
       throw ScheduleImportFailure(
@@ -2545,7 +2613,7 @@ final class ScheduleImportRepository private (
   ): Unit =
     val feed = queryOne(
       connection,
-      """SELECT attempt.feed_id
+      """SELECT attempt.feed_id, attempt.region_id, attempt.network_id
         |FROM toolycity.schedule_version AS version
         |JOIN toolycity.schedule_import_attempt AS attempt
         |  ON attempt.attempt_id = version.materializing_attempt_id
@@ -2555,7 +2623,13 @@ final class ScheduleImportRepository private (
       statement.setString(1, versionId.datasetId.providerId.value)
       statement.setString(2, versionId.datasetId.value)
       statement.setString(3, versionId.value)
-    }(_.getString(1)).getOrElse(
+    }(result =>
+      (
+        result.getString(1),
+        Option(result.getString(2)),
+        Option(result.getString(3))
+      )
+    ).getOrElse(
       throw ScheduleImportFailure(
         "invalid_schedule",
         "schedule version is not available for production"
@@ -2565,7 +2639,7 @@ final class ScheduleImportRepository private (
       versionId.datasetId.providerId,
       versionId.datasetId,
       FeedId
-        .from(versionId.datasetId.providerId, feed)
+        .from(versionId.datasetId.providerId, feed._1)
         .fold(
           _ =>
             throw ScheduleImportFailure(
@@ -2574,7 +2648,31 @@ final class ScheduleImportRepository private (
             ),
           identity
         ),
-      AdmissionPurpose.Production
+      AdmissionPurpose.Production,
+      feed._2.map(value =>
+        RegionId
+          .from(value)
+          .fold(
+            _ =>
+              throw ScheduleImportFailure(
+                "invalid_schedule",
+                "stored schedule region is invalid"
+              ),
+            identity
+          )
+      ),
+      feed._3.map(value =>
+        NetworkId
+          .from(value)
+          .fold(
+            _ =>
+              throw ScheduleImportFailure(
+                "invalid_schedule",
+                "stored schedule network is invalid"
+              ),
+            identity
+          )
+      )
     )
     validateCatalogAdmission(connection, owner)
 

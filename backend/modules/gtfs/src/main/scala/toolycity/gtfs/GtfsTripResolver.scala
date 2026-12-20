@@ -161,7 +161,8 @@ final class GtfsTripResolver[F[_]: Async] private (
                       val stopUpdates = resolveStopDelays(
                         update.stopUpdates,
                         value.reference,
-                        value.trip
+                        value.trip,
+                        snapshot.scope
                       )
                       TripUpdate
                         .from(
@@ -297,50 +298,81 @@ final class GtfsTripResolver[F[_]: Async] private (
     then F.pure(Left(GtfsTripResolutionError.InvalidScope))
     else
       val expectedNamespace = SourceNamespace.forDataset(scope.datasetId)
-      val referencesInScope = references.forall { reference =>
+      def usesNamespace(reference: TripReference, namespace: SourceNamespace) =
         val source = reference.source
-        source.namespace == expectedNamespace &&
-        source.tripId.forall(_.namespace == expectedNamespace) &&
-        source.routeId.forall(_.namespace == expectedNamespace) &&
-        source.directionId.forall(_.namespace == expectedNamespace) &&
-        source.newOccurrenceTripId.forall(_.namespace == expectedNamespace)
-      }
-      if !referencesInScope then
-        F.pure(Left(GtfsTripResolutionError.InvalidScope))
+        source.namespace == namespace &&
+        source.tripId.forall(_.namespace == namespace) &&
+        source.routeId.forall(_.namespace == namespace) &&
+        source.directionId.forall(_.namespace == namespace) &&
+        source.newOccurrenceTripId.forall(_.namespace == namespace)
+      def hasDatasetAuthority(reference: TripReference): Boolean =
+        usesNamespace(reference, expectedNamespace) &&
+          scope.hasReferenceAuthority(
+            expectedNamespace,
+            SourceReferenceRole.Trip
+          ) && scope.authorizesTripReference(reference)
+      def isUnresolvedFeedCandidate(reference: TripReference): Boolean =
+        scope.mayCarryUnresolvedTripCandidate(reference)
+      val validEvidence = references.forall(reference =>
+        hasDatasetAuthority(reference) || isUnresolvedFeedCandidate(reference)
+      )
+      if !validEvidence then F.pure(Left(GtfsTripResolutionError.InvalidScope))
       else
-        val lookupKeys = references.flatMap(lookupKey).distinct
-        val dates = lookupKeys.map(_.date).distinct
-        val requiredReads =
-          if dates.isEmpty then 0L
-          else 1L + dates.size.toLong + 2L * lookupKeys.size.toLong
-        if requiredReads > maxEvidenceReads.toLong then
-          F.pure(Left(GtfsTripResolutionError.ReadLimitExceeded))
-        else
-          loadVersions(
-            scope.datasetId,
-            lookupKeys,
-            sourceFeedVersionHint,
-            deadline
+        val authorized = references.zipWithIndex.collect {
+          case (reference, index) if hasDatasetAuthority(reference) =>
+            index -> reference
+        }
+        if authorized.isEmpty then
+          F.pure(
+            Right(
+              references.map(reference =>
+                GtfsResolvedTripReference(reference, None)
+              )
+            )
           )
-            .flatMap {
-              case Left(error)     => F.pure(Left(error))
-              case Right(versions) =>
-                loadTripEvidence(
-                  versions,
-                  lookupKeys,
-                  sourceFeedVersionHint,
-                  deadline
-                ).map(_.map { evidence =>
-                  references.map { reference =>
-                    resolveOne(
-                      reference,
-                      versions,
-                      evidence,
-                      sourceFeedVersionHint
-                    )
-                  }
-                })
-            }
+        else
+          val authorizedReferences = authorized.map(_._2)
+          val lookupKeys = authorizedReferences.flatMap(lookupKey).distinct
+          val dates = lookupKeys.map(_.date).distinct
+          val requiredReads =
+            if dates.isEmpty then 0L
+            else 1L + dates.size.toLong + 2L * lookupKeys.size.toLong
+          if requiredReads > maxEvidenceReads.toLong then
+            F.pure(Left(GtfsTripResolutionError.ReadLimitExceeded))
+          else
+            loadVersions(
+              scope.datasetId,
+              lookupKeys,
+              sourceFeedVersionHint,
+              deadline
+            )
+              .flatMap {
+                case Left(error)     => F.pure(Left(error))
+                case Right(versions) =>
+                  loadTripEvidence(
+                    versions,
+                    lookupKeys,
+                    sourceFeedVersionHint,
+                    deadline
+                  ).map(_.map { evidence =>
+                    val resolved = authorizedReferences.map { reference =>
+                      resolveOne(
+                        reference,
+                        versions,
+                        evidence,
+                        sourceFeedVersionHint
+                      )
+                    }
+                    val resolvedByIndex =
+                      authorized.map(_._1).zip(resolved).toMap
+                    references.zipWithIndex.map { case (reference, index) =>
+                      resolvedByIndex.getOrElse(
+                        index,
+                        GtfsResolvedTripReference(reference, None)
+                      )
+                    }
+                  })
+              }
 
   private def lookupKey(reference: TripReference): Option[LookupKey] =
     if reference == null then None
@@ -659,7 +691,8 @@ final class GtfsTripResolver[F[_]: Async] private (
   private def resolveStopDelays(
       updates: Vector[StopTimeUpdate],
       reference: TripReference,
-      trip: Option[Trip]
+      trip: Option[Trip],
+      scope: FeedSnapshotScope
   ): Vector[StopTimeUpdate] =
     updates.map { update =>
       if update.kind != StopUpdateKind.Timed then update
@@ -670,7 +703,8 @@ final class GtfsTripResolver[F[_]: Async] private (
             update.stop,
             ScheduledEventKind.Arrival,
             reference,
-            trip
+            trip,
+            scope
           )
         )
         val departure = update.departure.map(event =>
@@ -679,7 +713,8 @@ final class GtfsTripResolver[F[_]: Async] private (
             update.stop,
             ScheduledEventKind.Departure,
             reference,
-            trip
+            trip,
+            scope
           )
         )
         StopTimeUpdate
@@ -692,15 +727,32 @@ final class GtfsTripResolver[F[_]: Async] private (
       stop: SourceStopReference,
       kind: ScheduledEventKind,
       reference: TripReference,
-      trip: Option[Trip]
+      trip: Option[Trip],
+      scope: FeedSnapshotScope
   ): StopTimeEvent =
     event.prediction match
       case Some(TimePrediction.UnresolvedDelay(delay)) =>
-        trip.flatMap(value =>
-          ScheduledStopOccurrence
-            .from(reference, value, stop, kind)
-            .toOption
-        ) match
+        trip
+          .flatMap { value =>
+            val scheduledStopNamespace =
+              SourceNamespace.forDataset(value.scheduleVersionId.datasetId)
+            val suppliedStopAuthorized = stop.stopId.forall(id =>
+              scope
+                .hasReferenceAuthority(id.namespace, SourceReferenceRole.Stop)
+            )
+            val scheduledStopAuthorized = scope.hasReferenceAuthority(
+              scheduledStopNamespace,
+              SourceReferenceRole.Stop
+            )
+            Option.when(suppliedStopAuthorized && scheduledStopAuthorized)(
+              value
+            )
+          }
+          .flatMap(value =>
+            ScheduledStopOccurrence
+              .from(reference, value, stop, kind)
+              .toOption
+          ) match
           case None             => event
           case Some(occurrence) =>
             StopTimeEvent

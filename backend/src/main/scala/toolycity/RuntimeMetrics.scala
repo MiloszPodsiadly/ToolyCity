@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.{
 }
 import scala.concurrent.duration.FiniteDuration
 import toolycity.persistence.*
+import toolycity.provider.krakow.*
 
 final class RuntimeMetrics private (
     state: Ref[IO, RuntimeMetrics.State],
@@ -56,6 +57,12 @@ final class RuntimeMetrics private (
     yield (growth -> reason) -> new LongAdder
   )
   private val storage = new AtomicReference[StorageGauge](StorageGauge.empty)
+  private val krakowFeedMetrics = Map.from(
+    for
+      dataset <- KrakowDatasetCode.values.toList
+      feedKind <- KrakowFeedKind.values.toList
+    yield KrakowFeedMetricKey(dataset, feedKind) -> new KrakowFeedMetrics
+  )
 
   def probes(samples: List[ProbeSample]): IO[Unit] =
     state
@@ -132,6 +139,100 @@ final class RuntimeMetrics private (
     importPhases(phase).increment()
 
   def importBatchCompleted(): Unit = importBatches.increment()
+
+  def recordKrakowValidation(report: KrakowValidationSessionReport): Unit =
+    if report != null then
+      report.feeds.foreach { result =>
+        val key = for
+          dataset <- KrakowDatasetCode.values.find(_.value == result.dataset)
+          feedKind <- KrakowFeedKind.values.find(_.key == result.feedKind)
+        yield KrakowFeedMetricKey(dataset, feedKind)
+        key.flatMap(krakowFeedMetrics.get).foreach { metrics =>
+          val outcome = boundedKrakowOutcome(result.outcome)
+          metrics.operations(outcome).increment()
+          metrics.httpAttempts.add(nonNegative(result.attempts).toLong)
+          metrics.wireBytes.add(nonNegative(result.bytes))
+          metrics.operationDuration.record(result.elapsed.toNanos)
+          metrics.fetchDuration.record(result.fetchDuration.toNanos)
+          metrics.parseDuration.record(result.parseDuration.toNanos)
+          if Set("normalized", "partial", "valid_empty")
+              .contains(result.outcome)
+          then
+            result.normalizedEntities
+              .filter(_ >= 0L)
+              .foreach(metrics.acceptedEntities.add)
+          metrics.lastHttpStatus.set(httpStatusLabel(result.httpStatus))
+          metrics.observed.set(1)
+        }
+      }
+      report.operationalStates.foreach { state =>
+        val key = for
+          dataset <- KrakowDatasetCode.values.find(_.value == state.dataset)
+          feedKind <- KrakowFeedKind.values.find(_.key == state.feedKind)
+        yield KrakowFeedMetricKey(dataset, feedKind)
+        key.flatMap(krakowFeedMetrics.get).foreach { metrics =>
+          metrics.lastFreshness.set(state.freshness)
+          metrics.lastEntityAgeSeconds.set(ageSeconds(state.freshnessAge))
+          metrics.lastSourceAgeSeconds.set(ageSeconds(state.sourceTimestampAge))
+          metrics.lastTransportAvailable.set(
+            if state.lastAttemptAt.nonEmpty then
+              if state.lastTransportSucceeded then 1.0 else 0.0
+            else Double.NaN
+          )
+          metrics.lastHttpStatus.set(httpStatusLabel(state.lastHttpStatus))
+          state.resolutionDuration
+            .foreach(value => metrics.resolutionDuration.record(value.toNanos))
+        }
+      }
+
+  def renderKrakowProviderMetrics: String =
+    krakowFeedMetrics.toList
+      .filter { case (_, metrics) => metrics.observed.get() == 1 }
+      .sortBy { case (key, _) => (key.dataset.value, key.feedKind.key) }
+      .flatMap { case (key, metrics) =>
+        val labels =
+          s"provider=\"ztp_krakow\",dataset=\"${key.dataset.value}\",feed_kind=\"${key.feedKind.key}\""
+        val operations = KrakowOperationOutcomes.map { outcome =>
+          s"toolycity_provider_feed_operations_total{$labels,outcome=\"$outcome\"} ${metrics.operations(outcome).sum()}"
+        }
+        val freshness = KrakowFeedFreshness.values.toList.map { value =>
+          val label = value.toString.toLowerCase(Locale.ROOT)
+          s"toolycity_provider_feed_freshness{$labels,state=\"$label\"} ${
+              if metrics.lastFreshness.get() == value then 1 else 0
+            }"
+        }
+        val status = List("200", "304", "other", "none").map { label =>
+          s"toolycity_provider_feed_last_http_status{$labels,status=\"$label\"} ${
+              if metrics.lastHttpStatus.get() == label then 1 else 0
+            }"
+        }
+        operations ++ List(
+          s"toolycity_provider_feed_http_attempts_total{$labels} ${metrics.httpAttempts.sum()}",
+          s"toolycity_provider_feed_wire_bytes_total{$labels} ${metrics.wireBytes.sum()}",
+          s"toolycity_provider_feed_accepted_entities_total{$labels} ${metrics.acceptedEntities.sum()}"
+        ) ++ durationMetrics(
+          "toolycity_provider_feed_operation_duration_seconds",
+          metrics.operationDuration,
+          labels
+        ) ++ durationMetrics(
+          "toolycity_provider_feed_fetch_duration_seconds",
+          metrics.fetchDuration,
+          labels
+        ) ++ durationMetrics(
+          "toolycity_provider_feed_parse_duration_seconds",
+          metrics.parseDuration,
+          labels
+        ) ++ durationMetrics(
+          "toolycity_provider_feed_resolution_duration_seconds",
+          metrics.resolutionDuration,
+          labels
+        ) ++ List(
+          s"toolycity_provider_feed_transport_available{$labels} ${metrics.lastTransportAvailable.get()}",
+          s"toolycity_provider_feed_entity_age_seconds{$labels} ${metrics.lastEntityAgeSeconds.get()}",
+          s"toolycity_provider_feed_source_timestamp_age_seconds{$labels} ${metrics.lastSourceAgeSeconds.get()}"
+        ) ++ freshness ++ status
+      }
+      .mkString("", "\n", "\n")
 
   def measurementAccepted(
       growth: StorageGrowthKind,
@@ -278,7 +379,8 @@ final class RuntimeMetrics private (
       outcomes ++ reasons
     }
     val storageMetrics = storage.get().render(Instant.now())
-    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ admissions ++ storageMetrics)
+    val providerMetrics = renderKrakowProviderMetrics.linesIterator.toList
+    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ admissions ++ storageMetrics ++ providerMetrics)
       .mkString("", "\n", "\n")
 
   private def outcomeMetrics(
@@ -297,6 +399,29 @@ final class RuntimeMetrics private (
       s"${name}_count ${counter.count.sum()}",
       s"${name}_sum ${counter.seconds.sum()}"
     )
+
+  private def durationMetrics(
+      name: String,
+      counter: DurationCounter,
+      labels: String
+  ): List[String] =
+    List(
+      s"${name}_count{$labels} ${counter.count.sum()}",
+      s"${name}_sum{$labels} ${counter.seconds.sum()}"
+    )
+
+  private def boundedKrakowOutcome(value: String): String =
+    if KrakowOperationOutcomes.contains(value) then value
+    else "other"
+
+  private def httpStatusLabel(status: Option[Int]): String = status match
+    case Some(200) => "200"
+    case Some(304) => "304"
+    case Some(_)   => "other"
+    case None      => "none"
+
+  private def ageSeconds(age: Option[FiniteDuration]): Double =
+    age.fold(Double.NaN)(_.toNanos.toDouble / 1e9)
 
   private def growthLabelName(growth: StorageGrowthKind): String = growth match
     case StorageGrowthKind.ScheduleImport  => "schedule_import"
@@ -320,6 +445,55 @@ final class RuntimeMetrics private (
   private def nonNegative(value: Int): Int = math.max(0, value)
 
 object RuntimeMetrics:
+  private val KrakowOperationOutcomes = Vector(
+    "normalized",
+    "valid_empty",
+    "partial",
+    "unchanged",
+    "not_modified",
+    "unavailable",
+    "rate_limited",
+    "timeout",
+    "unauthorized",
+    "forbidden",
+    "invalid_payload",
+    "normalization_failed",
+    "capability_unverified",
+    "unsupported_capability",
+    "unsupported_feed_semantics",
+    "session_time_cap",
+    "realtime_time_cap",
+    "http_attempt_cap",
+    "wire_byte_cap",
+    "static_download_cap",
+    "other"
+  )
+
+  private final case class KrakowFeedMetricKey(
+      dataset: KrakowDatasetCode,
+      feedKind: KrakowFeedKind
+  )
+
+  private final class KrakowFeedMetrics:
+    val operations = KrakowOperationOutcomes.map(_ -> new LongAdder).toMap
+    val httpAttempts = new LongAdder
+    val wireBytes = new LongAdder
+    val acceptedEntities = new LongAdder
+    val operationDuration = new DurationCounter
+    val fetchDuration = new DurationCounter
+    val parseDuration = new DurationCounter
+    val resolutionDuration = new DurationCounter
+    val lastFreshness = new AtomicReference[KrakowFeedFreshness](
+      KrakowFeedFreshness.Unknown
+    )
+    val lastTransportAvailable = new AtomicReference[Double](Double.NaN)
+    val lastEntityAgeSeconds = new AtomicReference[Double](Double.NaN)
+    val lastSourceAgeSeconds = new AtomicReference[Double](Double.NaN)
+    val lastHttpStatus = new AtomicReference[String]("none")
+    val observed = new AtomicInteger(0)
+
+  private val OperationOutcomes = KrakowOperationOutcomes
+
   private def outcomeCounters(): Map[TelemetryOutcome, LongAdder] =
     TelemetryOutcome.values.map(_ -> new LongAdder).toMap
 

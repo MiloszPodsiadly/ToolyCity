@@ -248,6 +248,17 @@ final class FeedSnapshotScope private (
       role: SourceReferenceRole
   ): Boolean = authorized.authorizes(namespace, role)
 
+  def hasReferenceAuthority(
+      namespace: SourceNamespace,
+      role: SourceReferenceRole
+  ): Boolean = authorized.hasReferenceAuthority(namespace, role)
+
+  def mayCarryUnresolvedTripCandidate(reference: TripReference): Boolean =
+    authorized.mayCarryUnresolvedTripCandidate(reference)
+
+  def authorizesTripReference(reference: TripReference): Boolean =
+    authorized.authorizesTripReference(reference)
+
   private[domain] def covers(network: NetworkId): Boolean =
     authorized.covers(network)
 
@@ -493,7 +504,9 @@ object FeedSnapshot:
   private def validTripReference(
       reference: TripReference,
       scope: FeedSnapshotScope
-  ): Boolean = scope.authorized.authorizesTripReference(reference)
+  ): Boolean =
+    scope.authorized.mayCarryUnresolvedTripCandidate(reference) ||
+      scope.authorized.authorizesTripReference(reference)
 
   private def validVehicleReferences(
       vehicleId: Option[VehicleId],
@@ -504,7 +517,8 @@ object FeedSnapshot:
     vehicleId.forall(scope.authorized.authorizesVehicle) &&
       tripReference.forall(validTripReference(_, scope)) &&
       stopId.forall(id =>
-        authorized(scope, id.namespace, SourceReferenceRole.Stop)
+        id.namespace == scope.identityNamespace ||
+          authorized(scope, id.namespace, SourceReferenceRole.Stop)
       )
 
   private def validTripUpdateReferences(
@@ -522,7 +536,8 @@ object FeedSnapshot:
       ) &&
       update.stopUpdates.forall(
         _.stop.stopId.forall(id =>
-          authorized(scope, id.namespace, SourceReferenceRole.Stop)
+          id.namespace == scope.identityNamespace ||
+            authorized(scope, id.namespace, SourceReferenceRole.Stop)
         )
       ) &&
       update.stopUpdates.forall(stop =>
@@ -550,15 +565,19 @@ object FeedSnapshot:
       scope: FeedSnapshotScope
   ): Boolean =
     alert.id.forall(id =>
-      authorized(scope, id.namespace, SourceReferenceRole.Alert)
+      id.namespace == scope.identityNamespace ||
+        authorized(scope, id.namespace, SourceReferenceRole.Alert)
     ) && alert.selectors.toVector.flatten.forall(_.targets.forall {
       case AlertTarget.Network(network) => scope.covers(network)
       case AlertTarget.Agency(id)       =>
+        id.namespace == scope.identityNamespace ||
         authorized(scope, id.namespace, SourceReferenceRole.Agency)
       case AlertTarget.Route(id) =>
+        id.namespace == scope.identityNamespace ||
         authorized(scope, id.namespace, SourceReferenceRole.Route)
       case AlertTarget.Trip(reference) => validTripReference(reference, scope)
       case AlertTarget.Stop(id)        =>
+        id.namespace == scope.identityNamespace ||
         authorized(scope, id.namespace, SourceReferenceRole.Stop)
     })
 

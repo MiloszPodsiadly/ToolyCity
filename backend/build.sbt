@@ -58,6 +58,7 @@ lazy val gtfs = (project in file("modules/gtfs"))
   .dependsOn(domain, providerSpi)
   .settings(
     name := "toolycity-gtfs",
+    Test / parallelExecution := false,
     libraryDependencies ++= Seq(
       "org.typelevel" %% "cats-effect" % catsEffectVersion,
       "co.fs2" %% "fs2-core" % fs2Version,
@@ -66,11 +67,22 @@ lazy val gtfs = (project in file("modules/gtfs"))
     ) ++ effectTestLibraries
   )
 
+lazy val krakowProvider = (project in file("modules/provider-krakow"))
+  .dependsOn(domain, providerSpi, gtfs)
+  .settings(
+    name := "toolycity-provider-krakow",
+    Test / parallelExecution := false,
+    libraryDependencies ++= Seq(
+      "org.http4s" %% "http4s-ember-client" % http4sVersion
+    ) ++ effectTestLibraries
+  )
+
 lazy val root = (project in file("."))
-  .aggregate(domain, providerSpi, persistence, gtfs)
-  .dependsOn(providerSpi, persistence, domain, gtfs)
+  .aggregate(domain, providerSpi, persistence, gtfs, krakowProvider)
+  .dependsOn(providerSpi, persistence, domain, gtfs, krakowProvider)
   .settings(
     name := "toolycity-backend",
+    Compile / mainClass := Some("toolycity.Main"),
     Compile / run / fork := true,
     runtimeDistribution := Def.uncached {
       val _ = (Compile / compile).value
@@ -84,12 +96,15 @@ lazy val root = (project in file("."))
       val persistenceJar =
         converter.toPath((persistence / Compile / packageBin).value).toFile
       val gtfsJar = converter.toPath((gtfs / Compile / packageBin).value).toFile
+      val krakowProviderJar =
+        converter.toPath((krakowProvider / Compile / packageBin).value).toFile
       val projectJars = Vector(
         applicationJar,
         domainJar,
         providerSpiJar,
         persistenceJar,
-        gtfsJar
+        gtfsJar,
+        krakowProviderJar
       ).map { jar =>
         require(
           jar.isFile,
@@ -105,7 +120,8 @@ lazy val root = (project in file("."))
         (domain / Compile / classDirectory).value,
         (providerSpi / Compile / classDirectory).value,
         (persistence / Compile / classDirectory).value,
-        (gtfs / Compile / classDirectory).value
+        (gtfs / Compile / classDirectory).value,
+        (krakowProvider / Compile / classDirectory).value
       ).map(_.getCanonicalFile)
       val unhandledDirectories =
         classpath.filter(_.isDirectory).filterNot { entry =>
@@ -162,6 +178,7 @@ lazy val root = (project in file("."))
         applicationJar,
         Set(
           "toolycity/Main.class",
+          "toolycity/KrakowProviderBootstrap$.class",
           "toolycity/HealthProbe.class",
           "db/migration/V1__grant_foundation_access.sql",
           "db/migration/V9__persistence_admission_hardening.sql",
@@ -172,7 +189,8 @@ lazy val root = (project in file("."))
           "db/migration/V15__atomic_realtime_authorization.sql",
           "db/migration/V16__atomic_schedule_import_authorization.sql",
           "db/migration/V20__canonical_schedule_retention_age.sql",
-          "db/migration/V21__backfill_canonical_schedule_retention_age.sql"
+          "db/migration/V21__backfill_canonical_schedule_retention_age.sql",
+          "db/migration/V22__schedule_import_geographic_scope.sql"
         )
       )
       requireEntries(domainJar, Set("toolycity/domain/ProviderMetadata.class"))
@@ -187,6 +205,22 @@ lazy val root = (project in file("."))
       requireEntries(
         gtfsJar,
         Set("toolycity/gtfs/GtfsLimits.class")
+      )
+      requireEntries(
+        krakowProviderJar,
+        Set(
+          "toolycity/provider/krakow/KrakowProviderCatalog$.class",
+          "toolycity/provider/krakow/KrakowHttpTransport$.class",
+          "toolycity/provider/krakow/KrakowHttpTransport.class",
+          "toolycity/provider/krakow/KrakowValidationSession$.class",
+          "toolycity/provider/krakow/KrakowValidationSession.class",
+          "toolycity/provider/krakow/KrakowValidationSessionConfig$.class",
+          "toolycity/provider/krakow/KrakowValidationSessionConfig.class",
+          "toolycity/provider/krakow/KrakowFeedOperationalState.class",
+          "toolycity/provider/krakow/KrakowFeedFreshness.class",
+          "toolycity/provider/krakow/KrakowTimestampQuality.class",
+          "toolycity/provider/krakow/KrakowStaticDateCoverage.class"
+        )
       )
       val realtimeFeedMessageClass =
         "com/google/transit/realtime/GtfsRealtime$FeedMessage.class"

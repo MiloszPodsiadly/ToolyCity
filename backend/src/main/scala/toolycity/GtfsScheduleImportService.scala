@@ -1,62 +1,26 @@
 package toolycity
 
 import cats.effect.{IO, Resource}
-import fs2.Stream
-import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
 import java.time.{Instant, LocalDate}
-import java.time.temporal.ChronoUnit
-import java.util.HexFormat
 import java.util.UUID
+import scala.concurrent.duration.*
 import toolycity.domain.*
 import toolycity.gtfs.*
-import toolycity.persistence.ScheduleImportFailure
+import toolycity.persistence.*
 import toolycity.provider.*
 
-private[toolycity] object GtfsArchiveIdentity:
-  private def purposeCode(purpose: AdmissionPurpose): String = purpose match
-    case AdmissionPurpose.Production           => "production"
-    case AdmissionPurpose.ControlledValidation => "controlled-validation"
+private[toolycity] final case class GtfsAcceptedImportEvidence(
+    attemptId: UUID,
+    owner: ScheduleImportOwner,
+    version: ScheduleVersion,
+    normalizedContentIdentity: Array[Byte],
+    acceptedVersionId: ScheduleVersionId
+)
 
-  def versionId(
-      request: ScheduleRequest,
-      archiveFingerprint: String
-  ): Either[DomainError, ScheduleVersionId] =
-    if request == null || archiveFingerprint == null ||
-      !archiveFingerprint.matches("[a-f0-9]{64}")
-    then Left(InvalidSchedule("GTFS archive fingerprint is invalid"))
-    else
-      val scope = List(
-        request.providerId.value,
-        request.datasetId.value,
-        request.feedId.value,
-        purposeCode(request.purpose)
-      ).mkString("\u0000")
-      val scopeFingerprint = HexFormat
-        .of()
-        .formatHex(
-          MessageDigest
-            .getInstance("SHA-256")
-            .digest(scope.getBytes(StandardCharsets.UTF_8))
-        )
-      ScheduleVersionId.from(
-        request.datasetId,
-        s"gtfs-$archiveFingerprint-$scopeFingerprint"
-      )
-
-  def matches(
-      request: ScheduleRequest,
-      versionId: ScheduleVersionId,
-      archiveFingerprint: String
-  ): Boolean =
-    versionId != null &&
-      versionId == versionIdFor(request, archiveFingerprint)
-
-  private def versionIdFor(
-      request: ScheduleRequest,
-      archiveFingerprint: String
-  ): ScheduleVersionId =
-    versionId(request, archiveFingerprint).fold(_ => null, identity)
+private[toolycity] final case class GtfsScheduleImportResult(
+    versionId: ScheduleVersionId,
+    acceptedEvidence: Option[GtfsAcceptedImportEvidence]
+)
 
 /** Content-addressed bridge from bounded GTFS bytes to TC-003 schedule import.
   */
@@ -69,34 +33,49 @@ final class GtfsScheduleImportService private (
       input: GtfsScheduleInput[IO],
       retrievedAt: Instant
   ): IO[ScheduleVersionId] =
-    GtfsParserConcurrency
-      .permit[IO](limits.maxConcurrentAcquisitions, limits.maxElapsed)
-      .use(_ => importScheduleWithinLimit(attemptId, input, retrievedAt))
-      .handleErrorWith {
-        case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
-          IO.raiseError(
-            ScheduleImportFailure(
-              "limit_exceeded",
-              "GTFS acquisition exceeded its configured time limit"
-            )
-          )
-        case error => IO.raiseError(error)
-      }
-      .timeoutTo(
-        limits.maxElapsed,
-        IO.raiseError(
-          ScheduleImportFailure(
-            "limit_exceeded",
-            "GTFS acquisition exceeded its configured time limit"
-          )
+    importScheduleWithEvidence(attemptId, input, retrievedAt).map(_.versionId)
+
+  private[toolycity] def importScheduleWithEvidence(
+      attemptId: UUID,
+      input: GtfsScheduleInput[IO],
+      retrievedAt: Instant,
+      remainingBudget: Option[FiniteDuration] = None
+  ): IO[GtfsScheduleImportResult] =
+    val budget =
+      remainingBudget.fold(limits.maxElapsed)(_.min(limits.maxElapsed))
+    if budget <= Duration.Zero then
+      IO.raiseError(
+        ScheduleImportFailure(
+          "limit_exceeded",
+          "GTFS acquisition exceeded its configured time limit"
         )
       )
+    else
+      GtfsParserConcurrency
+        .permit[IO](limits.maxConcurrentAcquisitions, budget)
+        .use { ownership =>
+          ownership.within(
+            importScheduleWithinLimit(attemptId, input, retrievedAt, ownership),
+            IO.raiseError(new GtfsParserConcurrency.CapacityDeadlineExceeded)
+          )
+        }
+        .handleErrorWith {
+          case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
+            IO.raiseError(
+              ScheduleImportFailure(
+                "limit_exceeded",
+                "GTFS acquisition exceeded its configured time limit"
+              )
+            )
+          case error => IO.raiseError(error)
+        }
 
   private def importScheduleWithinLimit(
       attemptId: UUID,
       input: GtfsScheduleInput[IO],
-      retrievedAt: Instant
-  ): IO[ScheduleVersionId] =
+      retrievedAt: Instant,
+      ownership: GtfsParserConcurrency.Ownership
+  ): IO[GtfsScheduleImportResult] =
     if attemptId == null || input == null || retrievedAt == null then
       IO.raiseError(
         ScheduleImportFailure(
@@ -114,73 +93,25 @@ final class GtfsScheduleImportService private (
           )
         )
       else
-        preflight(input).flatMap { bytes =>
-          for
-            digest <- IO.blocking(
-              HexFormat
-                .of()
-                .formatHex(
-                  MessageDigest.getInstance("SHA-256").digest(bytes)
-                )
-            )
-            id <- IO.fromEither(
-              GtfsArchiveIdentity
-                .versionId(request, digest)
-                .left
-                .map(_ =>
+        preflight(input, ownership).flatMap { bytes =>
+          GtfsSchedulePreparation
+            .prepare[IO](request, bytes, retrievedAt, limits, ownership)
+            .flatMap {
+              case Left(_) =>
+                IO.raiseError(
                   ScheduleImportFailure(
                     "invalid_schedule",
                     "schedule content identity could not be created"
                   )
                 )
-            )
-            replayBudget = GtfsScheduleParser.replayBudget(limits)
-            parsed <-
-              if limits.maxReplayPasses <
-                  GtfsScheduleParser.ImportReplayPasses
-              then
-                IO.pure(
-                  Left(
-                    failure(GtfsFailureCategory.LimitExceeded)
-                  )
-                )
-              else
-                val parserVersion = ScheduleVersion
-                  .from(id, None, None, None, None, request.datasetTimeZone)
-                  .fold(_ => null, identity)
-                if parserVersion == null then
-                  IO.pure(Left(failure(GtfsFailureCategory.InvalidReference)))
-                else
-                  GtfsScheduleParser.metadataFromBytes[IO](
-                    request,
-                    parserVersion,
-                    bytes,
-                    limits,
-                    Some(replayBudget)
-                  )
-            result <- parsed match
-              case Left(failure) => importFailure(attemptId, input, failure, id)
-              case Right(metadata) =>
-                val finalVersion = version(
-                  id,
-                  metadata,
-                  retrievedAt.truncatedTo(ChronoUnit.MICROS)
-                )
-                for
-                  acquired <- GtfsScheduleParser.acquisitionFromBytes[IO](
-                    request,
-                    finalVersion,
-                    bytes,
-                    limits,
-                    Some(replayBudget),
-                    Some(metadata)
-                  )
-                  imported <- acquired match
-                    case Left(error) =>
-                      imports.importSchedule(
+              case Right(prepared) =>
+                prepared.acquisition match
+                  case Left(error) =>
+                    imports
+                      .importSchedule(
                         attemptId,
                         request,
-                        finalVersion,
+                        prepared.version,
                         Resource.pure(
                           Left(error): Either[
                             ProviderError,
@@ -188,50 +119,112 @@ final class GtfsScheduleImportService private (
                           ]
                         )
                       )
-                    case Right(value) =>
-                      imports
-                        .contentIdentityFor(
-                          request,
-                          finalVersion,
-                          value.chunks,
-                          limits.maxIdentityStateBytes
+                      .map(versionId =>
+                        GtfsScheduleImportResult(versionId, None)
+                      )
+                  case Right(value) if prepared.parseFailure.nonEmpty =>
+                    imports
+                      .importSchedule(
+                        attemptId,
+                        request,
+                        prepared.version,
+                        Resource.pure(
+                          Right(value): Either[
+                            ProviderError,
+                            ScheduleAcquisition[IO]
+                          ]
                         )
-                        .attempt
-                        .flatMap {
-                          case Right(normalizedIdentity) =>
-                            imports.importContentAddressedSchedule(
+                      )
+                      .map(versionId =>
+                        GtfsScheduleImportResult(versionId, None)
+                      )
+                  case Right(value) =>
+                    imports
+                      .contentIdentityFor(
+                        request,
+                        prepared.version,
+                        value.chunks,
+                        limits.maxIdentityStateBytes
+                      )
+                      .attempt
+                      .flatMap {
+                        case Right(normalizedIdentity) =>
+                          val owner = ScheduleImportOwner(
+                            request.providerId,
+                            request.datasetId,
+                            request.feedId,
+                            request.purpose,
+                            request.sourceScope.region,
+                            request.sourceScope.network
+                          )
+                          imports
+                            .importContentAddressedSchedule(
                               attemptId,
                               request,
-                              finalVersion,
+                              prepared.version,
                               Resource.pure(
                                 Right(value): Either[
                                   ProviderError,
                                   ScheduleAcquisition[IO]
                                 ]
                               ),
-                              digest,
+                              prepared.archiveFingerprint,
                               normalizedIdentity
                             )
-                          case Left(error) =>
-                            imports
-                              .importSchedule(
-                                attemptId,
-                                request,
-                                finalVersion,
-                                Resource.pure(
-                                  Left(malformed(request)): Either[
-                                    ProviderError,
-                                    ScheduleAcquisition[IO]
-                                  ]
+                            .map { versionId =>
+                              GtfsScheduleImportResult(
+                                versionId,
+                                Some(
+                                  GtfsAcceptedImportEvidence(
+                                    attemptId,
+                                    owner,
+                                    prepared.version,
+                                    normalizedIdentity.clone(),
+                                    versionId
+                                  )
                                 )
                               )
-                              .attempt *> IO.raiseError[ScheduleVersionId](
-                              error
+                            }
+                        case Left(error) =>
+                          imports
+                            .importSchedule(
+                              attemptId,
+                              request,
+                              prepared.version,
+                              Resource.pure(
+                                Left(malformed(request)): Either[
+                                  ProviderError,
+                                  ScheduleAcquisition[IO]
+                                ]
+                              )
                             )
-                        }
-                yield imported
-          yield result
+                            .attempt *> IO.raiseError[GtfsScheduleImportResult](
+                            error
+                          )
+                      }
+            }
         }
+
+  private[toolycity] def acceptedEvidenceUsable(
+      evidence: GtfsAcceptedImportEvidence,
+      request: ScheduleRequest
+  ): IO[Boolean] =
+    if evidence == null || request == null ||
+      evidence.owner.providerId != request.providerId ||
+      evidence.owner.datasetId != request.datasetId ||
+      evidence.owner.feedId != request.feedId ||
+      evidence.owner.purpose != request.purpose ||
+      evidence.owner.regionId != request.sourceScope.region ||
+      evidence.owner.networkId != request.sourceScope.network
+    then IO.pure(false)
+    else
+      imports.acceptedSourceVersionUsable(
+        evidence.attemptId,
+        evidence.owner,
+        evidence.version,
+        evidence.normalizedContentIdentity,
+        evidence.acceptedVersionId
+      )
 
   def activate(versionId: ScheduleVersionId, serviceDate: LocalDate): IO[Unit] =
     imports.activate(versionId, serviceDate)
@@ -243,91 +236,37 @@ final class GtfsScheduleImportService private (
     imports.activeVersion(datasetId, serviceDate)
 
   private def preflight(
-      input: GtfsScheduleInput[IO]
-  ): IO[Array[Byte]] =
-    input.source.open
-      .use { source =>
-        source
-          .take(limits.maxCompressedZipBytes + 1L)
-          .compile
-          .to(Array)
-          .flatMap { bytes =>
-            if bytes.length.toLong > limits.maxCompressedZipBytes then
-              IO.raiseError(
-                ScheduleImportFailure(
-                  "limit_exceeded",
-                  "GTFS archive exceeds its configured input limit"
-                )
-              )
-            else IO.pure(bytes)
-          }
-      }
-      .handleErrorWith {
-        case error: ScheduleImportFailure => IO.raiseError(error)
-        case _                            =>
-          IO.raiseError(
-            ScheduleImportFailure(
-              "provider_error",
-              "GTFS archive could not be read"
-            )
-          )
-      }
-
-  private def version(
-      id: ScheduleVersionId,
-      metadata: GtfsScheduleMetadata,
-      retrievedAt: Instant
-  ): ScheduleVersion =
-    ScheduleVersion
-      .from(
-        id,
-        metadata.feedVersion,
-        None,
-        Some(retrievedAt),
-        metadata.effectivePeriod,
-        Some(metadata.timeZone)
-      )
-      .fold(
-        error => throw ScheduleImportFailure("invalid_schedule", error.message),
-        identity
-      )
-
-  private def importFailure(
-      attemptId: UUID,
       input: GtfsScheduleInput[IO],
-      failure: GtfsParseFailure,
-      versionId: ScheduleVersionId
-  ): IO[ScheduleVersionId] =
-    val version = ScheduleVersion
-      .from(versionId, None, None, None, None, input.request.datasetTimeZone)
-      .fold(
-        error => throw ScheduleImportFailure("invalid_schedule", error.message),
-        identity
-      )
-    val error =
-      failure.toProviderError(input.request.providerId, input.request.feedId)
-    val acquisition = ScheduleAcquisition.from[IO](
-      input.request,
-      version,
-      Stream.emit[IO, Either[ProviderError, ScheduleChunk]](Left(error))
-    )
-    acquisition match
-      case Left(_) =>
-        IO.raiseError(
-          ScheduleImportFailure(
-            "provider_error",
-            "GTFS schedule parsing failed"
-          )
-        )
-      case Right(value) =>
-        imports.importSchedule(
-          attemptId,
-          input.request,
-          version,
-          Resource.pure[IO, Either[ProviderError, ScheduleAcquisition[IO]]](
-            Right(value)
-          )
-        )
+      ownership: GtfsParserConcurrency.Ownership
+  ): IO[Array[Byte]] =
+    ownership.assertActive[IO] *>
+      input.source.open
+        .use { source =>
+          source
+            .take(limits.maxCompressedZipBytes + 1L)
+            .compile
+            .to(Array)
+            .flatMap { bytes =>
+              if bytes.length.toLong > limits.maxCompressedZipBytes then
+                IO.raiseError(
+                  ScheduleImportFailure(
+                    "limit_exceeded",
+                    "GTFS archive exceeds its configured input limit"
+                  )
+                )
+              else IO.pure(bytes)
+            }
+        }
+        .handleErrorWith {
+          case error: ScheduleImportFailure => IO.raiseError(error)
+          case _                            =>
+            IO.raiseError(
+              ScheduleImportFailure(
+                "provider_error",
+                "GTFS archive could not be read"
+              )
+            )
+        }
 
   private def malformed(request: ScheduleRequest): ProviderError =
     ProviderError.InvalidPayload(
@@ -335,9 +274,6 @@ final class GtfsScheduleImportService private (
       request.feedId,
       PayloadProblem.Malformed
     )
-
-  private def failure(category: GtfsFailureCategory): GtfsParseFailure =
-    GtfsParseFailure(GtfsDiagnostic(None, None, None, category))
 
 object GtfsScheduleImportService:
   def resource(

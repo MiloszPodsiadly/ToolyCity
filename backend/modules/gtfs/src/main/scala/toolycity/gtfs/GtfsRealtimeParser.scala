@@ -178,9 +178,8 @@ object GtfsRealtimeParser:
       envelope: Envelope
   ): Either[GtfsParseFailure, GtfsRealtimeSnapshot] =
     val authorized = input.scope.sourceScope
-    if authorized.region.nonEmpty || authorized.network.nonEmpty ||
-      authorized.mode.nonEmpty
-    then Left(failure(GtfsFailureCategory.UnsupportedSemantics))
+    if !authorized.isEntireDeclaredCoverageSelection then
+      Left(failure(GtfsFailureCategory.UnsupportedSemantics))
     else mapRequest(input, envelope)
 
   private def mapRequest[F[_]](
@@ -343,7 +342,18 @@ object GtfsRealtimeParser:
       receivedAt: Instant
   ): Either[MappingError, Mapped[VehicleObservation]] =
     val vehicle = entity.getVehicle
-    val datasetNamespace = SourceNamespace.forDataset(scope.datasetId)
+    val (tripNamespace, tripReferenceUnverified) = candidateNamespace(
+      scope,
+      Set(
+        SourceReferenceRole.Trip,
+        SourceReferenceRole.Route,
+        SourceReferenceRole.Direction
+      )
+    )
+    val (stopNamespace, stopReferenceUnverified) = candidateNamespace(
+      scope,
+      Set(SourceReferenceRole.Stop)
+    )
     val identityNamespace = scope.identityNamespace
     val descriptor =
       if vehicle.hasVehicle then Some(vehicle.getVehicle) else None
@@ -370,7 +380,7 @@ object GtfsRealtimeParser:
       )(SourceReferenceValue.from)
       tripResult <- optionalTripReference(
         if vehicle.hasTrip then Some(vehicle.getTrip) else None,
-        datasetNamespace,
+        tripNamespace,
         None
       )
       _ <- Either.cond(
@@ -382,7 +392,7 @@ object GtfsRealtimeParser:
       stopId <- traverseOption(
         if vehicle.hasStopId then Some(vehicle.getStopId) else None
       )(
-        StopId.from(datasetNamespace, _)
+        StopId.from(stopNamespace, _)
       )
       stopSequence <- optionalUnsignedSequence(
         vehicle.hasCurrentStopSequence,
@@ -488,7 +498,9 @@ object GtfsRealtimeParser:
     yield Mapped(
       observation,
       tripResult.unknown || supplementaryOmitted || stopStatus.exists(_._2) ||
-        occupancy.exists(isUnknownOccupancy)
+        occupancy.exists(isUnknownOccupancy) ||
+        (tripReferenceUnverified && vehicle.hasTrip) ||
+        (stopReferenceUnverified && vehicle.hasStopId)
     )
 
   private def mapTripUpdate(
@@ -498,7 +510,18 @@ object GtfsRealtimeParser:
       receivedAt: Instant
   ): Either[MappingError, Mapped[TripUpdate]] =
     val update = entity.getTripUpdate
-    val namespace = SourceNamespace.forDataset(scope.datasetId)
+    val (tripNamespace, tripReferenceUnverified) = candidateNamespace(
+      scope,
+      Set(
+        SourceReferenceRole.Trip,
+        SourceReferenceRole.Route,
+        SourceReferenceRole.Direction
+      )
+    )
+    val (stopNamespace, stopReferenceUnverified) = candidateNamespace(
+      scope,
+      Set(SourceReferenceRole.Stop)
+    )
     val vehicleDescriptor =
       if update.hasVehicle then Some(update.getVehicle) else None
     val vehicleSupplementaryOmitted = vehicleDescriptor.exists(value =>
@@ -514,7 +537,7 @@ object GtfsRealtimeParser:
         else None
       tripReference <- optionalTripReference(
         Some(update.getTrip),
-        namespace,
+        tripNamespace,
         tripProperties
       )
       vehicleId <- optionalVehicleId(
@@ -524,7 +547,7 @@ object GtfsRealtimeParser:
       stopResults <- traverseVector(
         update.getStopTimeUpdateList.asScala.toVector
       ) { stop =>
-        mapStopTimeUpdate(stop, namespace, tripReference.relationship)
+        mapStopTimeUpdate(stop, stopNamespace, tripReference.relationship)
       }
       metadata <- observationMetadata(
         scope,
@@ -549,7 +572,9 @@ object GtfsRealtimeParser:
     yield Mapped(
       result,
       tripReference.unknown || vehicleSupplementaryOmitted ||
-        stopResults.exists(_._2)
+        stopResults.exists(_._2) ||
+        (tripReferenceUnverified && update.hasTrip) ||
+        (stopReferenceUnverified && update.getStopTimeUpdateCount > 0)
     )
 
   private def mapStopTimeUpdate(
@@ -701,7 +726,16 @@ object GtfsRealtimeParser:
         alert.hasUrl || alert.hasTtsHeaderText || alert.hasTtsDescriptionText ||
           alert.hasImage || alert.hasImageAlternativeText ||
           alert.hasCauseDetail || alert.hasEffectDetail || alert.hasSeverityLevel
-      val namespace = SourceNamespace.forDataset(scope.datasetId)
+      val (namespace, referencesUnverified) = candidateNamespace(
+        scope,
+        Set(
+          SourceReferenceRole.Agency,
+          SourceReferenceRole.Route,
+          SourceReferenceRole.Stop,
+          SourceReferenceRole.Trip,
+          SourceReferenceRole.Direction
+        )
+      )
       for
         activePeriods <- traverseVector(
           (0 until alert.getActivePeriodCount)
@@ -760,7 +794,7 @@ object GtfsRealtimeParser:
           .map(_ => MappingError(GtfsFailureCategory.Malformed))
       yield Mapped(
         result,
-        selectors.exists(_._2) ||
+        referencesUnverified || selectors.exists(_._2) ||
           supplementaryOmitted ||
           unknownEnumNumber(alert, 6).nonEmpty ||
           unknownEnumNumber(alert, 7).nonEmpty
@@ -803,6 +837,15 @@ object GtfsRealtimeParser:
           .left
           .map(_ => MappingError(GtfsFailureCategory.Malformed))
       yield (result, trip.unknown)
+
+  private def candidateNamespace(
+      scope: RealtimeFeedScope,
+      roles: Set[SourceReferenceRole]
+  ): (SourceNamespace, Boolean) =
+    val datasetNamespace = SourceNamespace.forDataset(scope.datasetId)
+    if roles.forall(scope.hasReferenceAuthority(datasetNamespace, _)) then
+      datasetNamespace -> false
+    else scope.identityNamespace -> true
 
   private def mapActivePeriod(
       range: GtfsRealtime.TimeRange

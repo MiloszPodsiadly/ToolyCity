@@ -38,6 +38,18 @@ object DeclaredCoverage:
           case None            => None
           case Some(candidate) => Some(subset.values.exists(_ == candidate))
 
+  private[domain] def isEntireSelection[A](
+      coverage: DeclaredCoverage[A],
+      value: Option[A]
+  ): Boolean =
+    coverage match
+      case ProviderWide      => value.isEmpty
+      case Unspecified       => false
+      case subset: Subset[?] =>
+        subset.values.size == 1 && value.exists(candidate =>
+          subset.values.exists(_ == candidate)
+        )
+
 final class ProviderCoverage private (
     val regions: DeclaredCoverage[RegionId],
     val networks: DeclaredCoverage[NetworkId]
@@ -694,6 +706,18 @@ final class AuthorizedSourceScope private[domain] (
   def feedId: FeedId = feed.id
   def datasetTimeZone: Option[ZoneId] =
     metadata.datasets.find(_.id == datasetId).flatMap(_.timeZone)
+
+  /** Whether the request selects the whole declared geographic/mode scope.
+    * Parsers may carry such a scope as complete evidence; a narrower selector
+    * cannot be claimed complete when the acquired bytes were not filtered.
+    */
+  def isEntireDeclaredCoverageSelection: Boolean =
+    feed.declaration(capability).exists { declaration =>
+      DeclaredCoverage.isEntireSelection(metadata.coverage.regions, region) &&
+      DeclaredCoverage.isEntireSelection(metadata.coverage.networks, network) &&
+      DeclaredCoverage.isEntireSelection(declaration.regions, region) &&
+      DeclaredCoverage.isEntireSelection(declaration.modes, mode)
+    }
   private[domain] def updateSemantics: FeedUpdateSemantics =
     feed.updateSemantics
 
@@ -704,9 +728,33 @@ final class AuthorizedSourceScope private[domain] (
     namespace != null && role != null &&
       feed.authorizesReference(namespace, datasetId, role)
 
-  private[domain] def authorizesTripReference(
-      reference: TripReference
-  ): Boolean =
+  def hasReferenceAuthority(
+      namespace: SourceNamespace,
+      role: SourceReferenceRole
+  ): Boolean = authorizes(namespace, role)
+
+  /** Whether this snapshot may retain the reference as unresolved, feed-local
+    * diagnostic evidence. This grants no authority to read a schedule.
+    */
+  def mayCarryUnresolvedTripCandidate(reference: TripReference): Boolean =
+    if reference == null then false
+    else
+      val source = reference.source
+      reference.status match
+        case TripReferenceStatus.Unresolved(_) =>
+          source.namespace == identityNamespace &&
+          source.tripId.forall(_.namespace == identityNamespace) &&
+          source.routeId.forall(_.namespace == identityNamespace) &&
+          source.directionId.forall(_.namespace == identityNamespace) &&
+          source.newOccurrenceTripId.forall(
+            _.namespace == identityNamespace
+          )
+        case _ => false
+
+  /** Whether every reference that could participate in schedule resolution is
+    * authorized for the exact dataset and role it names.
+    */
+  def authorizesTripReference(reference: TripReference): Boolean =
     if reference == null then false
     else
       val source = reference.source
@@ -737,7 +785,8 @@ final class AuthorizedSourceScope private[domain] (
 
   private[domain] def authorizesVehicle(id: VehicleId): Boolean =
     !IdentifierValidation.isNull(id) &&
-      authorizes(id.namespace, SourceReferenceRole.Vehicle)
+      (id.namespace == identityNamespace ||
+        authorizes(id.namespace, SourceReferenceRole.Vehicle))
 
   private[domain] def covers(network: NetworkId): Boolean =
     !IdentifierValidation

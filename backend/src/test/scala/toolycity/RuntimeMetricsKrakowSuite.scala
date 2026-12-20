@@ -1,0 +1,140 @@
+package toolycity
+
+import cats.effect.IO
+import munit.CatsEffectSuite
+import org.typelevel.log4cats.slf4j.Slf4jLogger
+import scala.concurrent.duration.*
+import toolycity.provider.krakow.*
+
+final class RuntimeMetricsKrakowSuite extends CatsEffectSuite:
+  test("Krakow provider metrics use bounded labels and retain unknown ages") {
+    val feed = KrakowProviderCatalog
+      .feed(
+        KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.A),
+        KrakowFeedKind.VehiclePositions
+      )
+      .get
+    val state = KrakowFeedOperationalState(
+      feedId = feed.id,
+      dataset = "A",
+      feedKind = KrakowFeedKind.VehiclePositions.key,
+      lastAttemptAt = Some(java.time.Instant.parse("2026-12-19T12:00:00Z")),
+      lastSuccessfulTransportAt = Some(
+        java.time.Instant.parse("2026-12-19T12:00:00Z")
+      ),
+      lastTransportSucceeded = true,
+      lastHttpStatus = Some(200),
+      lastAcceptedParseAt =
+        Some(java.time.Instant.parse("2026-12-19T12:00:00Z")),
+      lastNewAcceptedSnapshotAt = Some(
+        java.time.Instant.parse("2026-12-19T12:00:00Z")
+      ),
+      sourceFeedTimestamp = None,
+      sourceTimestampAge = None,
+      staticServiceStart = None,
+      staticServiceEnd = None,
+      staticTimeZone = None,
+      staticDateCoverage = KrakowStaticDateCoverage.NotApplicable,
+      oldestEntityObservedAt = Some(
+        java.time.Instant.parse("2026-12-19T11:58:30Z")
+      ),
+      newestEntityObservedAt = Some(
+        java.time.Instant.parse("2026-12-19T11:58:30Z")
+      ),
+      entityCount = 2L,
+      freshnessAge = Some(90.seconds),
+      freshnessPolicy = Some(90.seconds),
+      freshness = KrakowFeedFreshness.Fresh,
+      lastGoodFreshness = Some(KrakowFeedFreshness.Fresh),
+      timestampQuality = KrakowTimestampQuality.Valid,
+      completeness = None,
+      resolvedReferenceCount = 1L,
+      unresolvedReferenceCount = 1L,
+      knownOptionalFieldCount = 3L,
+      unknownOptionalFieldCount = 0L,
+      rejectedEntityCount = None,
+      omittedEntityCount = None,
+      bytes = 16L,
+      fetchDuration = 300.millis,
+      parseDuration = 100.millis,
+      resolutionDuration = None,
+      lastOutcome = "normalized",
+      possibleDuplicateScopeEvidence = false
+    )
+    val report = KrakowValidationSessionReport(
+      elapsed = 500.millis,
+      attempts = 2,
+      bytes = 16L,
+      maxConcurrency = 1,
+      stopReason = "completed",
+      feeds = Vector(
+        KrakowValidationFeedResult(
+          "A",
+          KrakowFeedKind.VehiclePositions.key,
+          attempts = 2,
+          bytes = 16L,
+          httpStatus = Some(200),
+          elapsed = 500.millis,
+          outcome = "normalized",
+          normalizedEntities = Some(2L),
+          parseDuration = 100.millis,
+          fetchDuration = 300.millis
+        ),
+        KrakowValidationFeedResult(
+          "A",
+          KrakowFeedKind.VehiclePositions.key,
+          attempts = 0,
+          bytes = 0L,
+          httpStatus = None,
+          elapsed = Duration.Zero,
+          outcome = "vehicle_id=veh-001",
+          normalizedEntities = None
+        )
+      ),
+      operationalStates = Vector(state)
+    )
+
+    for
+      snapshot <- ProbeSnapshot.create(1.minute)
+      metrics <- RuntimeMetrics.create(
+        Slf4jLogger.getLoggerFromName[IO]("toolycity-krakow-metrics-test"),
+        snapshot
+      )
+      _ = metrics.recordKrakowValidation(report)
+      rendered = metrics.renderKrakowProviderMetrics
+    yield
+      assert(rendered.contains("outcome=\"normalized\"} 1"))
+      assert(rendered.contains("outcome=\"other\"} 1"))
+      assert(
+        rendered.contains(
+          "http_attempts_total{provider=\"ztp_krakow\",dataset=\"A\",feed_kind=\"vehicle-positions\"} 2"
+        )
+      )
+      assert(
+        rendered.contains(
+          "wire_bytes_total{provider=\"ztp_krakow\",dataset=\"A\",feed_kind=\"vehicle-positions\"} 16"
+        )
+      )
+      assert(
+        rendered.contains(
+          "accepted_entities_total{provider=\"ztp_krakow\",dataset=\"A\",feed_kind=\"vehicle-positions\"} 2"
+        )
+      )
+      assert(
+        rendered.contains(
+          "entity_age_seconds{provider=\"ztp_krakow\",dataset=\"A\",feed_kind=\"vehicle-positions\"} 90.0"
+        )
+      )
+      assert(
+        rendered.contains(
+          "source_timestamp_age_seconds{provider=\"ztp_krakow\",dataset=\"A\",feed_kind=\"vehicle-positions\"} NaN"
+        )
+      )
+      assert(
+        rendered.contains(
+          "last_http_status{provider=\"ztp_krakow\",dataset=\"A\",feed_kind=\"vehicle-positions\",status=\"200\"} 1"
+        )
+      )
+      assert(!rendered.contains("veh-001"))
+      assert(!rendered.contains("gtfs.ztp.krakow.pl"))
+  }
