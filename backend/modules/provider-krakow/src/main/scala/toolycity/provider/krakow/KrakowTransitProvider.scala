@@ -54,66 +54,82 @@ final class KrakowTransitProvider private[krakow] (
         )
       case Right(feed) =>
         Resource.eval(Clock[IO].monotonic).flatMap { operationStarted =>
-          transport.fetch(feed).flatMap {
-            case KrakowTransportResult.Modified(payload, _, _) =>
-              Resource.eval(Clock[IO].monotonic).flatMap { fetchedAt =>
-                val remaining =
-                  (staticOperationTimeout - (fetchedAt - operationStarted))
+          val operationBudget = staticOperationTimeout
+          KrakowStaticArchiveAdmission
+            .permit(operationBudget)
+            .flatMap { _ =>
+              Resource.eval(Clock[IO].monotonic).flatMap { admittedAt =>
+                val transportBudget =
+                  (operationBudget - (admittedAt - operationStarted))
                     .max(Duration.Zero)
-                val parserBudget = remaining.min(limits.maxElapsed)
-                if parserBudget <= Duration.Zero then
-                  Resource.pure(
-                    Left(
-                      ProviderError.Timeout(
-                        request.providerId,
-                        request.feedId
-                      )
-                    )
-                  )
+                if transportBudget <= Duration.Zero then
+                  Resource.pure(Left(timeout(request)))
                 else
-                  GtfsParserConcurrency
-                    .permit[IO](limits.maxConcurrentAcquisitions, parserBudget)
-                    .flatMap { ownership =>
-                      Resource
-                        .eval(
-                          ownership.within(
-                            Clock[IO].realTimeInstant.flatMap { retrievedAt =>
-                              GtfsSchedulePreparation.prepare[IO](
-                                request,
-                                payload.toArray,
-                                retrievedAt,
-                                limits,
-                                ownership
-                              )
-                            },
-                            IO.raiseError(
-                              new GtfsParserConcurrency.CapacityDeadlineExceeded
-                            )
-                          )
-                        )
-                        .map {
-                          case Left(_) => Left(invalidReference(request))
-                          case Right(prepared) => prepared.acquisition
+                  transport
+                    .fetch(feed, remainingSessionBudget = Some(transportBudget))
+                    .flatMap {
+                      case KrakowTransportResult.Modified(payload, _, _) =>
+                        Resource.eval(Clock[IO].monotonic).flatMap {
+                          fetchedAt =>
+                            val remaining =
+                              (operationBudget - (fetchedAt - operationStarted))
+                                .max(Duration.Zero)
+                            val parserBudget = remaining.min(limits.maxElapsed)
+                            if parserBudget <= Duration.Zero then
+                              Resource.pure(Left(timeout(request)))
+                            else
+                              GtfsParserConcurrency
+                                .permit[IO](
+                                  limits.maxConcurrentAcquisitions,
+                                  parserBudget
+                                )
+                                .flatMap { ownership =>
+                                  Resource
+                                    .eval(
+                                      ownership.within(
+                                        Clock[IO].realTimeInstant.flatMap {
+                                          retrievedAt =>
+                                            GtfsSchedulePreparation.prepare[IO](
+                                              request,
+                                              payload.toArray,
+                                              retrievedAt,
+                                              limits,
+                                              ownership
+                                            )
+                                        },
+                                        IO.raiseError(
+                                          new GtfsParserConcurrency.CapacityDeadlineExceeded
+                                        )
+                                      )
+                                    )
+                                    .map {
+                                      case Left(_) =>
+                                        Left(invalidReference(request))
+                                      case Right(prepared) =>
+                                        prepared.acquisition
+                                    }
+                                }
+                                .handleErrorWith {
+                                  case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
+                                    Resource.pure(Left(timeout(request)))
+                                  case error =>
+                                    Resource.eval(IO.raiseError(error))
+                                }
                         }
-                    }
-                    .handleErrorWith {
-                      case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
-                        Resource.pure(
-                          Left(
-                            ProviderError.Timeout(
-                              request.providerId,
-                              request.feedId
-                            )
-                          )
-                        )
-                      case error => Resource.eval(IO.raiseError(error))
+                      case KrakowTransportResult.NotModified(_) =>
+                        Resource.pure(Left(unavailable(feed)))
+                      case KrakowTransportResult.Failed(error, _) =>
+                        Resource.pure(Left(error))
                     }
               }
-            case KrakowTransportResult.NotModified(_) =>
-              Resource.pure(Left(unavailable(feed)))
-            case KrakowTransportResult.Failed(error, _) =>
-              Resource.pure(Left(error))
-          }
+            }
+            .handleErrorWith {
+              case _: KrakowStaticArchiveAdmission.AdmissionCapacityExceeded =>
+                Resource.pure(Left(unavailable(feed)))
+              case _: KrakowStaticArchiveAdmission.CapacityDeadlineExceeded =>
+                Resource.pure(Left(timeout(request)))
+              case error => Resource.eval(IO.raiseError(error))
+            }
         }
 
   /** Fetches one static representation for the root's canonical importer. The
@@ -159,87 +175,147 @@ final class KrakowTransitProvider private[krakow] (
             )
           )
         else
-          val token =
-            if allowConditionals then
-              Resource.eval(
-                validators.begin(feed, generation, acceptanceScope).map(Some(_))
-              )
-            else Resource.pure[IO, Option[Long]](None)
-          token.flatMap { currentToken =>
-            transport
-              .fetch(
-                feed,
-                validatorStore = Option.when(allowConditionals)(validators),
-                configurationGeneration = generation,
-                remainingSessionBudget = remainingSessionBudget,
-                maxAttempts = maxAttempts,
-                maxBodyBytes = maxBodyBytes,
-                validatorContextId = Some(acceptanceScope)
-              )
-              .flatMap {
-                case KrakowTransportResult.Modified(
-                      payload,
-                      responseValidators,
-                      statistics
-                    ) =>
-                  Resource.eval(Clock[IO].realTimeInstant).map { retrievedAt =>
-                    val immutableBytes = payload.toArray
-                    val source = ReplayableZipInput
-                      .from[IO](() =>
-                        Resource.pure(
-                          Stream
-                            .chunk(Chunk.array(immutableBytes.clone()))
-                            .covary[IO]
+          Resource.eval(Clock[IO].monotonic).flatMap { operationStarted =>
+            val operationBudget = remainingSessionBudget.fold(
+              transport.staticOperationTimeout
+            )(_.min(transport.staticOperationTimeout))
+            val timedOut = KrakowMeasured(
+              KrakowStaticScheduleFetch.Failed(timeout(request)),
+              noStatistics
+            )
+            KrakowStaticArchiveAdmission
+              .permit(operationBudget)
+              .flatMap { _ =>
+                Resource.eval(Clock[IO].monotonic).flatMap { admittedAt =>
+                  val transportBudget =
+                    (operationBudget - (admittedAt - operationStarted))
+                      .max(Duration.Zero)
+                  if transportBudget <= Duration.Zero then
+                    Resource.pure(timedOut)
+                  else
+                    val token =
+                      if allowConditionals then
+                        Resource.eval(
+                          validators
+                            .begin(feed, generation, acceptanceScope)
+                            .map(Some(_))
                         )
-                      )
-                      .fold(
-                        _ =>
-                          throw new IllegalStateException(
-                            "missing GTFS source"
-                          ),
-                        identity
-                      )
-                    val input = GtfsScheduleInput
-                      .from(request, source)
-                      .fold(
-                        _ =>
-                          throw new IllegalStateException(
-                            "missing GTFS request"
-                          ),
-                        identity
-                      )
-                    KrakowMeasured(
-                      KrakowStaticScheduleFetch.Modified(
-                        input,
-                        retrievedAt,
-                        currentToken.fold(IO.unit)(token =>
-                          validators.commitAccepted(
-                            feed,
-                            generation,
-                            acceptanceScope,
-                            token,
-                            responseValidators
-                          )
-                        )
-                      ),
-                      statistics,
-                      Some(payload.sha256)
-                    )
-                  }
-                case KrakowTransportResult.NotModified(statistics) =>
+                      else Resource.pure[IO, Option[Long]](None)
+                    token.flatMap { currentToken =>
+                      Resource.eval(Clock[IO].monotonic).flatMap {
+                        beforeTransport =>
+                          val remainingTransportBudget =
+                            (operationBudget -
+                              (beforeTransport - operationStarted)).max(
+                              Duration.Zero
+                            )
+                          if remainingTransportBudget <= Duration.Zero then
+                            Resource.pure(timedOut)
+                          else
+                            transport
+                              .fetch(
+                                feed,
+                                validatorStore = Option.when(allowConditionals)(
+                                  validators
+                                ),
+                                configurationGeneration = generation,
+                                remainingSessionBudget = Some(
+                                  remainingTransportBudget
+                                ),
+                                maxAttempts = maxAttempts,
+                                maxBodyBytes = maxBodyBytes,
+                                validatorContextId = Some(acceptanceScope)
+                              )
+                              .flatMap {
+                                case KrakowTransportResult.Modified(
+                                      payload,
+                                      responseValidators,
+                                      statistics
+                                    ) =>
+                                  Resource
+                                    .eval(Clock[IO].realTimeInstant)
+                                    .map { retrievedAt =>
+                                      val immutableBytes = payload.toArray
+                                      val source = ReplayableZipInput
+                                        .from[IO](() =>
+                                          Resource.pure(
+                                            Stream
+                                              .chunk(
+                                                Chunk
+                                                  .array(immutableBytes.clone())
+                                              )
+                                              .covary[IO]
+                                          )
+                                        )
+                                        .fold(
+                                          _ =>
+                                            throw new IllegalStateException(
+                                              "missing GTFS source"
+                                            ),
+                                          identity
+                                        )
+                                      val input = GtfsScheduleInput
+                                        .from(request, source)
+                                        .fold(
+                                          _ =>
+                                            throw new IllegalStateException(
+                                              "missing GTFS request"
+                                            ),
+                                          identity
+                                        )
+                                      KrakowMeasured(
+                                        KrakowStaticScheduleFetch.Modified(
+                                          input,
+                                          retrievedAt,
+                                          currentToken.fold(IO.unit)(token =>
+                                            validators.commitAccepted(
+                                              feed,
+                                              generation,
+                                              acceptanceScope,
+                                              token,
+                                              responseValidators
+                                            )
+                                          )
+                                        ),
+                                        statistics,
+                                        Some(payload.sha256)
+                                      )
+                                    }
+                                case KrakowTransportResult.NotModified(
+                                      statistics
+                                    ) =>
+                                  Resource.pure(
+                                    KrakowMeasured(
+                                      KrakowStaticScheduleFetch.NotModified,
+                                      statistics
+                                    )
+                                  )
+                                case KrakowTransportResult.Failed(
+                                      error,
+                                      statistics
+                                    ) =>
+                                  Resource.pure(
+                                    KrakowMeasured(
+                                      KrakowStaticScheduleFetch.Failed(error),
+                                      statistics
+                                    )
+                                  )
+                              }
+                      }
+                    }
+                }
+              }
+              .handleErrorWith {
+                case _: KrakowStaticArchiveAdmission.AdmissionCapacityExceeded =>
                   Resource.pure(
                     KrakowMeasured(
-                      KrakowStaticScheduleFetch.NotModified,
-                      statistics
+                      KrakowStaticScheduleFetch.Failed(unavailable(feed)),
+                      noStatistics
                     )
                   )
-                case KrakowTransportResult.Failed(error, statistics) =>
-                  Resource.pure(
-                    KrakowMeasured(
-                      KrakowStaticScheduleFetch.Failed(error),
-                      statistics
-                    )
-                  )
+                case _: KrakowStaticArchiveAdmission.CapacityDeadlineExceeded =>
+                  Resource.pure(timedOut)
+                case error => Resource.eval(IO.raiseError(error))
               }
           }
 
@@ -572,6 +648,9 @@ final class KrakowTransitProvider private[krakow] (
 
   private def unavailable(feed: KrakowFeed): ProviderError =
     ProviderError.Unavailable(KrakowProviderCatalog.providerId, feed.id)
+
+  private def timeout(request: ScheduleRequest): ProviderError =
+    ProviderError.Timeout(request.providerId, request.feedId)
 
   private def unverified(
       request: RealtimeRequest,

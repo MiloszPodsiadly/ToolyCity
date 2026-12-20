@@ -58,6 +58,7 @@ lazy val gtfs = (project in file("modules/gtfs"))
   .dependsOn(domain, providerSpi)
   .settings(
     name := "toolycity-gtfs",
+    Test / parallelExecution := false,
     libraryDependencies ++= Seq(
       "org.typelevel" %% "cats-effect" % catsEffectVersion,
       "co.fs2" %% "fs2-core" % fs2Version,
@@ -70,6 +71,7 @@ lazy val krakowProvider = (project in file("modules/provider-krakow"))
   .dependsOn(domain, providerSpi, gtfs)
   .settings(
     name := "toolycity-provider-krakow",
+    Test / parallelExecution := false,
     libraryDependencies ++= Seq(
       "org.http4s" %% "http4s-ember-client" % http4sVersion
     ) ++ effectTestLibraries

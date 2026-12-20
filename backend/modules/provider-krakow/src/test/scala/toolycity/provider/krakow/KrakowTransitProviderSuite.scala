@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.zip.{ZipEntry, ZipOutputStream}
+import scala.concurrent.duration.*
 import munit.CatsEffectSuite
 import org.http4s.{Request, Response, Status}
 import org.http4s.client.Client
@@ -340,3 +341,293 @@ final class KrakowTransitProviderSuite extends CatsEffectSuite:
       )
       assertEquals(calls, Vector.empty)
   }
+
+  test(
+    "static archive admission is shared and held through direct consumption"
+  ) {
+    for
+      firstRequests <- Ref.of[IO, Int](0)
+      secondRequests <- Ref.of[IO, Int](0)
+      firstRetained <- cats.effect.Deferred[IO, Unit]
+      releaseFirst <- cats.effect.Deferred[IO, Unit]
+      firstClient = Client[IO] { _ =>
+        Resource.eval(
+          firstRequests.update(_ + 1).as(response(archive(KrakowDatasetCode.A)))
+        )
+      }
+      secondClient = Client[IO] { _ =>
+        Resource.eval(
+          secondRequests
+            .update(_ + 1)
+            .as(response(archive(KrakowDatasetCode.M)))
+        )
+      }
+      firstTransport <- KrakowHttpTransport.injected(
+        firstClient,
+        GtfsLimits.defaults,
+        KrakowTransportSettings(),
+        IO.pure(fixedNow),
+        _ => IO.unit,
+        base => IO.pure(base)
+      )
+      secondTransport <- KrakowHttpTransport.injected(
+        secondClient,
+        GtfsLimits.defaults,
+        KrakowTransportSettings(),
+        IO.pure(fixedNow),
+        _ => IO.unit,
+        base => IO.pure(base)
+      )
+      firstProvider <- KrakowTransitProvider.injected(firstTransport)
+      secondProvider <- KrakowTransitProvider.injected(secondTransport)
+      first <- firstProvider
+        .fetchSchedule(request(KrakowDatasetCode.A))
+        .use {
+          case Left(error) =>
+            IO.raiseError[Unit](new AssertionError(error.toString))
+          case Right(acquisition) =>
+            firstRetained.complete(()).void *>
+              releaseFirst.get *> acquisition.chunks.compile.drain
+        }
+        .start
+      result <-
+        (for
+          _ <- firstRetained.get.timeout(5.seconds)
+          baseline <- IO.delay(KrakowStaticArchiveAdmission.waitingCount)
+          waiting <- secondProvider
+            .fetchStaticScheduleMeasured(request(KrakowDatasetCode.M))
+            .use(IO.pure)
+            .start
+          _ <- awaitArchiveWaiterAbove(baseline)
+          requestsWhileWaiting <- secondRequests.get
+          _ <- waiting.cancel
+          waitingCountAfterCancel <- IO.delay(
+            KrakowStaticArchiveAdmission.waitingCount
+          )
+          timedOut <- secondProvider
+            .fetchStaticScheduleMeasured(
+              request(KrakowDatasetCode.M),
+              remainingSessionBudget = Some(50.millis)
+            )
+            .use(IO.pure)
+          requestsAfterTimeout <- secondRequests.get
+          _ <- releaseFirst.complete(())
+          firstResult <- first.join
+          _ <- firstResult match
+            case cats.effect.Outcome.Succeeded(value) => value
+            case cats.effect.Outcome.Errored(error)   => IO.raiseError(error)
+            case cats.effect.Outcome.Canceled()       =>
+              IO.raiseError(new AssertionError("first archive owner canceled"))
+          recovered <- secondProvider
+            .fetchStaticScheduleMeasured(request(KrakowDatasetCode.M))
+            .use(IO.pure)
+          finalRequests <- secondRequests.get
+          firstRequestCount <- firstRequests.get
+        yield (
+          baseline,
+          requestsWhileWaiting,
+          waitingCountAfterCancel,
+          timedOut.value,
+          requestsAfterTimeout,
+          recovered.value,
+          finalRequests,
+          firstRequestCount
+        )).guarantee(releaseFirst.complete(()).void *> first.cancel)
+    yield
+      val (
+        baseline,
+        waitingRequests,
+        waitingCount,
+        timeoutResult,
+        timedOutRequests,
+        recovered,
+        finalRequests,
+        firstRequestCount
+      ) = result
+      assertEquals(waitingRequests, 0)
+      assert(waitingCount <= baseline)
+      assert(
+        timeoutResult match
+          case KrakowStaticScheduleFetch.Failed(_: ProviderError.Timeout) =>
+            true
+          case _ => false
+      )
+      assertEquals(timedOutRequests, 0)
+      assert(
+        recovered match
+          case KrakowStaticScheduleFetch.Modified(_, _, _) => true
+          case _                                           => false
+      )
+      assertEquals(finalRequests, 1)
+      assertEquals(firstRequestCount, 1)
+  }
+
+  test("canceling a blocked static download releases archive admission") {
+    for
+      downloadStarted <- cats.effect.Deferred[IO, Unit]
+      blockDownload <- cats.effect.Deferred[IO, Unit]
+      laterRequests <- Ref.of[IO, Int](0)
+      blockedClient = Client[IO] { _ =>
+        val body =
+          Stream
+            .eval(downloadStarted.complete(()).void *> blockDownload.get)
+            .drain ++ Stream.emits(archive(KrakowDatasetCode.A)).covary[IO]
+        Resource.eval(
+          IO.pure(Response[IO](status = Status.Ok).withBodyStream(body))
+        )
+      }
+      laterClient = Client[IO] { _ =>
+        Resource.eval(
+          laterRequests
+            .update(_ + 1)
+            .as(response(archive(KrakowDatasetCode.M)))
+        )
+      }
+      blockedTransport <- KrakowHttpTransport.injected(
+        blockedClient,
+        GtfsLimits.defaults,
+        KrakowTransportSettings(),
+        IO.pure(fixedNow),
+        _ => IO.unit,
+        base => IO.pure(base)
+      )
+      laterTransport <- KrakowHttpTransport.injected(
+        laterClient,
+        GtfsLimits.defaults,
+        KrakowTransportSettings(),
+        IO.pure(fixedNow),
+        _ => IO.unit,
+        base => IO.pure(base)
+      )
+      blockedProvider <- KrakowTransitProvider.injected(blockedTransport)
+      laterProvider <- KrakowTransitProvider.injected(laterTransport)
+      downloading <- blockedProvider
+        .fetchStaticScheduleMeasured(request(KrakowDatasetCode.A))
+        .use(IO.pure)
+        .start
+      result <-
+        (for
+          _ <- downloadStarted.get.timeout(5.seconds)
+          _ <- downloading.cancel
+          recovered <- laterProvider
+            .fetchStaticScheduleMeasured(
+              request(KrakowDatasetCode.M),
+              remainingSessionBudget = Some(250.millis)
+            )
+            .use(IO.pure)
+          requests <- laterRequests.get
+        yield (recovered.value, requests)).guarantee(
+          blockDownload.complete(()).void *> downloading.cancel
+        )
+    yield
+      val (recovered, requests) = result
+      assert(
+        recovered match
+          case KrakowStaticScheduleFetch.Modified(_, _, _) => true
+          case _                                           => false
+      )
+      assertEquals(requests, 1)
+  }
+
+  test("static archive admission bounds the waiting queue") {
+    for
+      holderStarted <- cats.effect.Deferred[IO, Unit]
+      releaseHolder <- cats.effect.Deferred[IO, Unit]
+      requests <- Ref.of[IO, Int](0)
+      client = Client[IO] { _ =>
+        Resource.eval(
+          requests.update(_ + 1).as(response(archive(KrakowDatasetCode.A)))
+        )
+      }
+      transport <- KrakowHttpTransport.injected(
+        client,
+        GtfsLimits.defaults,
+        KrakowTransportSettings(),
+        IO.pure(fixedNow),
+        _ => IO.unit,
+        base => IO.pure(base)
+      )
+      provider <- KrakowTransitProvider.injected(transport)
+      waiterCancellations <- Ref.of[IO, Vector[IO[Unit]]](Vector.empty)
+      holder <- KrakowStaticArchiveAdmission
+        .permit(5.seconds)
+        .use(_ => holderStarted.complete(()).void *> releaseHolder.get)
+        .start
+      result <-
+        (for
+          _ <- holderStarted.get
+          waiters <- Vector.fill(3)(()).traverse { _ =>
+            provider
+              .fetchStaticScheduleMeasured(
+                request(KrakowDatasetCode.A),
+                remainingSessionBudget = Some(5.seconds)
+              )
+              .use(IO.pure)
+              .start
+              .flatTap(waiter => waiterCancellations.update(_ :+ waiter.cancel))
+          }
+          _ <- awaitArchiveWaitersAtLeast(3)
+          admittedAtLimit <- IO.delay(
+            KrakowStaticArchiveAdmission.admittedCount
+          )
+          overflow <- provider
+            .fetchStaticScheduleMeasured(request(KrakowDatasetCode.A))
+            .use(IO.pure)
+          requestsAtLimit <- requests.get
+          _ <- waiters.traverse_(_.cancel)
+          admittedAfterCancel <- IO.delay(
+            KrakowStaticArchiveAdmission.admittedCount
+          )
+          _ <- releaseHolder.complete(())
+          holderResult <- holder.join
+          _ <- holderResult match
+            case cats.effect.Outcome.Succeeded(value) => value
+            case cats.effect.Outcome.Errored(error)   => IO.raiseError(error)
+            case cats.effect.Outcome.Canceled()       =>
+              IO.raiseError(new AssertionError("archive holder canceled"))
+          admittedAfterRelease <- IO.delay(
+            KrakowStaticArchiveAdmission.admittedCount
+          )
+        yield (
+          admittedAtLimit,
+          overflow.value,
+          requestsAtLimit,
+          admittedAfterCancel,
+          admittedAfterRelease
+        )).guarantee(
+          releaseHolder.complete(()).void *>
+            waiterCancellations.get.flatMap(_.sequence_) *> holder.cancel
+        )
+    yield
+      val (
+        admittedAtLimit,
+        overflow,
+        requestsAtLimit,
+        admittedAfterCancel,
+        admittedAfterRelease
+      ) = result
+      assertEquals(admittedAtLimit, 4)
+      assert(
+        overflow match
+          case KrakowStaticScheduleFetch.Failed(_: ProviderError.Unavailable) =>
+            true
+          case _ => false
+      )
+      assertEquals(requestsAtLimit, 0)
+      assertEquals(admittedAfterCancel, 1)
+      assertEquals(admittedAfterRelease, 0)
+  }
+
+  private def awaitArchiveWaiterAbove(baseline: Int): IO[Unit] =
+    def waitForWaiter: IO[Unit] = IO.defer {
+      if KrakowStaticArchiveAdmission.waitingCount > baseline then IO.unit
+      else IO.cede *> waitForWaiter
+    }
+    waitForWaiter.timeout(5.seconds)
+
+  private def awaitArchiveWaitersAtLeast(minimum: Int): IO[Unit] =
+    def waitForQueue: IO[Unit] = IO.defer {
+      if KrakowStaticArchiveAdmission.waitingCount >= minimum then IO.unit
+      else IO.cede *> waitForQueue
+    }
+    waitForQueue.timeout(5.seconds)
