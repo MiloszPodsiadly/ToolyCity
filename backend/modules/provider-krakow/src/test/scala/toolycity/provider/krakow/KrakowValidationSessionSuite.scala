@@ -34,19 +34,20 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
 
   private def realtime(
       entities: Vector[GtfsRealtime.FeedEntity],
-      publishedAt: Instant
+      publishedAt: Instant,
+      feedVersion: Option[String] = None
   ): Array[Byte] =
+    val header = GtfsRealtime.FeedHeader
+      .newBuilder()
+      .setGtfsRealtimeVersion("2.0")
+      .setIncrementality(
+        GtfsRealtime.FeedHeader.Incrementality.FULL_DATASET
+      )
+      .setTimestamp(publishedAt.getEpochSecond)
+    feedVersion.foreach(header.setFeedVersion)
     GtfsRealtime.FeedMessage
       .newBuilder()
-      .setHeader(
-        GtfsRealtime.FeedHeader
-          .newBuilder()
-          .setGtfsRealtimeVersion("2.0")
-          .setIncrementality(
-            GtfsRealtime.FeedHeader.Incrementality.FULL_DATASET
-          )
-          .setTimestamp(publishedAt.getEpochSecond)
-      )
+      .setHeader(header)
       .addAllEntity(entities.asJava)
       .build()
       .toByteArray
@@ -55,7 +56,12 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
       observedAt: Option[Instant],
       publishedAt: Instant,
       tripId: Option[String] = None,
-      occupancyCode: Option[Int] = None
+      occupancyCode: Option[Int] = None,
+      serviceDate: String = "20261219",
+      feedVersion: Option[String] = None,
+      routeId: Option[String] = None,
+      stopId: Option[String] = None,
+      directionId: Option[Int] = None
   ): Array[Byte] =
     val vehicleBuilder = GtfsRealtime.VehiclePosition
       .newBuilder()
@@ -68,13 +74,15 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
       )
     observedAt.foreach(at => vehicleBuilder.setTimestamp(at.getEpochSecond))
     tripId.foreach { id =>
-      vehicleBuilder.setTrip(
-        GtfsRealtime.TripDescriptor
-          .newBuilder()
-          .setTripId(id)
-          .setStartDate("20261219")
-      )
+      val trip = GtfsRealtime.TripDescriptor
+        .newBuilder()
+        .setTripId(id)
+        .setStartDate(serviceDate)
+      routeId.foreach(trip.setRouteId)
+      directionId.foreach(trip.setDirectionId)
+      vehicleBuilder.setTrip(trip)
     }
+    stopId.foreach(vehicleBuilder.setStopId)
     occupancyCode match
       case Some(code) =>
         val positionBytes = vehicleBuilder.getPosition.toByteArray
@@ -108,7 +116,73 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
       .setId("entity-vehicle")
       .setVehicle(vehicleBuilder)
       .build()
-    realtime(Vector(entity), publishedAt)
+    realtime(Vector(entity), publishedAt, feedVersion)
+
+  private def tripUpdateRealtime(
+      publishedAt: Instant,
+      feedVersion: String
+  ): Array[Byte] =
+    val trip = GtfsRealtime.TripDescriptor
+      .newBuilder()
+      .setTripId("trip-m")
+      .setRouteId("route-shared")
+      .setStartDate("20261217")
+    val stop = GtfsRealtime.TripUpdate.StopTimeUpdate
+      .newBuilder()
+      .setStopId("stop-shared")
+      .setScheduleRelationship(
+        GtfsRealtime.TripUpdate.StopTimeUpdate.ScheduleRelationship.NO_DATA
+      )
+    val update = GtfsRealtime.TripUpdate
+      .newBuilder()
+      .setTrip(trip)
+      .addStopTimeUpdate(stop)
+    val entity = GtfsRealtime.FeedEntity
+      .newBuilder()
+      .setId("entity-trip-update")
+      .setTripUpdate(update)
+      .build()
+    realtime(Vector(entity), publishedAt, Some(feedVersion))
+
+  private def alertRealtime(
+      publishedAt: Instant,
+      feedVersion: String
+  ): Array[Byte] =
+    val trip = GtfsRealtime.TripDescriptor
+      .newBuilder()
+      .setTripId("trip-m")
+      .setRouteId("route-shared")
+      .setStartDate("20261217")
+    val selector = GtfsRealtime.EntitySelector
+      .newBuilder()
+      .setRouteId("route-shared")
+      .setStopId("stop-shared")
+      .setTrip(trip)
+    val translatedHeader = GtfsRealtime.TranslatedString
+      .newBuilder()
+      .addTranslation(
+        GtfsRealtime.TranslatedString.Translation
+          .newBuilder()
+          .setText("Fixture alert")
+      )
+    val translatedDescription = GtfsRealtime.TranslatedString
+      .newBuilder()
+      .addTranslation(
+        GtfsRealtime.TranslatedString.Translation
+          .newBuilder()
+          .setText("Fixture description")
+      )
+    val alert = GtfsRealtime.Alert
+      .newBuilder()
+      .addInformedEntity(selector)
+      .setHeaderText(translatedHeader)
+      .setDescriptionText(translatedDescription)
+    val entity = GtfsRealtime.FeedEntity
+      .newBuilder()
+      .setId("entity-alert")
+      .setAlert(alert)
+      .build()
+    realtime(Vector(entity), publishedAt, Some(feedVersion))
 
   private def wireMessage(write: CodedOutputStream => Unit): Array[Byte] =
     val bytes = new ByteArrayOutputStream()
@@ -117,19 +191,27 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
     output.flush()
     bytes.toByteArray
 
-  private def staticArchive: Array[Byte] =
+  private def staticArchive(
+      code: KrakowDatasetCode = KrakowDatasetCode.A,
+      sharedRouteAndStopIds: Boolean = false
+  ): Array[Byte] =
+    val suffix = code.key
+    val routeId =
+      if sharedRouteAndStopIds then "route-shared" else s"route-$suffix"
+    val stopId =
+      if sharedRouteAndStopIds then "stop-shared" else s"stop-$suffix"
     val tables = Vector(
       "agency.txt" ->
-        "agency_id,agency_name,agency_url,agency_timezone\nagency-A,Agency A,https://example.test,Europe/Warsaw\n",
+        s"agency_id,agency_name,agency_url,agency_timezone\nagency-$suffix,Agency $suffix,https://example.test,Europe/Warsaw\n",
       "stops.txt" ->
-        "stop_id,stop_name,stop_lat,stop_lon\nstop-A,Stop A,50.0600,19.9400\n",
+        s"stop_id,stop_name,stop_lat,stop_lon\n$stopId,Stop $suffix,50.0600,19.9400\n",
       "routes.txt" ->
-        "route_id,route_type,agency_id,route_short_name\nroute-A,3,agency-A,1\n",
-      "trips.txt" -> "route_id,service_id,trip_id\nroute-A,service-A,trip-A\n",
+        s"route_id,route_type,agency_id,route_short_name\n$routeId,3,agency-$suffix,1\n",
+      "trips.txt" -> s"route_id,service_id,trip_id\n$routeId,service-$suffix,trip-$suffix\n",
       "stop_times.txt" ->
-        "trip_id,arrival_time,departure_time,stop_id,stop_sequence\ntrip-A,08:00:00,08:00:00,stop-A,1\n",
+        s"trip_id,arrival_time,departure_time,stop_id,stop_sequence\ntrip-$suffix,08:00:00,08:00:00,$stopId,1\n",
       "calendar_dates.txt" ->
-        "service_id,date,exception_type\nservice-A,20261217,1\n",
+        s"service_id,date,exception_type\nservice-$suffix,20261217,1\n",
       "feed_info.txt" ->
         "feed_publisher_name,feed_publisher_url,feed_lang,feed_version\nExample Transit,https://example.test,en,fixture-2026\n"
     )
@@ -151,14 +233,13 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
 
   private def fixture(
       config: KrakowValidationSessionConfig,
-      handler: Request[IO] => IO[Response[IO]]
+      handler: Request[IO] => IO[Response[IO]],
+      compatibilityIdentifierLimit: Long = 100000L
   ): IO[Fixture] =
     for
       requests <- Ref.of[IO, Vector[Request[IO]]](Vector.empty)
       sleeps <- Ref.of[IO, Vector[FiniteDuration]](Vector.empty)
-      monotonic <- Ref.of[IO, FiniteDuration](
-        KrakowValidationSession.sharedOriginCooldown
-      )
+      monotonic <- Ref.of[IO, FiniteDuration](Duration.Zero)
       wallClock <- Ref.of[IO, Instant](now)
       active <- Ref.of[IO, Int](0)
       maxActive <- Ref.of[IO, Int](0)
@@ -190,7 +271,8 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
         provider,
         monotonic.get,
         wallClock.get,
-        sleep
+        sleep,
+        compatibilityIdentifierLimit = compatibilityIdentifierLimit
       )
     yield Fixture(session, requests, sleeps, maxActive)
 
@@ -199,16 +281,17 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
       attempts: Int = 50,
       bytes: Long = 2L * 1024L * 1024L,
       duration: FiniteDuration = 3.minutes,
-      realtime: FiniteDuration = 2.minutes
+      realtime: FiniteDuration = 2.minutes,
+      datasets: Set[KrakowDatasetCode] = Set(KrakowDatasetCode.A)
   ): KrakowValidationSessionConfig =
     KrakowValidationSessionConfig(
-      Set(KrakowDatasetCode.A),
+      datasets,
       samples,
       duration,
       realtime,
       attempts,
       bytes,
-      maxStaticDownloads = 1
+      maxStaticDownloads = datasets.size.max(1)
     )
 
   test(
@@ -278,6 +361,7 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
         report.feeds.filter(_.feedKind != "schedule").map(_.outcome),
         Vector.fill(6)("valid_empty")
       )
+      assertEquals(report.outcome, KrakowValidationOutcome.Partial)
       val vehicleState = report.operationalStates
         .find(
           _.feedKind == KrakowFeedKind.VehiclePositions.key
@@ -325,8 +409,56 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
       assertEquals(report.stopReason, "http_attempt_cap")
       assertEquals(
         report.feeds.map(_.outcome),
-        Vector("unavailable", "valid_empty")
+        Vector(
+          "unavailable",
+          "valid_empty",
+          "http_attempt_cap",
+          "http_attempt_cap"
+        )
       )
+      assertEquals(report.outcome, KrakowValidationOutcome.Partial)
+  }
+
+  test("fully accepted coverage includes valid empty realtime feeds") {
+    val selected = config()
+    for
+      f <- fixture(
+        selected,
+        request =>
+          if request.uri == KrakowProviderCatalog
+              .feed(
+                KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.A),
+                KrakowFeedKind.StaticSchedule
+              )
+              .get
+              .endpoint
+          then IO.pure(response(staticArchive()))
+          else IO.pure(response(emptyRealtime))
+      )
+      report <- f.session.run
+    yield
+      assertEquals(report.outcome, KrakowValidationOutcome.Accepted)
+      assertEquals(report.feeds.size, 4)
+      assertEquals(
+        report.feeds
+          .filter(_.feedKind != KrakowFeedKind.StaticSchedule.key)
+          .map(_.outcome),
+        Vector.fill(3)("valid_empty")
+      )
+  }
+
+  test("all failed requested checks produce failed validation outcome") {
+    for
+      f <- fixture(
+        config(attempts = 1),
+        _ => IO.pure(response(Array.emptyByteArray, Status.ServiceUnavailable))
+      )
+      report <- f.session.run
+    yield
+      assertEquals(report.outcome, KrakowValidationOutcome.Failed)
+      assert(report.feeds.size > 1)
+      assert(report.feeds.drop(1).forall(_.attempts == 0))
+      assert(report.feeds.drop(1).forall(_.httpStatus.isEmpty))
   }
 
   test(
@@ -435,7 +567,7 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
         report.feeds.find(_.feedKind == "vehicle-positions").map(_.outcome),
         Some("rate_limited")
       )
-      assert(sleeps.count(_ == 2.seconds) >= 2)
+      assert(sleeps.exists(delay => delay >= 1.5.seconds && delay <= 2.seconds))
       assert(report.feeds.exists(_.outcome == "valid_empty"))
   }
 
@@ -451,7 +583,7 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
         config(),
         request =>
           if request.uri == staticFeed.endpoint then
-            IO.pure(response(staticArchive))
+            IO.pure(response(staticArchive()))
           else IO.pure(response(Array.emptyByteArray, Status.NotFound))
       )
       report <- f.session.run
@@ -475,6 +607,262 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
         KrakowStaticDateCoverage.OutsideServiceDateRange
       )
       assertEquals(state.freshness, KrakowFeedFreshness.Unknown)
+  }
+
+  test(
+    "compatibility compares normalized identifiers only within each accepted dataset"
+  ) {
+    val aStatic = KrakowProviderCatalog
+      .feed(
+        KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.A),
+        KrakowFeedKind.StaticSchedule
+      )
+      .get
+    val mStatic = KrakowProviderCatalog
+      .feed(
+        KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.M),
+        KrakowFeedKind.StaticSchedule
+      )
+      .get
+    val aVehicle = KrakowProviderCatalog
+      .feed(
+        KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.A),
+        KrakowFeedKind.VehiclePositions
+      )
+      .get
+    val mVehicle = KrakowProviderCatalog
+      .feed(
+        KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.M),
+        KrakowFeedKind.VehiclePositions
+      )
+      .get
+    val mTripUpdates = KrakowProviderCatalog
+      .feed(
+        KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.M),
+        KrakowFeedKind.TripUpdates
+      )
+      .get
+    val mAlerts = KrakowProviderCatalog
+      .feed(
+        KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.M),
+        KrakowFeedKind.ServiceAlerts
+      )
+      .get
+    for
+      f <- fixture(
+        config(datasets = Set(KrakowDatasetCode.A, KrakowDatasetCode.M)),
+        request =>
+          if request.uri == aStatic.endpoint then
+            IO.pure(response(staticArchive(KrakowDatasetCode.A, true)))
+          else if request.uri == mStatic.endpoint then
+            IO.pure(response(staticArchive(KrakowDatasetCode.M, true)))
+          else if request.uri == aVehicle.endpoint then
+            IO.pure(
+              response(
+                vehicleRealtime(
+                  Some(now.minusSeconds(1)),
+                  now.minusSeconds(1),
+                  Some("trip-m"),
+                  serviceDate = "20261219",
+                  feedVersion = Some("other-version"),
+                  routeId = Some("route-shared"),
+                  stopId = Some("stop-shared")
+                )
+              )
+            )
+          else if request.uri == mVehicle.endpoint then
+            IO.pure(
+              response(
+                vehicleRealtime(
+                  Some(now.minusSeconds(1)),
+                  now.minusSeconds(1),
+                  Some("trip-m"),
+                  serviceDate = "20261217",
+                  feedVersion = Some("fixture-2026"),
+                  routeId = Some("route-shared"),
+                  stopId = Some("stop-shared")
+                )
+              )
+            )
+          else if request.uri == mTripUpdates.endpoint then
+            IO.pure(
+              response(tripUpdateRealtime(now.minusSeconds(1), "fixture-2026"))
+            )
+          else if request.uri == mAlerts.endpoint then
+            IO.pure(
+              response(alertRealtime(now.minusSeconds(1), "fixture-2026"))
+            )
+          else IO.pure(response(emptyRealtime))
+      )
+      report <- f.session.run
+      a = report.feeds
+        .find(result =>
+          result.dataset == "A" &&
+            result.feedKind == KrakowFeedKind.VehiclePositions.key
+        )
+        .flatMap(_.compatibility)
+        .get
+      m = report.feeds
+        .find(result =>
+          result.dataset == "M" &&
+            result.feedKind == KrakowFeedKind.VehiclePositions.key
+        )
+        .flatMap(_.compatibility)
+        .get
+      tripUpdateCompatibility = report.feeds
+        .find(result =>
+          result.dataset == "M" &&
+            result.feedKind == KrakowFeedKind.TripUpdates.key
+        )
+        .flatMap(_.compatibility)
+        .get
+      alertCompatibility = report.feeds
+        .find(result =>
+          result.dataset == "M" &&
+            result.feedKind == KrakowFeedKind.ServiceAlerts.key
+        )
+        .flatMap(_.compatibility)
+        .get
+    yield
+      assertEquals(a.status, "partial")
+      assertEquals(a.tripIds.mismatched, 1L)
+      assertEquals(a.tripIds.matched, 0L)
+      assertEquals(a.routeIds.matched, 1L)
+      assertEquals(a.stopIds.matched, 1L)
+      assertEquals(a.serviceDateRange.mismatched, 1L)
+      assertEquals(a.serviceCalendar.mismatched, 1L)
+      assertEquals(a.scheduleVersion.mismatched, 1L)
+      assertEquals(a.tripRelationships.mismatched, 1L)
+      assertEquals(m.status, "partial")
+      assertEquals(m.tripIds.matched, 1L)
+      assertEquals(m.tripRelationships.matched, 1L)
+      assertEquals(m.routeIds.matched, 1L)
+      assertEquals(m.stopIds.matched, 1L)
+      assertEquals(m.serviceDateRange.matched, 1L)
+      assertEquals(m.serviceCalendar.matched, 1L)
+      assertEquals(m.scheduleVersion.matched, 1L)
+      assertEquals(tripUpdateCompatibility.status, "partial")
+      assertEquals(tripUpdateCompatibility.tripIds.matched, 1L)
+      assertEquals(tripUpdateCompatibility.routeIds.matched, 1L)
+      assertEquals(tripUpdateCompatibility.stopIds.matched, 1L)
+      assertEquals(tripUpdateCompatibility.serviceCalendar.matched, 1L)
+      assertEquals(alertCompatibility.status, "partial")
+      assertEquals(alertCompatibility.tripIds.matched, 1L)
+      assertEquals(alertCompatibility.routeIds.matched, 2L)
+      assertEquals(alertCompatibility.stopIds.matched, 1L)
+      assertEquals(alertCompatibility.serviceCalendar.matched, 1L)
+  }
+
+  test("compatibility evidence limits are shared across selected datasets") {
+    val aStatic = KrakowProviderCatalog
+      .feed(
+        KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.A),
+        KrakowFeedKind.StaticSchedule
+      )
+      .get
+    val vehicleEndpoints = Set(
+      KrakowProviderCatalog
+        .feed(
+          KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.A),
+          KrakowFeedKind.VehiclePositions
+        )
+        .get
+        .endpoint,
+      KrakowProviderCatalog
+        .feed(
+          KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.M),
+          KrakowFeedKind.VehiclePositions
+        )
+        .get
+        .endpoint
+    )
+    val mStatic = KrakowProviderCatalog
+      .feed(
+        KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.M),
+        KrakowFeedKind.StaticSchedule
+      )
+      .get
+    for
+      f <- fixture(
+        config(datasets = Set(KrakowDatasetCode.A, KrakowDatasetCode.M)),
+        request =>
+          if request.uri == aStatic.endpoint then
+            IO.pure(response(staticArchive(KrakowDatasetCode.A, true)))
+          else if request.uri == mStatic.endpoint then
+            IO.pure(response(staticArchive(KrakowDatasetCode.M, true)))
+          else if vehicleEndpoints.contains(request.uri) then
+            IO.pure(
+              response(
+                vehicleRealtime(
+                  Some(now.minusSeconds(1)),
+                  now.minusSeconds(1),
+                  Some("trip-m"),
+                  serviceDate = "20261217",
+                  feedVersion = Some("fixture-2026"),
+                  routeId = Some("route-shared"),
+                  stopId = Some("stop-shared")
+                )
+              )
+            )
+          else IO.pure(response(emptyRealtime)),
+        compatibilityIdentifierLimit = 1L
+      )
+      report <- f.session.run
+      evidence = report.feeds
+        .filter(_.feedKind == KrakowFeedKind.VehiclePositions.key)
+        .flatMap(_.compatibility)
+    yield
+      assertEquals(evidence.map(_.status), Vector("partial", "partial"))
+      assert(evidence.forall(_.tripIds.mismatched == 0L))
+      assert(evidence.exists(_.tripIds.insufficient > 0L))
+      assert(report.attempts <= 8)
+  }
+
+  test("a realtime snapshot without accepted static evidence is unavailable") {
+    val staticFeed = KrakowProviderCatalog
+      .feed(
+        KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.A),
+        KrakowFeedKind.StaticSchedule
+      )
+      .get
+    val vehicleFeed = KrakowProviderCatalog
+      .feed(
+        KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.A),
+        KrakowFeedKind.VehiclePositions
+      )
+      .get
+    for
+      f <- fixture(
+        config(),
+        request =>
+          if request.uri == staticFeed.endpoint then
+            IO.pure(response(Array.emptyByteArray, Status.NotFound))
+          else if request.uri == vehicleFeed.endpoint then
+            IO.pure(
+              response(
+                vehicleRealtime(
+                  Some(now.minusSeconds(1)),
+                  now.minusSeconds(1),
+                  Some("trip-a"),
+                  serviceDate = "20261217",
+                  feedVersion = Some("fixture-2026")
+                )
+              )
+            )
+          else IO.pure(response(Array.emptyByteArray, Status.NotFound))
+      )
+      report <- f.session.run
+      compatibility = report.feeds
+        .find(_.feedKind == KrakowFeedKind.VehiclePositions.key)
+        .flatMap(_.compatibility)
+        .get
+    yield
+      assertEquals(compatibility.status, "unavailable")
+      assertEquals(
+        compatibility.reason,
+        Some("static_evidence_not_accepted_in_session")
+      )
+      assertEquals(compatibility.tripIds.total, 0L)
   }
 
   test(

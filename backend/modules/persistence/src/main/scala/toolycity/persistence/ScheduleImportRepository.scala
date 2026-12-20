@@ -2549,12 +2549,16 @@ final class ScheduleImportRepository private (
         |  AND feed.feed_id = ?
         |  AND dataset.source_format IN ('gtfs_schedule', 'json')
         |  AND provider.operational_state NOT IN ('unavailable', 'disabled')
-        |  AND (provider.region_coverage_kind = 'provider_wide'
+        |  AND ((provider.region_coverage_kind = 'provider_wide' AND ? IS NULL)
         |    OR (provider.region_coverage_kind = 'subset' AND ? IS NOT NULL
+        |      AND (SELECT count(*) FROM toolycity.catalog_provider_region_coverage AS declared_region
+        |        WHERE declared_region.provider_id = provider.provider_id) = 1
         |      AND EXISTS (SELECT 1 FROM toolycity.catalog_provider_region_coverage AS region
         |        WHERE region.provider_id = provider.provider_id AND region.region_id = ?)))
-        |  AND (provider.network_coverage_kind = 'provider_wide'
+        |  AND ((provider.network_coverage_kind = 'provider_wide' AND ? IS NULL)
         |    OR (provider.network_coverage_kind = 'subset' AND ? IS NOT NULL
+        |      AND (SELECT count(*) FROM toolycity.catalog_provider_network_coverage AS declared_network
+        |        WHERE declared_network.provider_id = provider.provider_id) = 1
         |      AND EXISTS (SELECT 1 FROM toolycity.catalog_provider_network_coverage AS network
         |        WHERE network.provider_id = provider.provider_id AND network.network_id = ?)))
         |  AND feed.feed_kind = 'static_schedule'
@@ -2565,8 +2569,12 @@ final class ScheduleImportRepository private (
         |  AND scope_dataset.dataset_id = dataset.dataset_id
         |  AND capability.capability = 'static_schedule'
         |  AND capability.support = 'supported'
-        |  AND (capability.region_coverage_kind = 'provider_wide'
+        |  AND ((capability.region_coverage_kind = 'provider_wide' AND ? IS NULL)
         |    OR (capability.region_coverage_kind = 'subset' AND ? IS NOT NULL
+        |      AND (SELECT count(*) FROM toolycity.catalog_feed_capability_region AS declared_region
+        |        WHERE declared_region.provider_id = capability.provider_id
+        |          AND declared_region.feed_id = capability.feed_id
+        |          AND declared_region.capability = capability.capability) = 1
         |      AND EXISTS (SELECT 1 FROM toolycity.catalog_feed_capability_region AS region
         |        WHERE region.provider_id = capability.provider_id
         |          AND region.feed_id = capability.feed_id
@@ -2582,13 +2590,16 @@ final class ScheduleImportRepository private (
       statement.setString(3, owner.feedId.value)
       setOptionalString(statement, 4, owner.regionId.map(_.value))
       setOptionalString(statement, 5, owner.regionId.map(_.value))
-      setOptionalString(statement, 6, owner.networkId.map(_.value))
+      setOptionalString(statement, 6, owner.regionId.map(_.value))
       setOptionalString(statement, 7, owner.networkId.map(_.value))
-      setOptionalString(statement, 8, owner.regionId.map(_.value))
-      setOptionalString(statement, 9, owner.regionId.map(_.value))
+      setOptionalString(statement, 8, owner.networkId.map(_.value))
+      setOptionalString(statement, 9, owner.networkId.map(_.value))
+      setOptionalString(statement, 10, owner.regionId.map(_.value))
+      setOptionalString(statement, 11, owner.regionId.map(_.value))
+      setOptionalString(statement, 12, owner.regionId.map(_.value))
       val purpose = encodePurpose(owner.purpose)
-      statement.setString(10, purpose)
-      statement.setString(11, purpose)
+      statement.setString(13, purpose)
+      statement.setString(14, purpose)
     }
     if admitted != 1L then
       throw ScheduleImportFailure(

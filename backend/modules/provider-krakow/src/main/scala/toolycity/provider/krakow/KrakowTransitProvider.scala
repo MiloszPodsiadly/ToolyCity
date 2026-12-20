@@ -27,7 +27,7 @@ private[toolycity] object KrakowStaticScheduleFetch:
   final case class Failed(error: ProviderError)
       extends KrakowStaticScheduleFetch
 
-private[krakow] final case class KrakowMeasured[+A](
+private[toolycity] final case class KrakowMeasured[+A](
     value: A,
     statistics: KrakowHttpStatistics,
     contentFingerprint: Option[String] = None
@@ -45,14 +45,14 @@ final class KrakowTransitProvider private[krakow] (
       request: ScheduleRequest
   ): Resource[IO, Either[ProviderError, ScheduleAcquisition[IO]]] =
     catalogScheduleFeed(request) match
-      case None =>
+      case Left(error) =>
         Resource.pure(
-          Left(invalidReference(request)): Either[
+          Left(error): Either[
             ProviderError,
             ScheduleAcquisition[IO]
           ]
         )
-      case Some(feed) =>
+      case Right(feed) =>
         transport.fetch(feed).flatMap {
           case KrakowTransportResult.Modified(payload, _, _) =>
             Resource
@@ -82,88 +82,133 @@ final class KrakowTransitProvider private[krakow] (
     */
   private[toolycity] def fetchStaticScheduleInput(
       request: ScheduleRequest,
-      remainingSessionBudget: Option[FiniteDuration] = None
+      remainingSessionBudget: Option[FiniteDuration] = None,
+      acceptanceScope: String = "read-only-spi",
+      allowConditionals: Boolean = false
   ): Resource[IO, KrakowStaticScheduleFetch] =
-    fetchStaticScheduleMeasured(request, remainingSessionBudget).map(_.value)
+    fetchStaticScheduleMeasured(
+      request,
+      remainingSessionBudget,
+      acceptanceScope = acceptanceScope,
+      allowConditionals = allowConditionals
+    ).map(_.value)
 
-  private[krakow] def fetchStaticScheduleMeasured(
+  private[toolycity] def fetchStaticScheduleMeasured(
       request: ScheduleRequest,
       remainingSessionBudget: Option[FiniteDuration] = None,
       maxAttempts: Int = 2,
-      maxBodyBytes: Option[Long] = None
+      maxBodyBytes: Option[Long] = None,
+      acceptanceScope: String = "read-only-spi",
+      allowConditionals: Boolean = false
   ): Resource[IO, KrakowMeasured[KrakowStaticScheduleFetch]] =
     catalogScheduleFeed(request) match
-      case None =>
+      case Left(error) =>
         Resource.pure(
           KrakowMeasured(
-            KrakowStaticScheduleFetch.Failed(invalidReference(request)),
+            KrakowStaticScheduleFetch.Failed(error),
             noStatistics
           )
         )
-      case Some(feed) =>
-        val generation = purposeGeneration(request.purpose)
-        transport
-          .fetch(
-            feed,
-            validatorStore = Some(validators),
-            configurationGeneration = generation,
-            remainingSessionBudget = remainingSessionBudget,
-            maxAttempts = maxAttempts,
-            maxBodyBytes = maxBodyBytes
+      case Right(feed) =>
+        val generation = validatorGeneration(request, acceptanceScope)
+        if !KrakowTransitProvider.validGeneration(generation) then
+          Resource.pure(
+            KrakowMeasured(
+              KrakowStaticScheduleFetch.Failed(invalidReference(request)),
+              noStatistics
+            )
           )
-          .flatMap {
-            case KrakowTransportResult.Modified(
-                  payload,
-                  responseValidators,
-                  statistics
-                ) =>
-              Resource.eval(Clock[IO].realTimeInstant).map { retrievedAt =>
-                val immutableBytes = payload.toArray
-                val source = ReplayableZipInput
-                  .from[IO](() =>
-                    Resource.pure(
-                      Stream
-                        .chunk(Chunk.array(immutableBytes.clone()))
-                        .covary[IO]
+        else
+          Resource.eval(validators.begin(feed, generation)).flatMap { token =>
+            transport
+              .fetch(
+                feed,
+                validatorStore = Option.when(allowConditionals)(validators),
+                configurationGeneration = generation,
+                remainingSessionBudget = remainingSessionBudget,
+                maxAttempts = maxAttempts,
+                maxBodyBytes = maxBodyBytes
+              )
+              .flatMap {
+                case KrakowTransportResult.Modified(
+                      payload,
+                      responseValidators,
+                      statistics
+                    ) =>
+                  Resource.eval(Clock[IO].realTimeInstant).map { retrievedAt =>
+                    val immutableBytes = payload.toArray
+                    val source = ReplayableZipInput
+                      .from[IO](() =>
+                        Resource.pure(
+                          Stream
+                            .chunk(Chunk.array(immutableBytes.clone()))
+                            .covary[IO]
+                        )
+                      )
+                      .fold(
+                        _ =>
+                          throw new IllegalStateException(
+                            "missing GTFS source"
+                          ),
+                        identity
+                      )
+                    val input = GtfsScheduleInput
+                      .from(request, source)
+                      .fold(
+                        _ =>
+                          throw new IllegalStateException(
+                            "missing GTFS request"
+                          ),
+                        identity
+                      )
+                    KrakowMeasured(
+                      KrakowStaticScheduleFetch.Modified(
+                        input,
+                        retrievedAt,
+                        validators
+                          .commitAccepted(
+                            feed,
+                            generation,
+                            token,
+                            responseValidators
+                          )
+                      ),
+                      statistics,
+                      Some(payload.sha256)
+                    )
+                  }
+                case KrakowTransportResult.NotModified(statistics) =>
+                  Resource.pure(
+                    KrakowMeasured(
+                      KrakowStaticScheduleFetch.NotModified,
+                      statistics
                     )
                   )
-                  .fold(
-                    _ => throw new IllegalStateException("missing GTFS source"),
-                    identity
+                case KrakowTransportResult.Failed(error, statistics) =>
+                  Resource.pure(
+                    KrakowMeasured(
+                      KrakowStaticScheduleFetch.Failed(error),
+                      statistics
+                    )
                   )
-                val input = GtfsScheduleInput
-                  .from(request, source)
-                  .fold(
-                    _ =>
-                      throw new IllegalStateException("missing GTFS request"),
-                    identity
-                  )
-                KrakowMeasured(
-                  KrakowStaticScheduleFetch.Modified(
-                    input,
-                    retrievedAt,
-                    validators
-                      .commitAccepted(feed, generation, responseValidators)
-                  ),
-                  statistics,
-                  Some(payload.sha256)
-                )
               }
-            case KrakowTransportResult.NotModified(statistics) =>
-              Resource.pure(
-                KrakowMeasured(
-                  KrakowStaticScheduleFetch.NotModified,
-                  statistics
-                )
-              )
-            case KrakowTransportResult.Failed(error, statistics) =>
-              Resource.pure(
-                KrakowMeasured(
-                  KrakowStaticScheduleFetch.Failed(error),
-                  statistics
-                )
-              )
           }
+
+  private[toolycity] def invalidateStaticValidators(
+      request: ScheduleRequest,
+      acceptanceScope: String
+  ): IO[Unit] =
+    catalogScheduleFeed(request) match
+      case Left(_)     => IO.unit
+      case Right(feed) =>
+        val generation = validatorGeneration(request, acceptanceScope)
+        validators.invalidate(feed, generation)
+
+  private[toolycity] def staticOperationTimeout: FiniteDuration =
+    transport.staticOperationTimeout
+
+  private[toolycity] def maximumStaticBodyBytes: Long =
+    limits.maxCompressedZipBytes
 
   override def fetchVehicleObservations(
       request: VehicleObservationsRequest
@@ -219,11 +264,11 @@ final class KrakowTransitProvider private[krakow] (
 
   private def catalogScheduleFeed(
       request: ScheduleRequest
-  ): Option[KrakowFeed] =
+  ): Either[ProviderError, KrakowFeed] =
     if request == null || request.providerId != KrakowProviderCatalog.providerId ||
       request.purpose == null ||
       request.identityNamespace == null
-    then None
+    then Left(invalidReference(request))
     else
       KrakowProviderCatalog
         .feed(request.feedId, request.datasetId)
@@ -235,11 +280,36 @@ final class KrakowTransitProvider private[krakow] (
         .filter(_.datasetId.providerId == request.providerId)
         .filter(_ =>
           request.sourceScope.capability == TransitCapability.StaticSchedule &&
-            request.sourceScope.region
-              .forall(_ == KrakowProviderCatalog.regionId) &&
-            request.sourceScope.network
-              .forall(_ == KrakowProviderCatalog.networkId)
+            request.sourceScope.region == Some(
+              KrakowProviderCatalog.regionId
+            ) &&
+            request.sourceScope.network == Some(
+              KrakowProviderCatalog.networkId
+            ) &&
+            request.sourceScope.mode.isEmpty &&
+            request.sourceScope.isEntireDeclaredCoverageSelection
         )
+        .filter(feed =>
+          feed.feedKind.identityRoles.forall(role =>
+            request.sourceScope.hasReferenceAuthority(
+              request.identityNamespace,
+              role
+            )
+          )
+        ) match
+        case None => Left(invalidReference(request))
+        case Some(feed) if request.purpose == AdmissionPurpose.Production =>
+          Left(
+            ProviderError.CapabilityUnverified(
+              KrakowProviderCatalog.providerId,
+              TransitCapability.StaticSchedule,
+              Some(feed.id)
+            )
+          )
+        case Some(feed)
+            if request.purpose == AdmissionPurpose.ControlledValidation =>
+          Right(feed)
+        case Some(_) => Left(invalidReference(request))
 
   private def fetchRealtime(
       request: RealtimeRequest,
@@ -418,6 +488,18 @@ final class KrakowTransitProvider private[krakow] (
       case AdmissionPurpose.ControlledValidation => "controlled-validation"
     s"$configurationGeneration-$suffix"
 
+  private def validatorGeneration(
+      request: ScheduleRequest,
+      acceptanceScope: String
+  ): String =
+    val geographicScope =
+      s"${request.sourceScope.region.map(_.value).getOrElse("")}\u0000${request.sourceScope.network.map(_.value).getOrElse("")}"
+    val context = s"$acceptanceScope\u0000$geographicScope"
+    val digest = java.security.MessageDigest
+      .getInstance("SHA-256")
+      .digest(context.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    s"${purposeGeneration(request.purpose)}-${java.util.HexFormat.of().formatHex(digest).take(32)}"
+
   private def invalidReference(request: ScheduleRequest): ProviderError =
     ProviderError.InvalidPayload(
       Option(request)
@@ -486,7 +568,7 @@ object KrakowTransitProvider:
         )
       }
 
-  private def validGeneration(value: String): Boolean =
+  private[krakow] def validGeneration(value: String): Boolean =
     value != null && value.nonEmpty && value.length <= 96 &&
       value.forall(ch =>
         ch.isLetterOrDigit || ch == '-' || ch == '_' || ch == '.'

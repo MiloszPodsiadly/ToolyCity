@@ -242,14 +242,17 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
 
   private def requestFixture(
       datasetId: DatasetId,
-      referenceRoles: Set[SourceReferenceRole] = roles
+      referenceRoles: Set[SourceReferenceRole] = roles,
+      identityNamespaceOverride: Option[SourceNamespace] = None
   ): RequestFixture =
     val providerId = datasetId.providerId
     val identityAuthority = right(
       IdentityAuthorityId.from(providerId, s"identity-${datasetId.value}")
     )
-    val identityNamespace =
+    val identityNamespace = identityNamespaceOverride.getOrElse(
       SourceNamespace.forIdentityAuthority(identityAuthority)
+    )
+    val datasetNamespace = SourceNamespace.forDataset(datasetId)
     val feedId = right(FeedId.from(providerId, s"realtime-${datasetId.value}"))
     val identityScope = right(
       FeedIdentityScope.from(
@@ -258,13 +261,19 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
         referenceRoles
       )
     )
-    val datasetScope = right(
-      FeedIdentityScope.from(
-        SourceNamespace.forDataset(datasetId),
-        Set(datasetId),
-        referenceRoles
-      )
-    )
+    val scopes =
+      if identityNamespace == datasetNamespace then Vector(identityScope)
+      else
+        Vector(
+          identityScope,
+          right(
+            FeedIdentityScope.from(
+              datasetNamespace,
+              Set(datasetId),
+              referenceRoles
+            )
+          )
+        )
     val declaration = right(
       CapabilityDeclaration.from(
         TransitCapability.TripUpdates,
@@ -278,7 +287,7 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
         feedId,
         FeedKind.TripUpdates,
         SourceFormat.GtfsRealtime,
-        Vector(identityScope, datasetScope),
+        scopes,
         Vector(declaration),
         FeedUpdateSemantics.FullOnly
       )
@@ -323,6 +332,33 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
       right(FeedSnapshotScope.from(scope.sourceScope)),
       feedId,
       identityNamespace
+    )
+
+  private def unresolvedReference(
+      namespace: SourceNamespace,
+      serviceDate: ServiceDate,
+      tripId: Option[TripId],
+      routeId: Option[RouteId] = None,
+      directionId: Option[DirectionId] = None
+  ): TripReference =
+    val source = right(
+      SourceTripReference.from(
+        namespace,
+        tripId,
+        routeId,
+        None,
+        Some(serviceDate),
+        None,
+        directionId,
+        None,
+        SourceTripRelationship.Scheduled
+      )
+    )
+    right(
+      TripReference.unresolved(
+        source,
+        TripResolutionReason.MissingScheduleEvidence
+      )
     )
 
   private def unresolvedFeedCandidate(
@@ -440,6 +476,111 @@ final class GtfsTripResolverSuite extends CatsEffectSuite:
       assertEquals(resolved.status, candidate.status)
       assertEquals(resolved.source.namespace, request.identityNamespace)
       assertEquals(readCalls, Vector.empty)
+  }
+
+  test(
+    "dataset namespace equality does not grant missing route or direction authority"
+  ) {
+    val provider = right(ProviderId.from("resolver-same-namespace-provider"))
+    val datasetId = right(DatasetId.from(provider, "schedule"))
+    val fixture = schedule(datasetId, "trusted", date("2026-06-15"))
+    val namespace = SourceNamespace.forDataset(datasetId)
+    val routeLimited = requestFixture(
+      datasetId,
+      Set(SourceReferenceRole.Trip),
+      Some(namespace)
+    )
+    val routeCandidate = unresolvedReference(
+      namespace,
+      fixture.serviceDate,
+      Some(fixture.trip.id),
+      Some(fixture.routeId)
+    )
+    val directionLimited = requestFixture(
+      datasetId,
+      Set(SourceReferenceRole.Trip, SourceReferenceRole.Route),
+      Some(namespace)
+    )
+    val directionId = right(DirectionId.from(namespace, "direction"))
+    val directionCandidate = unresolvedReference(
+      namespace,
+      fixture.serviceDate,
+      Some(fixture.trip.id),
+      Some(fixture.routeId),
+      Some(directionId)
+    )
+
+    for
+      routeCalls <- Ref.of[IO, Vector[String]](Vector.empty)
+      routeResolver = GtfsTripResolver[IO](
+        reader(routeCalls, Vector(fixture))
+      ).toOption.get
+      routeResult <- routeResolver.resolveReferences(
+        routeLimited.scope,
+        Vector(routeCandidate),
+        Some(sourceVersionHint(fixture))
+      )
+      routeReads <- routeCalls.get
+      directionCalls <- Ref.of[IO, Vector[String]](Vector.empty)
+      directionResolver = GtfsTripResolver[IO](
+        reader(directionCalls, Vector(fixture))
+      ).toOption.get
+      directionResult <- directionResolver.resolveReferences(
+        directionLimited.scope,
+        Vector(directionCandidate),
+        Some(sourceVersionHint(fixture))
+      )
+      directionReads <- directionCalls.get
+    yield
+      assertEquals(routeResult.toOption.get.head.status, routeCandidate.status)
+      assertEquals(routeReads, Vector.empty)
+      assertEquals(
+        directionResult.toOption.get.head.status,
+        directionCandidate.status
+      )
+      assertEquals(directionReads, Vector.empty)
+  }
+
+  test(
+    "a valid reference cannot authorize schedule reads for an unresolved candidate"
+  ) {
+    val provider = right(ProviderId.from("resolver-mixed-authority-provider"))
+    val datasetId = right(DatasetId.from(provider, "schedule"))
+    val fixture = schedule(datasetId, "trusted", date("2026-06-15"))
+    val namespace = SourceNamespace.forDataset(datasetId)
+    val request = requestFixture(
+      datasetId,
+      Set(SourceReferenceRole.Trip),
+      Some(namespace)
+    )
+    val authorized = unresolvedReference(
+      namespace,
+      fixture.serviceDate,
+      Some(fixture.trip.id)
+    )
+    val unauthorized = unresolvedReference(
+      namespace,
+      fixture.serviceDate,
+      Some(right(TripId.from(namespace, "unauthorized-trip"))),
+      Some(fixture.routeId)
+    )
+
+    for
+      calls <- Ref.of[IO, Vector[String]](Vector.empty)
+      resolver = GtfsTripResolver[IO](
+        reader(calls, Vector(fixture))
+      ).toOption.get
+      result <- resolver.resolveReferences(
+        request.scope,
+        Vector(authorized, unauthorized),
+        Some(sourceVersionHint(fixture))
+      )
+      readCalls <- calls.get
+    yield
+      val references = result.toOption.get
+      assert(references.head.status.isInstanceOf[TripReferenceStatus.Resolved])
+      assertEquals(references(1).status, unauthorized.status)
+      assertEquals(readCalls.count(_ == "version"), 1)
   }
 
   test("one acquisition selects date-eligible versions in a single batch") {

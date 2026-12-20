@@ -9,6 +9,7 @@ import java.net.{ConnectException, SocketTimeoutException}
 import java.time.{Duration as JavaDuration, Instant, ZonedDateTime}
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import org.http4s.{Headers, MediaType, Method, Request, Response, Status}
 import org.http4s.client.Client
 import org.http4s.ember.client.EmberClientBuilder
@@ -73,41 +74,81 @@ private[krakow] object KrakowTransportResult:
   * Callers commit them only after accepting the matching representation.
   */
 private[krakow] final class KrakowValidatorStore[F[_]] private[krakow] (
-    state: Ref[F, Map[(FeedId, String), KrakowResponseValidators]]
+    state: Ref[F, KrakowValidatorStore.State]
 )(using F: Sync[F]):
+  import KrakowValidatorStore.*
+
   private[krakow] def current(
       feed: KrakowFeed,
       generation: String
   ): F[Option[KrakowResponseValidators]] =
     if !validFeed(feed) || !validGeneration(generation)
     then F.pure(None)
-    else state.get.map(_.get((feed.id, generation)).flatMap(sanitize))
+    else state.get.map(_.accepted.get(key(feed, generation)).flatMap(sanitize))
+
+  private[krakow] def begin(feed: KrakowFeed, generation: String): F[Long] =
+    if !validFeed(feed) || !validGeneration(generation) then
+      F.raiseError(new IllegalArgumentException("invalid validator scope"))
+    else
+      state.modify { current =>
+        val token = if current.nextToken == Long.MaxValue then 1L
+        else current.nextToken + 1L
+        (
+          current.copy(
+            nextToken = token,
+            latest = current.latest.updated(key(feed, generation), token)
+          ),
+          token
+        )
+      }
 
   private[krakow] def commitAccepted(
       feed: KrakowFeed,
       generation: String,
       validators: KrakowResponseValidators
   ): F[Unit] =
+    begin(feed, generation).flatMap(token =>
+      commitAccepted(feed, generation, token, validators)
+    )
+
+  private[krakow] def commitAccepted(
+      feed: KrakowFeed,
+      generation: String,
+      token: Long,
+      validators: KrakowResponseValidators
+  ): F[Unit] =
     if !validFeed(feed) || !validGeneration(generation)
     then F.raiseError(new IllegalArgumentException("invalid validator scope"))
     else
-      sanitize(validators) match
-        case None           => state.update(_ - ((feed.id, generation)))
-        case Some(accepted) =>
-          state.update { current =>
-            current
-              .filterNot(_._1._1 == feed.id) + ((
-              feed.id,
-              generation
-            ) -> accepted)
-          }
+      state.update { current =>
+        val validatorKey = key(feed, generation)
+        if current.latest.get(validatorKey) != Some(token) then current
+        else
+          sanitize(validators) match
+            case None =>
+              current.copy(accepted = current.accepted - validatorKey)
+            case Some(accepted) =>
+              current.copy(accepted =
+                current.accepted.updated(validatorKey, accepted)
+              )
+      }
 
   private[krakow] def invalidate(
       feed: KrakowFeed,
       generation: String
   ): F[Unit] =
     if !validFeed(feed) || !validGeneration(generation) then F.unit
-    else state.update(_ - ((feed.id, generation)))
+    else
+      state.update { current =>
+        val validatorKey = key(feed, generation)
+        val token = if current.nextToken == Long.MaxValue then 1L
+        else current.nextToken + 1L
+        current.copy(
+          nextToken = token,
+          latest = current.latest.updated(validatorKey, token),
+          accepted = current.accepted - validatorKey
+        )
+      }
 
   private def sanitize(
       value: KrakowResponseValidators
@@ -125,6 +166,9 @@ private[krakow] final class KrakowValidatorStore[F[_]] private[krakow] (
     feed != null && feed.feedKind == KrakowFeedKind.StaticSchedule &&
       KrakowProviderCatalog.feed(feed.id, feed.datasetId).exists(_ eq feed)
 
+  private def key(feed: KrakowFeed, generation: String): ValidatorKey =
+    ValidatorKey(feed.datasetId, feed.id, generation)
+
   private def validGeneration(value: String): Boolean =
     value != null && value.nonEmpty && value.length <= 128 &&
       value.forall(ch =>
@@ -132,9 +176,20 @@ private[krakow] final class KrakowValidatorStore[F[_]] private[krakow] (
       )
 
 private[krakow] object KrakowValidatorStore:
+  private[krakow] final case class ValidatorKey(
+      datasetId: toolycity.domain.DatasetId,
+      feedId: FeedId,
+      generation: String
+  )
+  private[krakow] final case class State(
+      nextToken: Long,
+      latest: Map[ValidatorKey, Long],
+      accepted: Map[ValidatorKey, KrakowResponseValidators]
+  )
+
   def create[F[_]: Sync]: F[KrakowValidatorStore[F]] =
     Ref
-      .of[F, Map[(FeedId, String), KrakowResponseValidators]](Map.empty)
+      .of[F, State](State(0L, Map.empty, Map.empty))
       .map(new KrakowValidatorStore(_))
 
 private[krakow] final case class KrakowTransportSettings(
@@ -148,6 +203,43 @@ private[krakow] final case class KrakowTransportSettings(
     maxResponseHeaderBytes: Int = 8192
 )
 
+/** Process-local, monotonic cooldown shared by every production transport. */
+private[krakow] final class KrakowOriginCooldown private (
+    nowNanos: () => Long
+):
+  private val deadlineNanos = new AtomicLong(0L)
+  private val revision = new AtomicLong(0L)
+
+  def extend(delay: FiniteDuration): Unit =
+    val safeDelay = delay.toNanos.max(0L)
+    val now = nowNanos()
+    val until =
+      if safeDelay > Long.MaxValue - now then Long.MaxValue
+      else now + safeDelay
+    var previous = deadlineNanos.get()
+    var extended = false
+    while until > previous && !extended do
+      extended = deadlineNanos.compareAndSet(previous, until)
+      if !extended then previous = deadlineNanos.get()
+    if extended then revision.incrementAndGet()
+
+  def remaining: FiniteDuration =
+    val left = deadlineNanos.get() - nowNanos()
+    if left <= 0L then Duration.Zero else left.nanos
+
+  def snapshot: (FiniteDuration, Long) = (remaining, revision.get())
+
+  private[krakow] def reset(): Unit = deadlineNanos.set(0L)
+
+private[krakow] object KrakowOriginCooldown:
+  private val processWide = new KrakowOriginCooldown(() => System.nanoTime())
+  def shared: KrakowOriginCooldown = processWide
+  def isolated(): KrakowOriginCooldown =
+    new KrakowOriginCooldown(() => System.nanoTime())
+  private[krakow] def controlled(
+      nowNanos: () => Long
+  ): KrakowOriginCooldown = new KrakowOriginCooldown(nowNanos)
+
 /** One reusable, bounded HTTP transport. The injected Client constructor is
   * private to this module and exists for deterministic local tests.
   */
@@ -160,12 +252,16 @@ private[krakow] final class KrakowHttpTransport[F[_]] private[krakow] (
     settings: KrakowTransportSettings,
     wallClock: F[Instant],
     sleep: FiniteDuration => F[Unit],
-    jitter: FiniteDuration => F[FiniteDuration]
+    jitter: FiniteDuration => F[FiniteDuration],
+    originCooldown: KrakowOriginCooldown
 )(using F: Async[F], clock: Clock[F]):
   import KrakowHttpTransport.*
   import KrakowTransportResult.*
 
   private[krakow] def completedAt: F[Instant] = wallClock
+
+  private[krakow] def staticOperationTimeout: FiniteDuration =
+    settings.staticOperationTimeout
 
   /** The permit covers response buffering and downstream parsing/consumption.
     */
@@ -200,8 +296,21 @@ private[krakow] final class KrakowHttpTransport[F[_]] private[krakow] (
       }
     else
       Resource.eval(clock.monotonic).flatMap { started =>
-        admissionPermit.flatMap { admittedSlot =>
-          if !admittedSlot then
+        val totalBudget = remainingSessionBudget.fold(operationTimeout(feed))(
+          _.min(operationTimeout(feed))
+        )
+        boundedAcquire(feed, started, totalBudget).flatMap {
+          case None =>
+            Resource.eval(
+              failed(
+                feed,
+                ProviderError
+                  .Timeout(KrakowProviderCatalog.providerId, feed.id),
+                Vector.empty,
+                started
+              )
+            )
+          case Some(false) =>
             Resource.eval(
               failed(
                 feed,
@@ -211,26 +320,18 @@ private[krakow] final class KrakowHttpTransport[F[_]] private[krakow] (
                 started
               )
             )
-          else
-            val staticPermit =
-              if feed.feedKind == KrakowFeedKind.StaticSchedule then
-                staticPermits.permit
-              else Resource.pure[F, Unit](())
-            staticPermit.flatMap { _ =>
-              permits.permit.flatMap { _ =>
-                Resource.eval(
-                  fetchUnderPermit(
-                    feed,
-                    validatorStore,
-                    configurationGeneration,
-                    remainingSessionBudget,
-                    maxAttempts,
-                    maxBodyBytes,
-                    started
-                  )
-                )
-              }
-            }
+          case Some(true) =>
+            Resource.eval(
+              fetchUnderPermit(
+                feed,
+                validatorStore,
+                configurationGeneration,
+                remainingSessionBudget,
+                maxAttempts,
+                maxBodyBytes,
+                started
+              )
+            )
         }
       }
 
@@ -244,6 +345,41 @@ private[krakow] final class KrakowHttpTransport[F[_]] private[krakow] (
     ) { acquired =>
       if acquired then admitted.update(count => (count - 1).max(0)) else F.unit
     }
+
+  /** Bounds every queued semaphore wait by the same operation deadline. */
+  private def boundedAcquire(
+      feed: KrakowFeed,
+      started: FiniteDuration,
+      budget: FiniteDuration
+  ): Resource[F, Option[Boolean]] =
+    admissionPermit.flatMap {
+      case false => Resource.pure[F, Option[Boolean]](Some(false))
+      case true  =>
+        val staticWait =
+          if feed.feedKind == KrakowFeedKind.StaticSchedule then
+            acquireWithin(staticPermits, started, budget)
+          else Resource.pure[F, Boolean](true)
+        staticWait.flatMap {
+          case false => Resource.pure[F, Option[Boolean]](None)
+          case true  =>
+            acquireWithin(permits, started, budget)
+              .map(ok => Option.when(ok)(true))
+        }
+    }
+
+  private def acquireWithin(
+      semaphore: Semaphore[F],
+      started: FiniteDuration,
+      budget: FiniteDuration
+  ): Resource[F, Boolean] =
+    Resource.makeFull[F, Boolean] { poll =>
+      remaining(started, budget).flatMap { available =>
+        if available <= Duration.Zero then F.pure(false)
+        else
+          poll(semaphore.acquire.as(true))
+            .timeoutTo(available, F.pure(false))
+      }
+    }(acquired => if acquired then semaphore.release else F.unit)
 
   private[krakow] def admittedOperations: F[Int] = admitted.get
 
@@ -328,66 +464,106 @@ private[krakow] final class KrakowHttpTransport[F[_]] private[krakow] (
         else
           val request =
             makeRequest(feed, if conditionals then validators else None)
-          perform(
-            feed,
-            request,
-            attemptTimeout.min(available),
-            remainingBodyBytes
-          ).flatMap { outcome =>
-            val combined = accumulated :+ outcome.statistics
-            outcome match
-              case Attempt.Modified(bytes, responseValidators, _) =>
-                result(
-                  stats =>
-                    Modified(
-                      new KrakowPayload(bytes),
-                      responseValidators,
-                      stats
-                    ),
-                  combined,
-                  started
-                )
-              case Attempt.NotModified(_) if conditionals =>
-                result(stats => NotModified(stats), combined, started)
-              case Attempt.NotModified(_)
-                  if !fallbackUsed && attemptCount + 1 < maxAttempts =>
-                loop(
-                  feed,
-                  validators,
-                  conditionals = false,
-                  fallbackUsed = true,
-                  attemptCount = 1,
-                  maxAttempts = maxAttempts,
-                  maxBodyBytes = maxBodyBytes,
-                  totalBudget = totalBudget,
-                  attemptTimeout = attemptTimeout,
-                  started = started,
-                  accumulated = combined
-                )
-              case Attempt.NotModified(_) =>
-                failed(feed, invalidPayload(feed), combined, started)
-              case Attempt.Failed(error, retryable, retryAfter, _) =>
-                if retryable && attemptCount + 1 < maxAttempts then
-                  retryDelay(retryAfter, started, totalBudget).flatMap {
-                    case Some(delay) =>
-                      sleep(delay) *> loop(
-                        feed,
-                        validators,
-                        conditionals,
-                        fallbackUsed,
-                        attemptCount = 1,
-                        maxAttempts = maxAttempts,
-                        maxBodyBytes = maxBodyBytes,
-                        totalBudget = totalBudget,
-                        attemptTimeout = attemptTimeout,
-                        started = started,
-                        accumulated = combined
-                      )
-                    case None => failed(feed, error, combined, started)
+          awaitOriginCooldown(started, totalBudget).flatMap {
+            case false =>
+              failed(
+                feed,
+                ProviderError
+                  .Timeout(KrakowProviderCatalog.providerId, feed.id),
+                accumulated,
+                started
+              )
+            case true =>
+              remaining(started, totalBudget).flatMap { afterCooldown =>
+                if afterCooldown <= Duration.Zero then
+                  failed(
+                    feed,
+                    ProviderError
+                      .Timeout(KrakowProviderCatalog.providerId, feed.id),
+                    accumulated,
+                    started
+                  )
+                else
+                  perform(
+                    feed,
+                    request,
+                    attemptTimeout.min(afterCooldown),
+                    remainingBodyBytes
+                  ).flatMap { outcome =>
+                    val combined = accumulated :+ outcome.statistics
+                    outcome match
+                      case Attempt.Modified(bytes, responseValidators, _) =>
+                        result(
+                          stats =>
+                            Modified(
+                              new KrakowPayload(bytes),
+                              responseValidators,
+                              stats
+                            ),
+                          combined,
+                          started
+                        )
+                      case Attempt.NotModified(_) if conditionals =>
+                        result(stats => NotModified(stats), combined, started)
+                      case Attempt.NotModified(_)
+                          if !fallbackUsed && attemptCount + 1 < maxAttempts =>
+                        loop(
+                          feed,
+                          validators,
+                          conditionals = false,
+                          fallbackUsed = true,
+                          attemptCount = 1,
+                          maxAttempts = maxAttempts,
+                          maxBodyBytes = maxBodyBytes,
+                          totalBudget = totalBudget,
+                          attemptTimeout = attemptTimeout,
+                          started = started,
+                          accumulated = combined
+                        )
+                      case Attempt.NotModified(_) =>
+                        failed(feed, invalidPayload(feed), combined, started)
+                      case Attempt.Failed(error, retryable, retryAfter, _) =>
+                        if retryable && attemptCount + 1 < maxAttempts then
+                          retryDelay(retryAfter, started, totalBudget).flatMap {
+                            case Some(delay) =>
+                              (if retryAfter.nonEmpty then F.unit
+                               else sleep(delay)) *> loop(
+                                feed,
+                                validators,
+                                conditionals,
+                                fallbackUsed,
+                                attemptCount = 1,
+                                maxAttempts = maxAttempts,
+                                maxBodyBytes = maxBodyBytes,
+                                totalBudget = totalBudget,
+                                attemptTimeout = attemptTimeout,
+                                started = started,
+                                accumulated = combined
+                              )
+                            case None => failed(feed, error, combined, started)
+                          }
+                        else failed(feed, error, combined, started)
                   }
-                else failed(feed, error, combined, started)
+              }
           }
     }
+
+  private def awaitOriginCooldown(
+      started: FiniteDuration,
+      budget: FiniteDuration
+  ): F[Boolean] =
+    def loop: F[Boolean] =
+      val (cooldown, revision) = originCooldown.snapshot
+      remaining(started, budget).flatMap { available =>
+        if cooldown <= Duration.Zero then F.pure(available > Duration.Zero)
+        else if cooldown >= available then F.pure(false)
+        else
+          sleep(cooldown) *> F.delay(originCooldown.snapshot._2).flatMap {
+            case current if current == revision => F.pure(true)
+            case _                              => loop
+          }
+      }
+    loop
 
   private def retryDelay(
       retryAfter: Option[RetryDelay],
@@ -587,7 +763,7 @@ private[krakow] final class KrakowHttpTransport[F[_]] private[krakow] (
       )
     else if code == Status.TooManyRequests.code || code == Status.ServiceUnavailable.code
     then
-      wallClock.map { instant =>
+      wallClock.flatMap { instant =>
         val retryAfter = parseRetryAfter(response.headers, instant)
         val error = retryAfter match
           case Some(value) =>
@@ -604,7 +780,9 @@ private[krakow] final class KrakowHttpTransport[F[_]] private[krakow] (
             )
           case None =>
             ProviderError.Unavailable(KrakowProviderCatalog.providerId, feed.id)
-        Attempt.Failed(error, retryable = true, retryAfter, stats)
+        retryAfter
+          .traverse_(value => F.delay(originCooldown.extend(value.delay)))
+          .as(Attempt.Failed(error, retryable = true, retryAfter, stats))
       }
     else if Set(408, 500, 502, 504).contains(code) then
       F.pure(
@@ -860,7 +1038,8 @@ private[krakow] object KrakowHttpTransport:
             base =>
               random.nextDouble.map(value =>
                 (base.toNanos.toDouble * (0.5 + value)).toLong.nanos
-              )
+              ),
+            KrakowOriginCooldown.shared
           )
         )
       }
@@ -871,7 +1050,8 @@ private[krakow] object KrakowHttpTransport:
       settings: KrakowTransportSettings,
       now: F[Instant],
       sleep: FiniteDuration => F[Unit],
-      jitter: FiniteDuration => F[FiniteDuration]
+      jitter: FiniteDuration => F[FiniteDuration],
+      originCooldown: KrakowOriginCooldown = KrakowOriginCooldown.isolated()
   ): F[KrakowHttpTransport[F]] =
     if client == null || limits == null || !validSettings(settings) then
       Async[F].raiseError(
@@ -891,7 +1071,8 @@ private[krakow] object KrakowHttpTransport:
         settings,
         now,
         sleep,
-        jitter
+        jitter,
+        originCooldown
       )
 
   private def validSettings(settings: KrakowTransportSettings): Boolean =

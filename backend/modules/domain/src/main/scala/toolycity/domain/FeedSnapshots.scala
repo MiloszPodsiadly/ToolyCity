@@ -253,6 +253,9 @@ final class FeedSnapshotScope private (
       role: SourceReferenceRole
   ): Boolean = authorized.hasReferenceAuthority(namespace, role)
 
+  def mayCarryUnresolvedTripCandidate(reference: TripReference): Boolean =
+    authorized.mayCarryUnresolvedTripCandidate(reference)
+
   def authorizesTripReference(reference: TripReference): Boolean =
     authorized.authorizesTripReference(reference)
 
@@ -501,7 +504,9 @@ object FeedSnapshot:
   private def validTripReference(
       reference: TripReference,
       scope: FeedSnapshotScope
-  ): Boolean = scope.authorized.authorizesTripReference(reference)
+  ): Boolean =
+    scope.authorized.mayCarryUnresolvedTripCandidate(reference) ||
+      scope.authorized.authorizesTripReference(reference)
 
   private def validVehicleReferences(
       vehicleId: Option[VehicleId],

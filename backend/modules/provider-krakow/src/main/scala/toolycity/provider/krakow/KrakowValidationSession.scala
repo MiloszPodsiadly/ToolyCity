@@ -5,6 +5,8 @@ import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import fs2.Stream
 import java.time.{Instant, ZoneId}
+import java.nio.charset.StandardCharsets
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import scala.annotation.tailrec
 import scala.concurrent.duration.*
@@ -159,7 +161,30 @@ final case class KrakowValidationFeedResult(
     outcome: String,
     normalizedEntities: Option[Long],
     parseDuration: FiniteDuration = Duration.Zero,
-    fetchDuration: FiniteDuration = Duration.Zero
+    fetchDuration: FiniteDuration = Duration.Zero,
+    compatibility: Option[KrakowReferenceCompatibility] = None
+)
+
+final case class KrakowCompatibilityCounts(
+    matched: Long = 0L,
+    mismatched: Long = 0L,
+    missing: Long = 0L,
+    ambiguous: Long = 0L,
+    insufficient: Long = 0L
+):
+  def total: Long = matched + mismatched + missing + ambiguous + insufficient
+
+final case class KrakowReferenceCompatibility(
+    status: String,
+    reason: Option[String],
+    tripIds: KrakowCompatibilityCounts,
+    tripRelationships: KrakowCompatibilityCounts,
+    routeIds: KrakowCompatibilityCounts,
+    directionIds: KrakowCompatibilityCounts,
+    stopIds: KrakowCompatibilityCounts,
+    serviceDateRange: KrakowCompatibilityCounts,
+    serviceCalendar: KrakowCompatibilityCounts,
+    scheduleVersion: KrakowCompatibilityCounts
 )
 
 final case class KrakowValidationSessionReport(
@@ -169,8 +194,17 @@ final case class KrakowValidationSessionReport(
     maxConcurrency: Int,
     stopReason: String,
     feeds: Vector[KrakowValidationFeedResult],
-    operationalStates: Vector[KrakowFeedOperationalState]
+    operationalStates: Vector[KrakowFeedOperationalState],
+    outcome: KrakowValidationOutcome = KrakowValidationOutcome.Failed
 )
+
+enum KrakowValidationOutcome:
+  case Accepted, Partial, Failed
+
+  def key: String = this match
+    case Accepted => "accepted"
+    case Partial  => "partial"
+    case Failed   => "failed"
 
 /** One manually invoked, finite, read-only acquisition session. The provider
   * and its HTTP client only live for the surrounding Resource.
@@ -181,18 +215,22 @@ final class KrakowValidationSession private[krakow] (
     monotonic: IO[FiniteDuration],
     wallClock: IO[Instant],
     sleep: FiniteDuration => IO[Unit],
-    limits: GtfsLimits
+    limits: GtfsLimits,
+    compatibilityIdentifierLimit: Long = 100000L,
+    compatibilityByteLimit: Long = 4L * 1024L * 1024L
 ):
+  private val validatorScope = s"validation-${UUID.randomUUID()}"
+
   private final case class State(
       attempts: Int = 0,
       bytes: Long = 0L,
       staticDownloads: Int = 0,
       results: Vector[KrakowValidationFeedResult] = Vector.empty,
       stopReason: Option[String] = None,
-      originCooldownUntil: Option[FiniteDuration] = None,
       feedOperationalStates: Map[FeedId, KrakowFeedOperationalState] =
         Map.empty,
-      acceptedFingerprints: Map[FeedId, String] = Map.empty
+      acceptedFingerprints: Map[FeedId, String] = Map.empty,
+      staticEvidence: Map[String, StaticCompatibilityEvidence] = Map.empty
   )
 
   private final case class OperationBudget(
@@ -224,7 +262,60 @@ final class KrakowValidationSession private[krakow] (
       entities: Option[Long],
       error: Option[ProviderError],
       effectivePeriod: Option[EffectivePeriod] = None,
-      timeZone: Option[ZoneId] = None
+      timeZone: Option[ZoneId] = None,
+      evidence: Option[StaticCompatibilityEvidence] = None
+  )
+
+  private final case class StaticCompatibilityEvidence(
+      tripIds: Set[String],
+      routeIds: Set[String],
+      directionIds: Set[String],
+      stopIds: Set[String],
+      tripRelations: Map[String, Set[StaticTripRelation]],
+      serviceCalendars: Map[String, StaticServiceCalendarEvidence],
+      feedVersion: Option[String],
+      effectivePeriod: Option[EffectivePeriod],
+      retainedIdentifiers: Long,
+      retainedBytes: Long,
+      truncated: Boolean
+  )
+
+  private final case class StaticTripRelation(
+      routeId: String,
+      directionId: Option[String],
+      serviceId: String
+  )
+
+  private final case class StaticServiceCalendarEvidence(
+      weekly: Option[
+        (java.time.LocalDate, java.time.LocalDate, Set[java.time.DayOfWeek])
+      ],
+      exceptions: Map[java.time.LocalDate, Boolean]
+  ):
+    def runsOn(date: java.time.LocalDate): Boolean =
+      exceptions.get(date).getOrElse {
+        weekly.exists { case (start, end, days) =>
+          !date.isBefore(start) && !date.isAfter(end) && days.contains(
+            date.getDayOfWeek
+          )
+        }
+      }
+
+  private final case class EvidenceBudget(
+      maxIdentifiers: Long,
+      maxBytes: Long
+  )
+
+  private final case class CompatibilityAccumulator(
+      tripIds: KrakowCompatibilityCounts = KrakowCompatibilityCounts(),
+      tripRelationships: KrakowCompatibilityCounts =
+        KrakowCompatibilityCounts(),
+      routeIds: KrakowCompatibilityCounts = KrakowCompatibilityCounts(),
+      directionIds: KrakowCompatibilityCounts = KrakowCompatibilityCounts(),
+      stopIds: KrakowCompatibilityCounts = KrakowCompatibilityCounts(),
+      serviceDateRange: KrakowCompatibilityCounts = KrakowCompatibilityCounts(),
+      serviceCalendar: KrakowCompatibilityCounts = KrakowCompatibilityCounts(),
+      scheduleVersion: KrakowCompatibilityCounts = KrakowCompatibilityCounts()
   )
 
   private val feeds =
@@ -277,8 +368,10 @@ final class KrakowValidationSession private[krakow] (
       }
       realtimeStarted <- monotonic
       _ <- rounds(1, realtimeStarted, started, state)
+      _ <- completeRequestedCoverage(state)
       completed <- monotonic
       finalState <- state.get
+      outcome = validationOutcome(finalState)
     yield KrakowValidationSessionReport(
       (completed - started).max(Duration.Zero),
       finalState.attempts,
@@ -288,8 +381,74 @@ final class KrakowValidationSession private[krakow] (
       finalState.results,
       finalState.feedOperationalStates.values.toVector.sortBy(state =>
         (state.dataset, state.feedKind)
-      )
+      ),
+      outcome
     )
+
+  private def requestedFeedPlan: Vector[(String, String)] =
+    config.datasets.toVector.sortBy(_.value).flatMap { dataset =>
+      val static = Vector(dataset.value -> KrakowFeedKind.StaticSchedule.key)
+      val realtime = Vector(
+        KrakowFeedKind.VehiclePositions,
+        KrakowFeedKind.TripUpdates,
+        KrakowFeedKind.ServiceAlerts
+      ).flatMap(kind =>
+        Vector.fill(config.realtimeSamples)(dataset.value -> kind.key)
+      )
+      static ++ realtime
+    }
+
+  private def completeRequestedCoverage(
+      state: cats.effect.Ref[IO, State]
+  ): IO[Unit] =
+    state.update { current =>
+      val planned = requestedFeedPlan
+      val expected = planned.groupMapReduce(identity)(_ => 1)(_ + _)
+      val observed = current.results
+        .map(result => result.dataset -> result.feedKind)
+        .groupMapReduce(identity)(_ => 1)(_ + _)
+      val reason = current.stopReason.getOrElse("not_attempted")
+      val missing = planned.distinct.flatMap { key =>
+        val count = (expected(key) - observed.getOrElse(key, 0)).max(0)
+        Vector.fill(count) {
+          val dataset = KrakowDatasetCode.values.find(_.value == key._1).get
+          val kind = KrakowFeedKind.values.find(_.key == key._2).get
+          KrakowValidationFeedResult(
+            dataset.value,
+            kind.key,
+            attempts = 0,
+            bytes = 0L,
+            httpStatus = None,
+            elapsed = Duration.Zero,
+            outcome = reason,
+            normalizedEntities = None,
+            compatibility = Option.when(kind != KrakowFeedKind.StaticSchedule)(
+              unavailableCompatibility(reason)
+            )
+          )
+        }
+      }
+      current.copy(results = current.results ++ missing)
+    }
+
+  private def validationOutcome(current: State): KrakowValidationOutcome =
+    val plannedCount = requestedFeedPlan.size
+    val acceptedCount = current.results.count { result =>
+      if result.feedKind == KrakowFeedKind.StaticSchedule.key then
+        Set("normalized", "not_modified").contains(result.outcome)
+      else
+        Set("normalized", "valid_empty", "unchanged").contains(result.outcome)
+    }
+    val incompleteCompatibility = current.results.exists(
+      _.compatibility.exists(_.status == "partial")
+    )
+    val stale = current.feedOperationalStates.values.exists(
+      _.freshness == KrakowFeedFreshness.Stale
+    )
+    if acceptedCount == plannedCount && !incompleteCompatibility && !stale then
+      KrakowValidationOutcome.Accepted
+    else if acceptedCount > 0 then KrakowValidationOutcome.Partial
+    else KrakowValidationOutcome.Failed
 
   private def acquireStatic(
       dataset: KrakowDatasetCode,
@@ -323,27 +482,22 @@ final class KrakowValidationSession private[krakow] (
               shouldContinue(state).flatMap {
                 case false => IO.unit
                 case true  =>
-                  awaitOriginCooldown(state, started).flatMap {
-                    case false => IO.unit
-                    case true  =>
-                      remainingDuration(started).flatMap { remaining =>
-                        reserveBudget(feed, state).flatMap {
-                          case None         => IO.unit
-                          case Some(budget) =>
-                            state.update(value =>
-                              value.copy(staticDownloads =
-                                value.staticDownloads + 1
-                              )
-                            ) *>
-                              runStatic(
-                                feed,
-                                authorized,
-                                budget,
-                                remaining,
-                                state
-                              )
-                        }
-                      }
+                  remainingDuration(started).flatMap { remaining =>
+                    reserveBudget(feed, state).flatMap {
+                      case None         => IO.unit
+                      case Some(budget) =>
+                        state.update(value =>
+                          value
+                            .copy(staticDownloads = value.staticDownloads + 1)
+                        ) *>
+                          runStatic(
+                            feed,
+                            authorized,
+                            budget,
+                            remaining,
+                            state
+                          )
+                    }
                   }
               }
         yield ()
@@ -365,7 +519,9 @@ final class KrakowValidationSession private[krakow] (
           request,
           Some(remaining),
           budget.attempts,
-          Some(budget.bodyBytes)
+          Some(budget.bodyBytes),
+          acceptanceScope = validatorScope,
+          allowConditionals = true
         )
         .use { observed =>
           statisticsRef.set(Some(observed.statistics)) *> monotonic.flatMap {
@@ -380,12 +536,25 @@ final class KrakowValidationSession private[krakow] (
               if parseBudget <= Duration.Zero then
                 IO.pure((stopped, observed.contentFingerprint))
               else
-                normalizeStatic(request, observed.value)
-                  .map(result => (result, observed.contentFingerprint))
-                  .timeoutTo(
-                    parseBudget,
-                    IO.pure((stopped, observed.contentFingerprint))
+                state.get.flatMap { current =>
+                  val usedIdentifiers = current.staticEvidence.valuesIterator
+                    .map(_.retainedIdentifiers)
+                    .sum
+                  val usedBytes = current.staticEvidence.valuesIterator
+                    .map(_.retainedBytes)
+                    .sum
+                  val evidenceBudget = EvidenceBudget(
+                    (this.compatibilityIdentifierLimit - usedIdentifiers)
+                      .max(0L),
+                    (this.compatibilityByteLimit - usedBytes).max(0L)
                   )
+                  normalizeStatic(request, observed.value, evidenceBudget)
+                    .map(result => (result, observed.contentFingerprint))
+                    .timeoutTo(
+                      parseBudget,
+                      IO.pure((stopped, observed.contentFingerprint))
+                    )
+                }
           }
         }
       ended <- monotonic
@@ -403,9 +572,9 @@ final class KrakowValidationSession private[krakow] (
         fingerprint = measured._2,
         state = state,
         staticEffectivePeriod = measured._1.effectivePeriod,
-        staticTimeZone = measured._1.timeZone
+        staticTimeZone = measured._1.timeZone,
+        staticEvidence = measured._1.evidence
       )
-      _ <- updateCooldown(measured._1.error, state)
       _ <-
         if measured._1.outcome == "session_time_cap" then
           state.update(_.copy(stopReason = Some("session_time_cap")))
@@ -414,7 +583,8 @@ final class KrakowValidationSession private[krakow] (
 
   private def normalizeStatic(
       request: ScheduleRequest,
-      fetched: KrakowStaticScheduleFetch
+      fetched: KrakowStaticScheduleFetch,
+      evidenceBudget: EvidenceBudget
   ): IO[StaticNormalizationResult] = fetched match
     case KrakowStaticScheduleFetch.NotModified =>
       IO.pure(StaticNormalizationResult("not_modified", None, None))
@@ -443,13 +613,18 @@ final class KrakowValidationSession private[krakow] (
                   )
                 case Right(acquisition) =>
                   acquisition.chunks.compile
-                    .fold((0L, Option.empty[String])) {
-                      case ((count, failure), Left(_)) =>
-                        (count, Some("normalization_failed"))
-                      case ((count, failure), Right(chunk)) =>
-                        (count + chunk.records.size, failure)
+                    .fold(
+                      (0L, Option.empty[String], emptyEvidence(evidenceBudget))
+                    ) {
+                      case ((count, failure, evidence), Left(_)) =>
+                        (count, Some("normalization_failed"), evidence)
+                      case ((count, failure, evidence), Right(chunk)) =>
+                        val nextEvidence = chunk.records.foldLeft(evidence)(
+                          addScheduleEvidence(_, _, evidenceBudget)
+                        )
+                        (count + chunk.records.size, failure, nextEvidence)
                     }
-                    .flatMap { case (count, failure) =>
+                    .flatMap { case (count, failure, evidence) =>
                       failure match
                         case Some(category) =>
                           IO.pure(
@@ -466,7 +641,15 @@ final class KrakowValidationSession private[krakow] (
                               Some(count),
                               None,
                               prepared.version.effectivePeriod,
-                              prepared.version.timeZone
+                              prepared.version.timeZone,
+                              Some(
+                                evidence.copy(
+                                  feedVersion =
+                                    prepared.version.sourceVersionLabel,
+                                  effectivePeriod =
+                                    prepared.version.effectivePeriod
+                                )
+                              )
                             )
                           )
                     }
@@ -545,107 +728,95 @@ final class KrakowValidationSession private[krakow] (
       _ <-
         if !canContinue then IO.unit
         else
-          awaitOriginCooldown(state, sessionStarted, Some(realtimeStarted))
-            .flatMap {
-              case false => IO.unit
-              case true  =>
-                (
-                  remainingDuration(sessionStarted),
-                  remainingRealtimeDuration(realtimeStarted)
+          (
+            remainingDuration(sessionStarted),
+            remainingRealtimeDuration(realtimeStarted)
+          )
+            .mapN((sessionLeft, realtimeLeft) => sessionLeft.min(realtimeLeft))
+            .flatMap { remaining =>
+              if remaining <= 1.millis then
+                state.update(
+                  _.copy(stopReason = Some("realtime_time_cap"))
                 )
-                  .mapN((sessionLeft, realtimeLeft) =>
-                    sessionLeft.min(realtimeLeft)
-                  )
-                  .flatMap { remaining =>
-                    if remaining <= 1.millis then
-                      state.update(
-                        _.copy(stopReason = Some("realtime_time_cap"))
+              else
+                reserveBudget(feed, state).flatMap {
+                  case None         => IO.unit
+                  case Some(budget) =>
+                    for
+                      scope <- realtimeScope(dataset, kind)
+                      requestAt <- wallClock
+                      request <- IO.fromEither(
+                        makeRealtimeRequest(scope, kind, requestAt)
+                          .leftMap(error =>
+                            new IllegalArgumentException(error.message)
+                          )
                       )
-                    else
-                      reserveBudget(feed, state).flatMap {
-                        case None         => IO.unit
-                        case Some(budget) =>
-                          for
-                            scope <- realtimeScope(dataset, kind)
-                            requestAt <- wallClock
-                            request <- IO.fromEither(
-                              makeRealtimeRequest(scope, kind, requestAt)
-                                .leftMap(error =>
-                                  new IllegalArgumentException(error.message)
-                                )
-                            )
-                            began <- monotonic
-                            statisticsRef <- cats.effect.Ref
-                              .of[IO, Option[KrakowHttpStatistics]](None)
-                            measured <- provider
-                              .fetchRealtimeForValidation(
-                                request,
-                                kind,
-                                Some(remaining - 1.millis),
-                                budget.attempts,
-                                Some(budget.bodyBytes),
-                                statistics =>
-                                  statisticsRef.set(Some(statistics))
+                      began <- monotonic
+                      statisticsRef <- cats.effect.Ref
+                        .of[IO, Option[KrakowHttpStatistics]](None)
+                      measured <- provider
+                        .fetchRealtimeForValidation(
+                          request,
+                          kind,
+                          Some(remaining - 1.millis),
+                          budget.attempts,
+                          Some(budget.bodyBytes),
+                          statistics => statisticsRef.set(Some(statistics))
+                        )
+                        .timeoutTo(
+                          remaining,
+                          for statistics <- statisticsRef.get.map(
+                              _.getOrElse(
+                                KrakowValidationSession.noStatistics
                               )
-                              .timeoutTo(
-                                remaining,
-                                for statistics <- statisticsRef.get.map(
-                                    _.getOrElse(
-                                      KrakowValidationSession.noStatistics
-                                    )
-                                  )
-                                yield KrakowMeasured(
-                                  Left(
-                                    ProviderError.Timeout(
-                                      KrakowProviderCatalog.providerId,
-                                      feed.id
-                                    )
-                                  ),
-                                  statistics
-                                )
+                            )
+                          yield KrakowMeasured(
+                            Left(
+                              ProviderError.Timeout(
+                                KrakowProviderCatalog.providerId,
+                                feed.id
                               )
-                            ended <- monotonic
-                            outcome = measured.value.fold(
-                              errorCategory,
-                              snapshotCategory
-                            )
-                            entities = measured.value.toOption.map(
-                              snapshotEntityCount
-                            )
-                            _ <- record(
-                              feed,
-                              measured.statistics,
-                              ended - began,
-                              outcome,
-                              entities,
-                              parseDuration =
-                                (ended - began - measured.statistics.elapsed)
-                                  .max(Duration.Zero),
-                              snapshot = measured.value.toOption,
-                              fingerprint = measured.contentFingerprint,
-                              state = state
-                            )
-                            _ <- updateCooldown(
-                              measured.value.left.toOption,
-                              state
-                            )
-                            sessionLeft <- remainingDuration(sessionStarted)
-                            phaseLeft <- remainingRealtimeDuration(
-                              realtimeStarted
-                            )
-                            _ <-
-                              if sessionLeft <= Duration.Zero then
-                                state.update(
-                                  _.copy(stopReason = Some("session_time_cap"))
-                                )
-                              else if phaseLeft <= Duration.Zero then
-                                state.update(
-                                  _.copy(stopReason = Some("realtime_time_cap"))
-                                )
-                              else IO.unit
-                          yield ()
-                      }
-                  }
+                            ),
+                            statistics
+                          )
+                        )
+                      ended <- monotonic
+                      outcome = measured.value.fold(
+                        errorCategory,
+                        snapshotCategory
+                      )
+                      entities = measured.value.toOption.map(
+                        snapshotEntityCount
+                      )
+                      _ <- record(
+                        feed,
+                        measured.statistics,
+                        ended - began,
+                        outcome,
+                        entities,
+                        parseDuration =
+                          (ended - began - measured.statistics.elapsed)
+                            .max(Duration.Zero),
+                        snapshot = measured.value.toOption,
+                        fingerprint = measured.contentFingerprint,
+                        state = state
+                      )
+                      sessionLeft <- remainingDuration(sessionStarted)
+                      phaseLeft <- remainingRealtimeDuration(
+                        realtimeStarted
+                      )
+                      _ <-
+                        if sessionLeft <= Duration.Zero then
+                          state.update(
+                            _.copy(stopReason = Some("session_time_cap"))
+                          )
+                        else if phaseLeft <= Duration.Zero then
+                          state.update(
+                            _.copy(stopReason = Some("realtime_time_cap"))
+                          )
+                        else IO.unit
+                    yield ()
+                }
             }
     yield ()
 
@@ -722,7 +893,8 @@ final class KrakowValidationSession private[krakow] (
       fingerprint: Option[String],
       state: cats.effect.Ref[IO, State],
       staticEffectivePeriod: Option[EffectivePeriod] = None,
-      staticTimeZone: Option[ZoneId] = None
+      staticTimeZone: Option[ZoneId] = None,
+      staticEvidence: Option[StaticCompatibilityEvidence] = None
   ): IO[Unit] =
     wallClock.flatMap { now =>
       state.update { current =>
@@ -734,6 +906,25 @@ final class KrakowValidationSession private[krakow] (
         val accepted = facts.nonEmpty ||
           (feed.feedKind == KrakowFeedKind.StaticSchedule &&
             outcome == "normalized")
+        val acceptedStaticEvidence =
+          if feed.feedKind == KrakowFeedKind.StaticSchedule &&
+            outcome == "normalized"
+          then
+            staticEvidence.fold(current.staticEvidence)(evidence =>
+              current.staticEvidence.updated(feed.datasetCode.value, evidence)
+            )
+          else current.staticEvidence
+        val compatibility =
+          if feed.feedKind == KrakowFeedKind.StaticSchedule then None
+          else
+            Some(
+              snapshot.fold(unavailableCompatibility(outcome))(value =>
+                assessCompatibility(
+                  value,
+                  acceptedStaticEvidence.get(feed.datasetCode.value)
+                )
+              )
+            )
         val newContent = accepted && fingerprint.exists(hash =>
           !current.acceptedFingerprints.get(feed.id).contains(hash)
         )
@@ -886,7 +1077,8 @@ final class KrakowValidationSession private[krakow] (
           outcome,
           entities,
           parseDuration.max(Duration.Zero),
-          statistics.elapsed.max(Duration.Zero)
+          statistics.elapsed.max(Duration.Zero),
+          compatibility
         )
         val attempts = current.attempts + statistics.requestCount
         val bytes = current.bytes + statistics.bodyBytesRead
@@ -900,68 +1092,11 @@ final class KrakowValidationSession private[krakow] (
           results = current.results :+ result,
           stopReason = reason,
           feedOperationalStates = statesWithDuplicateEvidence,
-          acceptedFingerprints = acceptedFingerprints
+          acceptedFingerprints = acceptedFingerprints,
+          staticEvidence = acceptedStaticEvidence
         )
       }
     }
-
-  private def updateCooldown(
-      error: Option[ProviderError],
-      state: cats.effect.Ref[IO, State]
-  ): IO[Unit] = error match
-    case Some(ProviderError.RateLimited(_, _, retryAfter)) =>
-      wallClock.flatMap { now =>
-        monotonic.flatMap { monotonicNow =>
-          val delay = retryAfter.fold(5.seconds) { until =>
-            val nanos = try java.time.Duration.between(now, until).toNanos
-            catch case scala.util.control.NonFatal(_) => Long.MaxValue
-            nanos.max(0L).nanos
-          }
-          val until = KrakowValidationSession.saturatedAdd(monotonicNow, delay)
-          KrakowValidationSession.extendOriginCooldown(until)
-          state.update { current =>
-            val next = current.originCooldownUntil.fold(until)(_.max(until))
-            current.copy(originCooldownUntil = Some(next))
-          }
-        }
-      }
-    case _ => IO.unit
-
-  private def awaitOriginCooldown(
-      state: cats.effect.Ref[IO, State],
-      sessionStarted: FiniteDuration,
-      realtimeStarted: Option[FiniteDuration] = None
-  ): IO[Boolean] =
-    val available = realtimeStarted match
-      case Some(started) =>
-        (remainingDuration(sessionStarted), remainingRealtimeDuration(started))
-          .mapN((sessionRemaining, realtimeRemaining) =>
-            (sessionRemaining, realtimeRemaining)
-          )
-      case None =>
-        remainingDuration(sessionStarted).map(remaining =>
-          (remaining, remaining)
-        )
-    (state.get, monotonic, available)
-      .mapN { (current, now, remaining) =>
-        val (sessionRemaining, realtimeRemaining) = remaining
-        val shared = KrakowValidationSession.sharedOriginCooldown
-        val until = current.originCooldownUntil.fold(shared) { local =>
-          local.max(shared)
-        }
-        val delay = (until - now).max(Duration.Zero)
-        (delay, sessionRemaining, realtimeRemaining)
-      }
-      .flatMap { case (delay, sessionRemaining, realtimeRemaining) =>
-        val available = sessionRemaining.min(realtimeRemaining)
-        if delay <= Duration.Zero then IO.pure(true)
-        else if delay >= available then
-          val reason =
-            if sessionRemaining <= realtimeRemaining then "session_time_cap"
-            else "realtime_time_cap"
-          state.update(_.copy(stopReason = Some(reason))).as(false)
-        else sleep(delay).as(true)
-      }
 
   private def boundedRoundDelay(
       realtimeStarted: FiniteDuration,
@@ -1077,6 +1212,497 @@ final class KrakowValidationSession private[krakow] (
         }
       }
     }
+
+  private def emptyEvidence(
+      budget: EvidenceBudget
+  ): StaticCompatibilityEvidence =
+    StaticCompatibilityEvidence(
+      Set.empty,
+      Set.empty,
+      Set.empty,
+      Set.empty,
+      Map.empty,
+      Map.empty,
+      None,
+      None,
+      0L,
+      0L,
+      truncated = budget.maxIdentifiers <= 0L || budget.maxBytes <= 0L
+    )
+
+  private def addScheduleEvidence(
+      current: StaticCompatibilityEvidence,
+      record: ScheduleRecord,
+      budget: EvidenceBudget
+  ): StaticCompatibilityEvidence = record match
+    case ScheduleRecord.TripValue(trip) =>
+      val withTrip = addIdentifier(current, "trip", trip.id.value, budget)
+      val withRoute =
+        addIdentifier(withTrip, "route", trip.routeId.value, budget)
+      val withDirection = trip.directionId.fold(withRoute)(direction =>
+        addIdentifier(withRoute, "direction", direction.value, budget)
+      )
+      val withStops = trip.stopTimes.foldLeft(withDirection) {
+        (evidence, stop) =>
+          addIdentifier(evidence, "stop", stop.stopId.value, budget)
+      }
+      addTripRelation(
+        withStops,
+        trip.id.value,
+        trip.routeId.value,
+        trip.directionId.map(_.value),
+        trip.serviceId.value,
+        budget
+      )
+    case ScheduleRecord.RouteValue(route) =>
+      addIdentifier(current, "route", route.id.value, budget)
+    case ScheduleRecord.StopValue(stop) =>
+      addIdentifier(current, "stop", stop.id.value, budget)
+    case ScheduleRecord.CalendarValue(calendar) =>
+      addCalendarEvidence(current, calendar, budget)
+    case _ => current
+
+  private def addIdentifier(
+      current: StaticCompatibilityEvidence,
+      kind: String,
+      value: String,
+      budget: EvidenceBudget
+  ): StaticCompatibilityEvidence =
+    val existing = kind match
+      case "trip"      => current.tripIds
+      case "route"     => current.routeIds
+      case "direction" => current.directionIds
+      case "stop"      => current.stopIds
+      case _           => Set.empty[String]
+    if existing.contains(value) then current
+    else
+      val bytes = value.getBytes(StandardCharsets.UTF_8).length.toLong + 8L
+      if current.retainedIdentifiers >= budget.maxIdentifiers ||
+        bytes > budget.maxBytes - current.retainedBytes
+      then current.copy(truncated = true)
+      else
+        val next = existing + value
+        val updated = kind match
+          case "trip"      => current.copy(tripIds = next)
+          case "route"     => current.copy(routeIds = next)
+          case "direction" => current.copy(directionIds = next)
+          case "stop"      => current.copy(stopIds = next)
+          case _           => current
+        updated.copy(
+          retainedIdentifiers = current.retainedIdentifiers + 1L,
+          retainedBytes = current.retainedBytes + bytes
+        )
+
+  private def addTripRelation(
+      current: StaticCompatibilityEvidence,
+      tripId: String,
+      routeId: String,
+      directionId: Option[String],
+      serviceId: String,
+      budget: EvidenceBudget
+  ): StaticCompatibilityEvidence =
+    val existing = current.tripRelations.getOrElse(tripId, Set.empty)
+    val relation = StaticTripRelation(routeId, directionId, serviceId)
+    if existing.contains(relation) then current
+    else
+      val relationBytes =
+        tripId.getBytes(StandardCharsets.UTF_8).length.toLong +
+          routeId.getBytes(StandardCharsets.UTF_8).length.toLong +
+          serviceId.getBytes(StandardCharsets.UTF_8).length.toLong +
+          directionId
+            .fold(0)(_.getBytes(StandardCharsets.UTF_8).length)
+            .toLong +
+          16L
+      if current.retainedIdentifiers >= budget.maxIdentifiers ||
+        relationBytes > budget.maxBytes - current.retainedBytes
+      then current.copy(truncated = true)
+      else
+        current.copy(
+          tripRelations = current.tripRelations.updated(
+            tripId,
+            existing + relation
+          ),
+          retainedIdentifiers = current.retainedIdentifiers + 1L,
+          retainedBytes = current.retainedBytes + relationBytes
+        )
+
+  private def addCalendarEvidence(
+      current: StaticCompatibilityEvidence,
+      calendar: ServiceCalendar,
+      budget: EvidenceBudget
+  ): StaticCompatibilityEvidence =
+    val serviceId = calendar.serviceId.value
+    val weekly = calendar.weekly.map(value =>
+      (value.startDate.value, value.endDate.value, value.daysOfWeek)
+    )
+    val exceptions = calendar.exceptions.map { value =>
+      value.date.value -> (value.exception == ServiceException.Added)
+    }.toMap
+    val evidence = StaticServiceCalendarEvidence(weekly, exceptions)
+    val retained = current.serviceCalendars.get(serviceId)
+    if retained.contains(evidence) then current
+    else
+      val exceptionBytes = exceptions.size.toLong * 16L
+      val bytes = serviceId.getBytes(StandardCharsets.UTF_8).length.toLong +
+        24L + exceptionBytes
+      val identifiers = 1L + exceptions.size.toLong
+      if identifiers > budget.maxIdentifiers - current.retainedIdentifiers ||
+        bytes > budget.maxBytes - current.retainedBytes
+      then current.copy(truncated = true)
+      else
+        current.copy(
+          serviceCalendars =
+            current.serviceCalendars.updated(serviceId, evidence),
+          retainedIdentifiers = current.retainedIdentifiers + identifiers,
+          retainedBytes = current.retainedBytes + bytes
+        )
+
+  private def assessCompatibility(
+      snapshot: GtfsRealtimeSnapshot,
+      evidence: Option[StaticCompatibilityEvidence]
+  ): KrakowReferenceCompatibility =
+    val (candidates, completeness, versionHint) = snapshot match
+      case GtfsRealtimeSnapshot.VehiclePositions(value) =>
+        snapshotCompatibilityInput(value)
+      case GtfsRealtimeSnapshot.TripUpdates(value) =>
+        snapshotCompatibilityInput(value)
+      case GtfsRealtimeSnapshot.ServiceAlerts(value) =>
+        snapshotCompatibilityInput(value)
+    if snapshotIsUnchanged(snapshot) then
+      unavailableCompatibility("realtime_snapshot_unchanged")
+    else
+      evidence match
+        case None =>
+          unavailableCompatibility("static_evidence_not_accepted_in_session")
+        case Some(static) =>
+          val initial = CompatibilityAccumulator(
+            scheduleVersion = versionHint match
+              case None          => KrakowCompatibilityCounts(missing = 1L)
+              case Some(version) =>
+                static.feedVersion match
+                  case None => KrakowCompatibilityCounts(insufficient = 1L)
+                  case Some(expected) if expected == version.value =>
+                    KrakowCompatibilityCounts(matched = 1L)
+                  case Some(_) => KrakowCompatibilityCounts(mismatched = 1L)
+          )
+          val assessed = candidates.foldLeft(initial) { (counts, candidate) =>
+            assessCandidate(candidate, static, counts)
+          }
+          val status =
+            if static.truncated || completeness.contains(
+                SnapshotCompleteness.Partial
+              )
+            then "partial"
+            else "assessed"
+          KrakowReferenceCompatibility(
+            status,
+            Option.when(static.truncated)("static_evidence_bound_reached"),
+            assessed.tripIds,
+            assessed.tripRelationships,
+            assessed.routeIds,
+            assessed.directionIds,
+            assessed.stopIds,
+            assessed.serviceDateRange,
+            assessed.serviceCalendar,
+            assessed.scheduleVersion
+          )
+
+  private def snapshotIsUnchanged(snapshot: GtfsRealtimeSnapshot): Boolean =
+    snapshot match
+      case GtfsRealtimeSnapshot.VehiclePositions(value) =>
+        value.result == AdmittedFeedSnapshotResult.Unchanged
+      case GtfsRealtimeSnapshot.TripUpdates(value) =>
+        value.result == AdmittedFeedSnapshotResult.Unchanged
+      case GtfsRealtimeSnapshot.ServiceAlerts(value) =>
+        value.result == AdmittedFeedSnapshotResult.Unchanged
+
+  private def unavailableCompatibility(
+      reason: String
+  ): KrakowReferenceCompatibility =
+    KrakowReferenceCompatibility(
+      "unavailable",
+      Some(reason),
+      KrakowCompatibilityCounts(),
+      KrakowCompatibilityCounts(),
+      KrakowCompatibilityCounts(),
+      KrakowCompatibilityCounts(),
+      KrakowCompatibilityCounts(),
+      KrakowCompatibilityCounts(),
+      KrakowCompatibilityCounts(),
+      KrakowCompatibilityCounts()
+    )
+
+  private def snapshotCompatibilityInput[A <: RealtimeCandidate](
+      snapshot: FeedSnapshot[A]
+  ): (
+      Vector[RealtimeCandidate],
+      Option[SnapshotCompleteness],
+      Option[SourceReferenceValue]
+  ) =
+    snapshot.result match
+      case records: AdmittedFeedSnapshotResult.Records[A] =>
+        (
+          records.upserts.map(_.value),
+          Some(records.completeness),
+          snapshot.sourceScheduleVersionHint
+        )
+      case AdmittedFeedSnapshotResult.Unchanged =>
+        (Vector.empty, None, snapshot.sourceScheduleVersionHint)
+
+  private def assessCandidate(
+      candidate: RealtimeCandidate,
+      evidence: StaticCompatibilityEvidence,
+      current: CompatibilityAccumulator
+  ): CompatibilityAccumulator = candidate match
+    case vehicle: VehicleObservation =>
+      val withTrip = vehicle.tripReference match
+        case Some(reference) =>
+          assessTripReference(reference, evidence, current)
+        case None => current.copy(tripIds = addMissing(current.tripIds))
+      val withStop = vehicle.stopId match
+        case Some(stop) =>
+          withTrip.copy(stopIds =
+            checkId(
+              withTrip.stopIds,
+              stop.value,
+              evidence.stopIds,
+              evidence.truncated
+            )
+          )
+        case None => withTrip.copy(stopIds = addMissing(withTrip.stopIds))
+      withStop
+    case update: TripUpdate =>
+      val withTrip = update.tripReference match
+        case Some(reference) =>
+          assessTripReference(reference, evidence, current)
+        case None => current.copy(tripIds = addMissing(current.tripIds))
+      update.stopUpdates.foldLeft(withTrip) { (counts, stopUpdate) =>
+        stopUpdate.stop.stopId match
+          case Some(stop) =>
+            counts.copy(stopIds =
+              checkId(
+                counts.stopIds,
+                stop.value,
+                evidence.stopIds,
+                evidence.truncated
+              )
+            )
+          case None => counts.copy(stopIds = addMissing(counts.stopIds))
+      }
+    case alert: ServiceAlert =>
+      alert.selectors.toVector.flatten.flatMap(_.targets).foldLeft(current) {
+        case (counts, AlertTarget.Trip(reference)) =>
+          assessTripReference(reference, evidence, counts)
+        case (counts, AlertTarget.Route(route)) =>
+          counts.copy(routeIds =
+            checkId(
+              counts.routeIds,
+              route.value,
+              evidence.routeIds,
+              evidence.truncated
+            )
+          )
+        case (counts, AlertTarget.Stop(stop)) =>
+          counts.copy(stopIds =
+            checkId(
+              counts.stopIds,
+              stop.value,
+              evidence.stopIds,
+              evidence.truncated
+            )
+          )
+        case (counts, _) => counts
+      }
+    case _ => current
+
+  private def assessTripReference(
+      reference: TripReference,
+      evidence: StaticCompatibilityEvidence,
+      current: CompatibilityAccumulator
+  ): CompatibilityAccumulator =
+    val source = reference.source
+    val tripCounts = source.tripId match
+      case Some(trip) =>
+        checkId(
+          current.tripIds,
+          trip.value,
+          evidence.tripIds,
+          evidence.truncated
+        )
+      case None => addMissing(current.tripIds)
+    val newTripCounts = source.newOccurrenceTripId.fold(tripCounts)(trip =>
+      checkId(tripCounts, trip.value, evidence.tripIds, evidence.truncated)
+    )
+    val routes = source.routeId.fold(current.routeIds)(route =>
+      checkId(
+        current.routeIds,
+        route.value,
+        evidence.routeIds,
+        evidence.truncated
+      )
+    )
+    val directions = source.directionId.fold(current.directionIds)(direction =>
+      checkId(
+        current.directionIds,
+        direction.value,
+        evidence.directionIds,
+        evidence.truncated
+      )
+    )
+    val dateRange = source.serviceDate.fold(
+      addMissing(current.serviceDateRange)
+    )(checkDateRange(_, evidence.effectivePeriod, current.serviceDateRange))
+    val newOccurrenceDateRange = source.newOccurrenceServiceDate.fold(
+      dateRange
+    )(checkDateRange(_, evidence.effectivePeriod, dateRange))
+    val serviceCalendar = (source.tripId, source.serviceDate) match
+      case (Some(trip), Some(date)) =>
+        checkServiceCalendar(
+          current.serviceCalendar,
+          trip.value,
+          date.value,
+          evidence
+        )
+      case _ => addMissing(current.serviceCalendar)
+    val newOccurrenceCalendar =
+      (source.newOccurrenceTripId, source.newOccurrenceServiceDate) match
+        case (Some(trip), Some(date)) =>
+          checkServiceCalendar(
+            serviceCalendar,
+            trip.value,
+            date.value,
+            evidence
+          )
+        case _ => serviceCalendar
+    val relationship = source.tripId
+      .flatMap(trip => source.routeId.map(route => trip.value -> route.value))
+      .fold(current.tripRelationships) { case (tripId, routeId) =>
+        evidence.tripRelations.get(tripId) match
+          case Some(relations) if relations.size > 1 =>
+            addCount(
+              current.tripRelationships,
+              value => value.copy(ambiguous = value.ambiguous + 1L)
+            )
+          case Some(relations) if relations.exists(_.routeId == routeId) =>
+            val directionMatches = source.directionId.forall(direction =>
+              relations.exists(_.directionId.contains(direction.value))
+            )
+            if directionMatches then
+              addCount(
+                current.tripRelationships,
+                value => value.copy(matched = value.matched + 1L)
+              )
+            else
+              addCount(
+                current.tripRelationships,
+                value => value.copy(mismatched = value.mismatched + 1L)
+              )
+          case Some(_) =>
+            addCount(
+              current.tripRelationships,
+              value => value.copy(mismatched = value.mismatched + 1L)
+            )
+          case None if evidence.truncated =>
+            addCount(
+              current.tripRelationships,
+              value => value.copy(insufficient = value.insufficient + 1L)
+            )
+          case None =>
+            addCount(
+              current.tripRelationships,
+              value => value.copy(mismatched = value.mismatched + 1L)
+            )
+      }
+    current.copy(
+      tripIds = newTripCounts,
+      tripRelationships = relationship,
+      routeIds = routes,
+      directionIds = directions,
+      serviceDateRange = newOccurrenceDateRange,
+      serviceCalendar = newOccurrenceCalendar
+    )
+
+  private def checkServiceCalendar(
+      counts: KrakowCompatibilityCounts,
+      tripId: String,
+      date: java.time.LocalDate,
+      evidence: StaticCompatibilityEvidence
+  ): KrakowCompatibilityCounts =
+    evidence.tripRelations.get(tripId) match
+      case Some(relations) if relations.size > 1 =>
+        addCount(counts, value => value.copy(ambiguous = value.ambiguous + 1L))
+      case Some(relations) =>
+        relations.headOption.flatMap(relation =>
+          evidence.serviceCalendars.get(relation.serviceId)
+        ) match
+          case Some(calendar) if calendar.runsOn(date) =>
+            addCount(counts, value => value.copy(matched = value.matched + 1L))
+          case Some(_) =>
+            addCount(
+              counts,
+              value => value.copy(mismatched = value.mismatched + 1L)
+            )
+          case None =>
+            addCount(
+              counts,
+              value => value.copy(insufficient = value.insufficient + 1L)
+            )
+      case None if evidence.truncated =>
+        addCount(
+          counts,
+          value => value.copy(insufficient = value.insufficient + 1L)
+        )
+      case None =>
+        addCount(
+          counts,
+          value => value.copy(mismatched = value.mismatched + 1L)
+        )
+
+  private def checkDateRange(
+      date: ServiceDate,
+      period: Option[EffectivePeriod],
+      counts: KrakowCompatibilityCounts
+  ): KrakowCompatibilityCounts = period match
+    case None =>
+      addCount(
+        counts,
+        value => value.copy(insufficient = value.insufficient + 1L)
+      )
+    case Some(range)
+        if !date.value
+          .isBefore(range.start) && !date.value.isAfter(range.end) =>
+      addCount(counts, value => value.copy(matched = value.matched + 1L))
+    case Some(_) =>
+      addCount(counts, value => value.copy(mismatched = value.mismatched + 1L))
+
+  private def checkId(
+      counts: KrakowCompatibilityCounts,
+      value: String,
+      known: Set[String],
+      truncated: Boolean
+  ): KrakowCompatibilityCounts =
+    if known.contains(value) then
+      addCount(counts, current => current.copy(matched = current.matched + 1L))
+    else if truncated then
+      addCount(
+        counts,
+        current => current.copy(insufficient = current.insufficient + 1L)
+      )
+    else
+      addCount(
+        counts,
+        current => current.copy(mismatched = current.mismatched + 1L)
+      )
+
+  private def addMissing(
+      counts: KrakowCompatibilityCounts
+  ): KrakowCompatibilityCounts =
+    addCount(counts, current => current.copy(missing = current.missing + 1L))
+
+  private def addCount(
+      counts: KrakowCompatibilityCounts,
+      update: KrakowCompatibilityCounts => KrakowCompatibilityCounts
+  ): KrakowCompatibilityCounts = update(counts)
 
   private def snapshotFacts(
       snapshot: GtfsRealtimeSnapshot
@@ -1313,7 +1939,10 @@ final class KrakowValidationSession private[krakow] (
           httpStatus = None,
           elapsed = Duration.Zero,
           outcome = reason,
-          normalizedEntities = None
+          normalizedEntities = None,
+          compatibility = Option.when(
+            feed.feedKind != KrakowFeedKind.StaticSchedule
+          )(unavailableCompatibility(reason))
         )
       )
     }
@@ -1367,9 +1996,6 @@ object KrakowValidationSession:
     KrakowHttpStatistics(Vector.empty, Duration.Zero)
   private val activeFeedOwners =
     new AtomicReference[Vector[Set[FeedId]]](Vector.empty)
-  private val sharedCooldown =
-    new AtomicReference[FiniteDuration](Duration.Zero)
-
   def resource(
       config: KrakowValidationSessionConfig,
       limits: GtfsLimits = GtfsLimits.defaults
@@ -1392,10 +2018,13 @@ object KrakowValidationSession:
       monotonic: IO[FiniteDuration],
       wallClock: IO[Instant],
       sleep: FiniteDuration => IO[Unit],
-      limits: GtfsLimits = GtfsLimits.defaults
+      limits: GtfsLimits = GtfsLimits.defaults,
+      compatibilityIdentifierLimit: Long = 100000L,
+      compatibilityByteLimit: Long = 4L * 1024L * 1024L
   ): IO[KrakowValidationSession] =
     if config == null || config.validationError.nonEmpty || provider == null ||
-      monotonic == null || wallClock == null || sleep == null || limits == null
+      monotonic == null || wallClock == null || sleep == null || limits == null ||
+      compatibilityIdentifierLimit < 1L || compatibilityByteLimit < 1L
     then
       IO.raiseError(
         new IllegalArgumentException("invalid validation session configuration")
@@ -1408,7 +2037,9 @@ object KrakowValidationSession:
           monotonic,
           wallClock,
           sleep,
-          limits
+          limits,
+          compatibilityIdentifierLimit,
+          compatibilityByteLimit
         )
       )
 
@@ -1437,24 +2068,3 @@ object KrakowValidationSession:
     activeFeedOwners.updateAndGet(_.filterNot(_ == selected))
     ()
   }
-
-  private[krakow] def sharedOriginCooldown: FiniteDuration =
-    sharedCooldown.get()
-
-  private[krakow] def extendOriginCooldown(until: FiniteDuration): Unit =
-    @tailrec
-    def update(): Unit =
-      val current = sharedCooldown.get()
-      if until > current && !sharedCooldown.compareAndSet(current, until) then
-        update()
-    update()
-
-  private[krakow] def saturatedAdd(
-      start: FiniteDuration,
-      delay: FiniteDuration
-  ): FiniteDuration =
-    val startNanos = start.toNanos
-    val delayNanos = delay.toNanos
-    if delayNanos > 0L && startNanos > Long.MaxValue - delayNanos then
-      Long.MaxValue.nanos
-    else (startNanos + delayNanos).nanos

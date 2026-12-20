@@ -311,8 +311,7 @@ final class GtfsTripResolver[F[_]: Async] private (
             SourceReferenceRole.Trip
           ) && scope.authorizesTripReference(reference)
       def isUnresolvedFeedCandidate(reference: TripReference): Boolean =
-        reference.status.isInstanceOf[TripReferenceStatus.Unresolved] &&
-          usesNamespace(reference, scope.identityNamespace)
+        scope.mayCarryUnresolvedTripCandidate(reference)
       val validEvidence = references.forall(reference =>
         hasDatasetAuthority(reference) || isUnresolvedFeedCandidate(reference)
       )

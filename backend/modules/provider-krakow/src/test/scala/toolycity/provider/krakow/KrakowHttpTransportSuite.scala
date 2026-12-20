@@ -34,7 +34,9 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
   private def fixture(
       handler: Request[IO] => IO[Response[IO]],
       limits: GtfsLimits = GtfsLimits.defaults,
-      transportSettings: KrakowTransportSettings = settings
+      transportSettings: KrakowTransportSettings = settings,
+      originCooldown: KrakowOriginCooldown = KrakowOriginCooldown.isolated(),
+      sleepAction: FiniteDuration => IO[Unit] = _ => IO.unit
   ): IO[Fixture] =
     for
       requests <- Ref.of[IO, Vector[Request[IO]]](Vector.empty)
@@ -47,8 +49,9 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
         limits,
         transportSettings,
         IO.pure(fixedNow),
-        delay => sleeps.update(_ :+ delay),
-        base => IO.pure(base)
+        delay => sleeps.update(_ :+ delay) *> sleepAction(delay),
+        base => IO.pure(base),
+        originCooldown
       )
     yield Fixture(transport, requests, sleeps)
 
@@ -82,10 +85,19 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
       transport: KrakowHttpTransport[IO],
       expected: Int
   ): IO[Unit] =
-    transport.admittedOperations.flatMap { current =>
-      if current >= expected then IO.unit
-      else IO.cede *> awaitAdmitted(transport, expected)
-    }
+    def loop: IO[Unit] =
+      transport.admittedOperations.flatMap { current =>
+        if current >= expected then IO.unit
+        else IO.cede *> loop
+      }
+    loop.timeoutTo(
+      2.seconds,
+      transport.admittedOperations.flatMap(current =>
+        IO.raiseError(
+          new AssertionError(s"admitted $current, expected $expected")
+        )
+      )
+    )
 
   test(
     "GET uses only the typed catalog endpoint and keeps HTTP stats separate"
@@ -382,9 +394,11 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
       transientRequests <- transient.requests.get
     yield
       assert(secondsResult.isInstanceOf[KrakowTransportResult.Modified])
-      assertEquals(secondsSleep, Vector(1.second))
+      assertEquals(secondsSleep.size, 1)
+      assert(secondsSleep.head <= 1.second && secondsSleep.head >= 900.millis)
       assert(dateResult.isInstanceOf[KrakowTransportResult.Modified])
-      assertEquals(dateSleep, Vector(1.second))
+      assertEquals(dateSleep.size, 1)
+      assert(dateSleep.head <= 1.second && dateSleep.head >= 900.millis)
       assert(transientResult.isInstanceOf[KrakowTransportResult.Modified])
       assertEquals(transientRequests.size, 2)
   }
@@ -419,6 +433,132 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
         case other => fail(s"expected rate-limit result, received $other")
       assertEquals(requests.size, 1)
       assertEquals(sleeps, Vector.empty)
+  }
+
+  test("Retry-After cooldown is shared across transports and feed kinds") {
+    val clockNanos = new java.util.concurrent.atomic.AtomicLong(0L)
+    val cooldown = KrakowOriginCooldown.controlled(() => clockNanos.get())
+    for
+      limited <- fixture(
+        _ =>
+          IO.pure(
+            response(
+              Array.emptyByteArray,
+              Status.ServiceUnavailable,
+              Headers(rawHeader("Retry-After", "1"))
+            )
+          ),
+        originCooldown = cooldown,
+        sleepAction =
+          delay => IO.delay(clockNanos.addAndGet(delay.toNanos)).void
+      )
+      limitedResult <- limited.transport
+        .fetch(staticFeed, maxAttempts = 1)
+        .use(IO.pure)
+      observedStart <- Ref.of[IO, Option[Long]](None)
+      realtime <- fixture(
+        _ =>
+          observedStart.set(Some(clockNanos.get())).as(response(this.realtime)),
+        originCooldown = cooldown,
+        sleepAction =
+          delay => IO.delay(clockNanos.addAndGet(delay.toNanos)).void
+      )
+      realtimeResult <- realtime.transport.fetch(rtFeed).use(IO.pure)
+      sleeps <- realtime.sleeps.get
+      startedAt <- observedStart.get
+      requests <- realtime.requests.get
+    yield
+      assert(limitedResult match
+        case KrakowTransportResult
+              .Failed(_: ProviderError.RateLimited, stats) =>
+          stats.requestCount == 1
+        case _ => false)
+      assert(realtimeResult.isInstanceOf[KrakowTransportResult.Modified])
+      assertEquals(sleeps, Vector(1.second))
+      assertEquals(startedAt, Some(1_000_000_000L))
+      assertEquals(requests.size, 1)
+  }
+
+  test(
+    "an in-flight Retry-After extends a cooldown while another request waits"
+  ) {
+    val clockNanos = new java.util.concurrent.atomic.AtomicLong(0L)
+    val cooldown = KrakowOriginCooldown.controlled(() => clockNanos.get())
+    def awaitRequest(fixture: Fixture): IO[Unit] =
+      def loop: IO[Unit] = fixture.requests.get.flatMap { requests =>
+        if requests.nonEmpty then IO.unit else IO.cede *> loop
+      }
+      loop.timeout(2.seconds)
+    for
+      firstReply <- Deferred[IO, Response[IO]]
+      secondReply <- Deferred[IO, Response[IO]]
+      first <- fixture(_ => firstReply.get, originCooldown = cooldown)
+      second <- fixture(_ => secondReply.get, originCooldown = cooldown)
+      waitCount <- Ref.of[IO, Int](0)
+      firstWaitStarted <- Deferred[IO, FiniteDuration]
+      firstWaitRelease <- Deferred[IO, Unit]
+      secondWaitStarted <- Deferred[IO, FiniteDuration]
+      secondWaitRelease <- Deferred[IO, Unit]
+      thirdStartedAt <- Ref.of[IO, Option[Long]](None)
+      third <- fixture(
+        _ => thirdStartedAt.set(Some(clockNanos.get())).as(response(realtime)),
+        originCooldown = cooldown,
+        sleepAction = delay =>
+          waitCount.getAndUpdate(_ + 1).flatMap {
+            case 0 => firstWaitStarted.complete(delay) *> firstWaitRelease.get
+            case 1 => secondWaitStarted.complete(delay) *> secondWaitRelease.get
+            case other =>
+              IO.raiseError(
+                new AssertionError(s"unexpected cooldown wait $other: $delay")
+              )
+          } *> IO.delay(clockNanos.addAndGet(delay.toNanos)).void
+      )
+      firstFiber <- first.transport
+        .fetch(staticFeed, maxAttempts = 1)
+        .use(IO.pure)
+        .start
+      secondFiber <- second.transport
+        .fetch(rtFeed, maxAttempts = 1)
+        .use(IO.pure)
+        .start
+      _ <- awaitRequest(first)
+      _ <- awaitRequest(second)
+      _ <- firstReply.complete(
+        response(
+          Array.emptyByteArray,
+          Status.ServiceUnavailable,
+          Headers(rawHeader("Retry-After", "1"))
+        )
+      )
+      firstResult <- firstFiber.joinWithNever
+      thirdFiber <- third.transport.fetch(rtFeed).use(IO.pure).start
+      firstWait <- firstWaitStarted.get.timeout(2.seconds)
+      _ <- secondReply.complete(
+        response(
+          Array.emptyByteArray,
+          Status.ServiceUnavailable,
+          Headers(rawHeader("Retry-After", "5"))
+        )
+      )
+      secondResult <- secondFiber.joinWithNever
+      _ <- firstWaitRelease.complete(())
+      extendedWait <- secondWaitStarted.get.timeout(2.seconds)
+      requestsBeforeExtendedDeadline <- third.requests.get
+      _ <- secondWaitRelease.complete(())
+      thirdResult <- thirdFiber.joinWithNever
+      thirdRequests <- third.requests.get
+      sleeps <- third.sleeps.get
+      startedAt <- thirdStartedAt.get
+    yield
+      assert(firstResult.isInstanceOf[KrakowTransportResult.Failed])
+      assert(secondResult.isInstanceOf[KrakowTransportResult.Failed])
+      assertEquals(firstWait, 1.second)
+      assertEquals(extendedWait, 4.seconds)
+      assertEquals(requestsBeforeExtendedDeadline, Vector.empty)
+      assert(thirdResult.isInstanceOf[KrakowTransportResult.Modified])
+      assertEquals(sleeps, Vector(1.second, 4.seconds))
+      assertEquals(startedAt, Some(5_000_000_000L))
+      assertEquals(thirdRequests.size, 1)
   }
 
   test(
@@ -607,6 +747,85 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
       )
       assert(result.isInstanceOf[KrakowTransportResult.Modified])
       assertEquals(count, 2)
+  }
+
+  test("queued permit acquisition expires before any late GET") {
+    val short = settings.copy(
+      realtimeAttemptTimeout = 100.millis,
+      realtimeOperationTimeout = 150.millis
+    )
+    for
+      requests <- Ref.of[IO, Int](0)
+      transport <- KrakowHttpTransport.injected(
+        Client[IO] { _ =>
+          Resource.eval(requests.update(_ + 1).as(response(realtime)))
+        },
+        GtfsLimits.defaults,
+        short,
+        IO.pure(fixedNow),
+        _ => IO.unit,
+        IO.pure
+      )
+      (_, releaseFirst) <- transport.fetch(rtFeed).allocated
+      (_, releaseSecond) <- transport.fetch(rtFeed).allocated
+      queued <- transport.fetch(rtFeed).use(IO.pure).start
+      _ <- awaitAdmitted(transport, 3)
+      expired <- queued.joinWithNever
+      beforeRelease <- requests.get
+      _ <- releaseFirst
+      _ <- releaseSecond
+      afterRelease <- requests.get
+    yield
+      assert(expired match
+        case KrakowTransportResult.Failed(_: ProviderError.Timeout, stats) =>
+          stats.requestCount == 0
+        case _ => false)
+      assertEquals(beforeRelease, 2)
+      assertEquals(afterRelease, 2)
+  }
+
+  test("canceling a queued permit wait releases admission for later work") {
+    for
+      requests <- Ref.of[IO, Int](0)
+      transport <- KrakowHttpTransport.injected(
+        Client[IO] { _ =>
+          Resource.eval(requests.update(_ + 1).as(response(realtime)))
+        },
+        GtfsLimits.defaults,
+        settings,
+        IO.pure(fixedNow),
+        _ => IO.unit,
+        IO.pure
+      )
+      (_, releaseFirst) <- transport.fetch(rtFeed).allocated
+      (_, releaseSecond) <- transport.fetch(rtFeed).allocated
+      queued <- transport.fetch(rtFeed).use(IO.pure).start
+      _ <- awaitAdmitted(transport, 3)
+      cancellation <- queued.cancel.start
+      _ <- IO.race(
+        cancellation.joinWithNever,
+        IO.sleep(100.millis)
+      )
+      beforeRelease <- requests.get
+      _ <- releaseFirst
+      _ <- releaseSecond
+      _ <- cancellation.joinWithNever
+      result <- transport
+        .fetch(rtFeed)
+        .use(IO.pure)
+        .timeoutTo(
+          2.seconds,
+          IO.raiseError(
+            new AssertionError("semaphore remained held after cancel")
+          )
+        )
+      count <- requests.get
+      admitted <- transport.admittedOperations
+    yield
+      assert(result.isInstanceOf[KrakowTransportResult.Modified])
+      assertEquals(beforeRelease, 2)
+      assertEquals(count, 3)
+      assertEquals(admitted, 0)
   }
 
   test(

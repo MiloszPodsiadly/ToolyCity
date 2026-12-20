@@ -1691,7 +1691,8 @@ object GtfsScheduleParser:
       version: ScheduleVersion,
       bytes: Array[Byte],
       limits: GtfsLimits = GtfsLimits.defaults,
-      sharedBudget: Option[GtfsReplayBudget] = None
+      sharedBudget: Option[GtfsReplayBudget] = None,
+      parserPermitHeld: Boolean = false
   ): F[Either[GtfsParseFailure, GtfsScheduleMetadata]] =
     val F = Async[F]
     if request == null || version == null || limits == null || bytes == null
@@ -1738,12 +1739,35 @@ object GtfsScheduleParser:
                     case Left(error)   => F.pure(Left(error))
                     case Right(merged) => loop(partition + 1, Some(merged))
           }
-      loop(0, None).timeoutTo(
-        limits.maxElapsed,
-        F.pure(
-          Left(failure(None, None, None, GtfsFailureCategory.DeadlineExceeded))
+      val metadata =
+        if parserPermitHeld then loop(0, None)
+        else
+          GtfsParserConcurrency
+            .permit[F](limits.maxConcurrentAcquisitions, limits.maxElapsed)
+            .use(_ => loop(0, None))
+      metadata
+        .handleErrorWith {
+          case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
+            F.pure(
+              Left(
+                failure(
+                  None,
+                  None,
+                  None,
+                  GtfsFailureCategory.DeadlineExceeded
+                )
+              )
+            )
+          case error => F.raiseError(error)
+        }
+        .timeoutTo(
+          limits.maxElapsed,
+          F.pure(
+            Left(
+              failure(None, None, None, GtfsFailureCategory.DeadlineExceeded)
+            )
+          )
         )
-      )
 
   private[toolycity] def acquisitionFromBytes[F[_]: Async](
       request: ScheduleRequest,
@@ -1751,7 +1775,8 @@ object GtfsScheduleParser:
       bytes: Array[Byte],
       limits: GtfsLimits = GtfsLimits.defaults,
       sharedBudget: Option[GtfsReplayBudget] = None,
-      validatedMetadata: Option[GtfsScheduleMetadata] = None
+      validatedMetadata: Option[GtfsScheduleMetadata] = None,
+      parserPermitHeld: Boolean = false
   ): F[Either[ProviderError, ScheduleAcquisition[F]]] =
     val F = Async[F]
     if request == null then
@@ -1790,7 +1815,8 @@ object GtfsScheduleParser:
             version,
             bytes,
             limits,
-            Some(budget)
+            Some(budget),
+            parserPermitHeld
           )
       metadataResult.map {
         case Left(error) =>
@@ -2060,7 +2086,13 @@ object GtfsScheduleParser:
               case Right(bytes) =>
                 Stream
                   .eval(
-                    acquisitionFromBytes(input.request, version, bytes, limits)
+                    acquisitionFromBytes(
+                      input.request,
+                      version,
+                      bytes,
+                      limits,
+                      parserPermitHeld = true
+                    )
                   )
                   .flatMap {
                     case Left(error)  => Stream.emit(Left(error))

@@ -152,7 +152,8 @@ final class ScheduleImportService private (
   ): IO[Array[Byte]] =
     if request == null || version == null || chunks == null ||
       maxIdentityStateBytes <= 0L ||
-      version.datasetId != request.datasetId
+      version.datasetId != request.datasetId ||
+      !request.sourceScope.isEntireDeclaredCoverageSelection
     then
       IO.raiseError(
         ScheduleImportFailure(
@@ -287,7 +288,8 @@ final class ScheduleImportService private (
     if request == null || version == null || acquisition == null ||
       archiveFingerprint == null || normalizedContentIdentity == null ||
       normalizedContentIdentity.length != 32 ||
-      !GtfsArchiveIdentity.matches(request, version.id, archiveFingerprint)
+      !GtfsArchiveIdentity.matches(request, version.id, archiveFingerprint) ||
+      !request.sourceScope.isEntireDeclaredCoverageSelection
     then
       IO.raiseError(
         ScheduleImportFailure(
@@ -384,7 +386,8 @@ final class ScheduleImportService private (
       expectedContentIdentity: Option[Array[Byte]] = None,
       contentAddressedLocksHeld: Boolean = false
   ): IO[ScheduleVersionId] =
-    if attemptId == null || request == null || version == null || acquisition == null
+    if attemptId == null || request == null || version == null || acquisition == null ||
+      !request.sourceScope.isEntireDeclaredCoverageSelection
     then
       IO.raiseError(
         ScheduleImportFailure(
@@ -583,6 +586,28 @@ final class ScheduleImportService private (
                 _ <- reservation.commit(0L, 0L)
               yield result
             }
+
+  private[toolycity] def acceptedSourceVersionUsable(
+      attemptId: UUID,
+      owner: ScheduleImportOwner,
+      version: ScheduleVersion,
+      normalizedContentIdentity: Array[Byte],
+      acceptedVersionId: ScheduleVersionId
+  ): IO[Boolean] =
+    if attemptId == null || owner == null || version == null ||
+      normalizedContentIdentity == null || acceptedVersionId == null
+    then IO.pure(false)
+    else
+      repository
+        .completedSourceVersion(
+          attemptId,
+          owner,
+          version,
+          normalizedContentIdentity,
+          limits.maxCompletedReuseReceiptsPerDataset
+        )
+        .map(_.exists(_.versionId == acceptedVersionId))
+        .handleErrorWith(_ => IO.pure(false))
 
   def activate(versionId: ScheduleVersionId, serviceDate: LocalDate): IO[Unit] =
     if versionId == null || serviceDate == null then

@@ -39,6 +39,82 @@ final class KrakowTransitProviderSuite extends CatsEffectSuite:
       )
     )
 
+  private def metadata(
+      certification: ProviderCertification,
+      wideStaticSelectors: Boolean = false
+  ): ProviderMetadata =
+    val original = KrakowProviderCatalog.metadata
+    val coverage =
+      if wideStaticSelectors then
+        right(
+          ProviderCoverage.from(
+            DeclaredCoverage.ProviderWide,
+            DeclaredCoverage.ProviderWide
+          )
+        )
+      else original.coverage
+    val feeds = original.feeds.map { feed =>
+      if !wideStaticSelectors || feed.kind != FeedKind.StaticSchedule then feed
+      else
+        val capabilities = feed.capabilities.map { declaration =>
+          if declaration.capability != TransitCapability.StaticSchedule then
+            declaration
+          else
+            right(
+              CapabilityDeclaration.from(
+                declaration.capability,
+                declaration.support,
+                DeclaredCoverage.ProviderWide,
+                DeclaredCoverage.ProviderWide
+              )
+            )
+        }
+        right(
+          FeedDescriptor.from(
+            feed.id,
+            feed.kind,
+            feed.format,
+            feed.scopes,
+            capabilities,
+            feed.updateSemantics
+          )
+        )
+    }
+    right(
+      ProviderMetadata.from(
+        original.providerId,
+        original.name,
+        coverage,
+        original.datasets,
+        feeds,
+        certification,
+        original.operationalState
+      )
+    )
+
+  private def requestFrom(
+      metadata: ProviderMetadata,
+      code: KrakowDatasetCode,
+      purpose: AdmissionPurpose,
+      region: Option[RegionId],
+      network: Option[NetworkId]
+  ): Either[DomainError, ScheduleRequest] =
+    val feed = KrakowProviderCatalog
+      .feed(
+        KrakowProviderCatalog.datasetIdFor(code),
+        KrakowFeedKind.StaticSchedule
+      )
+      .get
+    ScheduleRequest.from(
+      metadata,
+      feed.id,
+      feed.datasetId,
+      feed.identityNamespace,
+      purpose,
+      region,
+      network
+    )
+
   private def archive(code: KrakowDatasetCode): Array[Byte] =
     val suffix = code.key
     val tables = Vector(
@@ -155,5 +231,110 @@ final class KrakowTransitProviderSuite extends CatsEffectSuite:
       calls <- observed.get
     yield
       assert(result.isLeft)
+      assertEquals(calls, Vector.empty)
+  }
+
+  test(
+    "both static acquisition paths fail closed for production and incomplete selectors"
+  ) {
+    val verifiedMetadata = metadata(ProviderCertification.Verified)
+    val wideMetadata = metadata(
+      ProviderCertification.Proposed,
+      wideStaticSelectors = true
+    )
+    val production = right(
+      requestFrom(
+        verifiedMetadata,
+        KrakowDatasetCode.A,
+        AdmissionPurpose.Production,
+        Some(KrakowProviderCatalog.regionId),
+        Some(KrakowProviderCatalog.networkId)
+      )
+    )
+    val missingSelectors = right(
+      requestFrom(
+        wideMetadata,
+        KrakowDatasetCode.A,
+        AdmissionPurpose.ControlledValidation,
+        None,
+        None
+      )
+    )
+    val wrongSelectors = right(
+      requestFrom(
+        wideMetadata,
+        KrakowDatasetCode.A,
+        AdmissionPurpose.ControlledValidation,
+        Some(right(RegionId.from("other-region"))),
+        Some(right(NetworkId.from("other-network")))
+      )
+    )
+    val narrowedWideSelection = right(
+      requestFrom(
+        wideMetadata,
+        KrakowDatasetCode.A,
+        AdmissionPurpose.ControlledValidation,
+        Some(KrakowProviderCatalog.regionId),
+        Some(KrakowProviderCatalog.networkId)
+      )
+    )
+    val requests = Vector(
+      production,
+      missingSelectors,
+      wrongSelectors,
+      narrowedWideSelection
+    )
+
+    for
+      observed <- Ref.of[IO, Vector[Request[IO]]](Vector.empty)
+      client = Client[IO] { request =>
+        Resource.eval(
+          observed
+            .update(_ :+ request)
+            .as(response(archive(KrakowDatasetCode.A)))
+        )
+      }
+      transport <- KrakowHttpTransport.injected(
+        client,
+        GtfsLimits.defaults,
+        KrakowTransportSettings(),
+        IO.pure(fixedNow),
+        _ => IO.unit,
+        base => IO.pure(base)
+      )
+      provider <- KrakowTransitProvider.injected(transport)
+      results <- requests.traverse { value =>
+        for
+          direct <- provider.fetchSchedule(value).use(IO.pure)
+          measured <- provider.fetchStaticScheduleMeasured(value).use(IO.pure)
+        yield (direct.left.toOption, measured.value)
+      }
+      calls <- observed.get
+    yield
+      assertEquals(
+        results.head._1.collect {
+          case error: ProviderError.CapabilityUnverified => error.capability
+        },
+        Some(TransitCapability.StaticSchedule)
+      )
+      results.tail.foreach { case (directError, measuredResult) =>
+        assert(directError.exists(_.isInstanceOf[ProviderError.InvalidPayload]))
+        assert(
+          measuredResult match
+            case KrakowStaticScheduleFetch.Failed(
+                  _: ProviderError.InvalidPayload
+                ) =>
+              true
+            case _ => false
+        )
+      }
+      assert(
+        results.head._2 match
+          case KrakowStaticScheduleFetch.Failed(
+                _: ProviderError.CapabilityUnverified
+              ) =>
+            true
+          case _ => false
+      )
       assertEquals(calls, Vector.empty)
   }

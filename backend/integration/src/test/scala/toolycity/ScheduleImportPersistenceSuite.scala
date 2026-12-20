@@ -1455,6 +1455,111 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
   }
 
   test(
+    "schedule imports reject an unfiltered multi-region scope before reservation"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val regionA = right(RegionId.from("multi-region-a"))
+      val regionB = right(RegionId.from("multi-region-b"))
+      val (metadata, request, providerId, datasetId, namespace) = scopeFixture(
+        providerRegions = Some(Set(regionA, regionB))
+      )
+      val pendingVersion =
+        version(datasetId, "partial-region-version", effective, "partial-region")
+      val records = scheduleRecords(pendingVersion, namespace, "Transit")
+      val attemptId = UUID.randomUUID()
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          for
+            _ <- db.catalog.putRegion(right(Region.from(regionA, Some("A"))))
+            _ <- db.catalog.putRegion(right(Region.from(regionB, Some("B"))))
+            _ <- db.catalog.registerProviderMetadata(metadata)
+            service = ScheduleImportService(
+              db.scheduleImports,
+              db.storageAdmission,
+              ScheduleImportLimits(maxTotalBytes = 3L * 1024L * 1024L * 1024L)
+            )
+            imported <- service
+              .importSchedule(
+                attemptId,
+                request,
+                pendingVersion,
+                acquisition(request, pendingVersion, records)
+              )
+              .attempt
+            attempts <- attemptCount(db, attemptId)
+            _ = assert(imported.isLeft)
+            _ = assertEquals(attempts, 0L)
+            _ = assertEquals(request.sourceScope.region, Some(regionA))
+            _ = assert(!request.sourceScope.isEntireDeclaredCoverageSelection)
+            _ = assertEquals(providerId, request.providerId)
+          yield ()
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "schedule imports recheck that current catalog subset scopes remain singletons"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val regionA = right(RegionId.from("current-single-region"))
+      val regionB = right(RegionId.from("current-extra-region"))
+      val (metadata, request, providerId, datasetId, namespace) = scopeFixture(
+        providerRegions = Some(Set(regionA)),
+        capabilityRegions = Some(Set(regionA))
+      )
+      val pendingVersion =
+        version(datasetId, "catalog-scope-version", effective, "catalog-scope")
+      val records = scheduleRecords(pendingVersion, namespace, "Transit")
+      val attemptId = UUID.randomUUID()
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          for
+            _ <- db.catalog.putRegion(right(Region.from(regionA, Some("A"))))
+            _ <- db.catalog.putRegion(right(Region.from(regionB, Some("B"))))
+            _ <- db.catalog.registerProviderMetadata(metadata)
+            _ <- IO.blocking {
+              val admin = fixture.database.target.dataSource(fixture.admin)
+              Using.resource(admin.getConnection()) { connection =>
+                Using.resource(
+                  connection.prepareStatement(
+                    "INSERT INTO toolycity.catalog_provider_region_coverage (provider_id, region_id) VALUES (?, ?)"
+                  )
+                ) { statement =>
+                  statement.setString(1, providerId.value)
+                  statement.setString(2, regionB.value)
+                  assertEquals(statement.executeUpdate(), 1)
+                }
+              }
+            }
+            service = ScheduleImportService(
+              db.scheduleImports,
+              db.storageAdmission,
+              ScheduleImportLimits(maxTotalBytes = 3L * 1024L * 1024L * 1024L)
+            )
+            imported <- service
+              .importSchedule(
+                attemptId,
+                request,
+                pendingVersion,
+                acquisition(request, pendingVersion, records)
+              )
+              .attempt
+            attempts <- attemptCount(db, attemptId)
+            _ = assert(request.sourceScope.isEntireDeclaredCoverageSelection)
+            _ = assert(imported.isLeft)
+            _ = assertEquals(attempts, 0L)
+          yield ()
+        }
+      yield ()
+    }
+  }
+
+  test(
     "provider errors and storage denial keep incomplete versions unreadable"
   ) {
     IntegrationServices.postgres.use { fixture =>
@@ -4038,7 +4143,9 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
   }
 
   private def scopeFixture(
-      providerValue: String = "schedule-import-provider"
+      providerValue: String = "schedule-import-provider",
+      providerRegions: Option[Set[RegionId]] = None,
+      capabilityRegions: Option[Set[RegionId]] = None
   ): (
       ProviderMetadata,
       ScheduleRequest,
@@ -4064,7 +4171,9 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       CapabilityDeclaration.from(
         TransitCapability.StaticSchedule,
         CapabilitySupport.Supported,
-        DeclaredCoverage.ProviderWide,
+        capabilityRegions.fold[DeclaredCoverage[RegionId]](
+          DeclaredCoverage.ProviderWide
+        )(values => right(DeclaredCoverage.subset(values))),
         DeclaredCoverage.ProviderWide
       )
     )
@@ -4122,7 +4231,9 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         Some("Schedule import provider"),
         right(
           ProviderCoverage.from(
-            DeclaredCoverage.ProviderWide,
+            providerRegions.fold[DeclaredCoverage[RegionId]](
+              DeclaredCoverage.ProviderWide
+            )(values => right(DeclaredCoverage.subset(values))),
             DeclaredCoverage.ProviderWide
           )
         ),
@@ -4138,7 +4249,10 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         feedId,
         datasetId,
         namespace,
-        AdmissionPurpose.Production
+        AdmissionPurpose.Production,
+        region = providerRegions
+          .orElse(capabilityRegions)
+          .flatMap(_.toVector.sortBy(_.value).headOption)
       )
     )
     (metadata, request, providerId, datasetId, namespace)

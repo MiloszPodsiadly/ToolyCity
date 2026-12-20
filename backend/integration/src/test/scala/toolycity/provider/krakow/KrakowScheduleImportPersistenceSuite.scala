@@ -2,12 +2,14 @@ package toolycity.provider.krakow
 
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
+import com.google.transit.realtime.GtfsRealtime
 import fs2.Stream
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.{Instant, LocalDate}
 import java.util.UUID
+import scala.jdk.CollectionConverters.*
 import java.util.zip.{ZipEntry, ZipInputStream, ZipOutputStream}
 import munit.CatsEffectSuite
 import org.http4s.{Header, Headers, Request, Response, Status}
@@ -22,8 +24,12 @@ import toolycity.{
   ScheduleImportService
 }
 import toolycity.domain.*
-import toolycity.gtfs.{GtfsLimits, GtfsSchedulePreparation}
-import toolycity.provider.ScheduleRequest
+import toolycity.gtfs.{GtfsLimits, GtfsRealtimeSnapshot, GtfsSchedulePreparation}
+import toolycity.provider.{
+  RealtimeFeedScope,
+  ScheduleRequest,
+  VehicleObservationsRequest
+}
 
 final class KrakowScheduleImportPersistenceSuite extends CatsEffectSuite:
   private val retrievedAt = Instant.parse("2026-12-19T12:00:00Z")
@@ -109,6 +115,44 @@ final class KrakowScheduleImportPersistenceSuite extends CatsEffectSuite:
       headers = Headers(Header.Raw(CIString("ETag"), etag))
     ).withBodyStream(Stream.emits(bytes).covary[IO])
 
+  private def realtimeFixture: Array[Byte] =
+    val trip = GtfsRealtime.TripDescriptor
+      .newBuilder()
+      .setTripId("trip-a")
+      .setRouteId("route-a")
+      .setStartDate("20261217")
+      .setStartTime("08:00:00")
+    val vehicle = GtfsRealtime.VehiclePosition
+      .newBuilder()
+      .setTrip(trip)
+      .setVehicle(GtfsRealtime.VehicleDescriptor.newBuilder().setId("vehicle-a"))
+      .setPosition(
+        GtfsRealtime.Position
+          .newBuilder()
+          .setLatitude(50.06f)
+          .setLongitude(19.94f)
+      )
+    val entity = GtfsRealtime.FeedEntity
+      .newBuilder()
+      .setId("vehicle-entity-a")
+      .setVehicle(vehicle)
+      .build()
+    GtfsRealtime.FeedMessage
+      .newBuilder()
+      .setHeader(
+        GtfsRealtime.FeedHeader
+          .newBuilder()
+          .setGtfsRealtimeVersion("2.0")
+          .setIncrementality(
+            GtfsRealtime.FeedHeader.Incrementality.FULL_DATASET
+          )
+          .setTimestamp(retrievedAt.getEpochSecond)
+          .setFeedVersion("fixture-2026")
+      )
+      .addAllEntity(Vector(entity).asJava)
+      .build()
+      .toByteArray
+
   private def requestHeader(
       request: Request[IO],
       name: String
@@ -119,11 +163,23 @@ final class KrakowScheduleImportPersistenceSuite extends CatsEffectSuite:
       db: Database,
       importService: GtfsScheduleImportService,
       app: KrakowScheduleImportService,
+      provider: KrakowTransitProvider,
+      realtimeRequest: VehicleObservationsRequest,
       observedRequests: Ref[IO, Vector[Request[IO]]],
       requestsForDatasets: Vector[(KrakowDatasetCode, ScheduleRequest)],
       originalArchive: Array[Byte],
       repackedArchive: Array[Byte]
   ): IO[Unit] =
+    val staticEndpoints = requestsForDatasets.map { case (code, request) =>
+      code -> KrakowProviderCatalog
+        .feed(request.datasetId, KrakowFeedKind.StaticSchedule)
+        .get
+        .endpoint
+    }.toMap
+    val realtimeEndpoint = KrakowProviderCatalog
+      .feed(realtimeRequest.scope.datasetId, KrakowFeedKind.VehiclePositions)
+      .get
+      .endpoint
     for
       scheduleImports = ScheduleImportService(
         db.scheduleImports,
@@ -168,11 +224,26 @@ final class KrakowScheduleImportPersistenceSuite extends CatsEffectSuite:
           requestsForDatasets.head._2
         )
         .attempt
+      notModifiedAttempt = UUID.randomUUID()
       notModified <- app.importSchedule(
-        UUID.randomUUID(),
+        notModifiedAttempt,
         requestsForDatasets.head._2
       )
+      isolatedAttempt = UUID.randomUUID()
+      isolated <- KrakowScheduleImportService
+        .resource(provider, importService)
+        .use(_.importSchedule(isolatedAttempt, requestsForDatasets.head._2))
+      realtime <- provider.fetchRealtimeForValidation(
+        realtimeRequest,
+        KrakowFeedKind.VehiclePositions,
+        None,
+        2,
+        None
+      )
       requestsSeen <- observedRequests.get
+      unmodifiedAttemptResult <- db.scheduleImports.resultVersion(
+        notModifiedAttempt
+      )
       aVersion <- db.schedules.findVersion(initialByCode(KrakowDatasetCode.A))
       active <- requestsForDatasets.traverse { case (_, request) =>
         importService.activeVersion(request.datasetId, activationDate)
@@ -191,6 +262,30 @@ final class KrakowScheduleImportPersistenceSuite extends CatsEffectSuite:
       )
       assert(rejected.isLeft, "invalid update must be rejected")
       assertEquals(notModified, Right(None))
+      assert(isolated.exists(_.nonEmpty))
+      assertEquals(unmodifiedAttemptResult, None)
+      assertEquals(requestsSeen.count(_.uri == staticEndpoints(KrakowDatasetCode.A)), 7)
+      assertEquals(requestsSeen.count(_.uri == staticEndpoints(KrakowDatasetCode.M)), 1)
+      assertEquals(requestsSeen.count(_.uri == staticEndpoints(KrakowDatasetCode.T)), 1)
+      assertEquals(requestsSeen.count(_.uri == realtimeEndpoint), 1)
+      assertEquals(requestHeader(requestsSeen(5), "If-None-Match"), Some("A-v2"))
+      assertEquals(requestHeader(requestsSeen(6), "If-None-Match"), Some("A-v2"))
+      assertEquals(requestHeader(requestsSeen(7), "If-None-Match"), None)
+      assertEquals(requestHeader(requestsSeen(8), "If-None-Match"), None)
+      assert(
+        realtime.value.exists {
+          case GtfsRealtimeSnapshot.VehiclePositions(snapshot) =>
+            snapshot.scope.purpose == AdmissionPurpose.ControlledValidation &&
+              (snapshot.result match
+                case records: AdmittedFeedSnapshotResult.Records[VehicleObservation] =>
+                  records.upserts.exists(_.value.tripReference.exists(_.status match
+                    case TripReferenceStatus.Unresolved(_) => true
+                    case _ => false))
+                case _ => false)
+          case _ => false
+        },
+        "actual adapter should return typed controlled-validation vehicle data without resolving unverified identity"
+      )
       assert(
         aVersion.isEmpty,
         "controlled validation must not expose a stored schedule"
@@ -240,6 +335,12 @@ final class KrakowScheduleImportPersistenceSuite extends CatsEffectSuite:
                 KrakowFeedKind.StaticSchedule
               )
               .get
+            aVehicleFeed = KrakowProviderCatalog
+              .feed(
+                KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.A),
+                KrakowFeedKind.VehiclePositions
+              )
+              .get
             mFeed = KrakowProviderCatalog
               .feed(
                 KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.M),
@@ -271,16 +372,24 @@ final class KrakowScheduleImportPersistenceSuite extends CatsEffectSuite:
                     case 1 => response(aArchive, "A-v1")
                     case 2 => response(aRepackedArchive, "A-v2")
                     case 3 => response(aInvalidArchive, "A-rejected")
-                    case _ =>
+                    case 4 =>
                       assertEquals(
                         requestHeader(request, "If-None-Match"),
                         Some("A-v2")
                       )
                       response(Array.emptyByteArray, "A-v2", Status.NotModified)
+                    case 5 =>
+                      assertEquals(requestHeader(request, "If-None-Match"), None)
+                      response(Array.emptyByteArray, "A-v2", Status.NotModified)
+                    case _ =>
+                      assertEquals(requestHeader(request, "If-None-Match"), None)
+                      response(aArchive, "A-v3")
                 else if request.uri == mFeed.endpoint then
                   response(mArchive, "M-v1")
                 else if request.uri == tFeed.endpoint then
                   response(tArchive, "T-v1")
+                else if request.uri == aVehicleFeed.endpoint then
+                  response(realtimeFixture, "RT-A-v1")
                 else Response[IO](status = Status.NotFound)
               Resource.eval(reply)
             }
@@ -293,6 +402,27 @@ final class KrakowScheduleImportPersistenceSuite extends CatsEffectSuite:
               base => IO.pure(base)
             )
             provider <- KrakowTransitProvider.injected(transport)
+            realtimeScope <- IO.fromEither(
+              RealtimeFeedScope
+                .from(
+                  metadata,
+                  aVehicleFeed.id,
+                  aVehicleFeed.datasetId,
+                  aVehicleFeed.identityNamespace,
+                  TransitCapability.VehiclePositions,
+                  region = Some(KrakowProviderCatalog.regionId),
+                  network = Some(KrakowProviderCatalog.networkId),
+                  purpose = AdmissionPurpose.ControlledValidation
+                )
+                .left
+                .map(error => new IllegalStateException(error.toString))
+            )
+            realtimeRequest <- IO.fromEither(
+              VehicleObservationsRequest
+                .from(realtimeScope, retrievedAt)
+                .left
+                .map(error => new IllegalStateException(error.toString))
+            )
             requestsForDatasets = Vector(
               (KrakowDatasetCode.A, aFeed),
               (KrakowDatasetCode.M, mFeed),
@@ -322,6 +452,8 @@ final class KrakowScheduleImportPersistenceSuite extends CatsEffectSuite:
                       db,
                       importService,
                       app,
+                      provider,
+                      realtimeRequest,
                       requests,
                       requestsForDatasets,
                       aArchive,

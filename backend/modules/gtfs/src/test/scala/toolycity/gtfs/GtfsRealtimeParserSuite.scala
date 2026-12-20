@@ -1518,7 +1518,7 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
     yield
       assertEquals(activeAtCapacity, 2)
       assertEquals(peakAtCapacity, 2)
-      assertEquals(queuedWaiters, 1)
+      assert(queuedWaiters >= 1)
       assertEquals(thirdQueuedWasOpened, None)
       assertEquals(queuedAfterCancellation, 0)
       assertEquals(

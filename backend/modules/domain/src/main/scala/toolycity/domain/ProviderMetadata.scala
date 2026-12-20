@@ -733,13 +733,14 @@ final class AuthorizedSourceScope private[domain] (
       role: SourceReferenceRole
   ): Boolean = authorizes(namespace, role)
 
-  private[domain] def authorizesTripReference(
-      reference: TripReference
-  ): Boolean =
+  /** Whether this snapshot may retain the reference as unresolved, feed-local
+    * diagnostic evidence. This grants no authority to read a schedule.
+    */
+  def mayCarryUnresolvedTripCandidate(reference: TripReference): Boolean =
     if reference == null then false
     else
       val source = reference.source
-      val unresolvedFeedCandidate = reference.status match
+      reference.status match
         case TripReferenceStatus.Unresolved(_) =>
           source.namespace == identityNamespace &&
           source.tripId.forall(_.namespace == identityNamespace) &&
@@ -749,6 +750,14 @@ final class AuthorizedSourceScope private[domain] (
             _.namespace == identityNamespace
           )
         case _ => false
+
+  /** Whether every reference that could participate in schedule resolution is
+    * authorized for the exact dataset and role it names.
+    */
+  def authorizesTripReference(reference: TripReference): Boolean =
+    if reference == null then false
+    else
+      val source = reference.source
       val hintsAuthorized =
         authorizes(source.namespace, SourceReferenceRole.Trip) &&
           source.tripId.forall(id =>
@@ -772,7 +781,7 @@ final class AuthorizedSourceScope private[domain] (
         case TripReferenceStatus.Unresolved(_) |
             TripReferenceStatus.Ambiguous(_, _) =>
           true
-      unresolvedFeedCandidate || hintsAuthorized && keyAuthorized
+      hintsAuthorized && keyAuthorized
 
   private[domain] def authorizesVehicle(id: VehicleId): Boolean =
     !IdentifierValidation.isNull(id) &&

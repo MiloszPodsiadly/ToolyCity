@@ -7,6 +7,8 @@ import org.http4s.server.Server
 import org.typelevel.log4cats.slf4j.Slf4jLogger
 import scala.concurrent.duration.*
 import toolycity.provider.krakow.{
+  KrakowCompatibilityCounts,
+  KrakowValidationOutcome,
   KrakowValidationSession,
   KrakowValidationSessionConfig,
   KrakowValidationSessionReport
@@ -112,7 +114,7 @@ object Main extends IOApp:
                 "\nProvider metrics (existing RuntimeMetrics format):\n" +
                 metrics.renderKrakowProviderMetrics
             )
-          yield ExitCode.Success
+          yield validationExitCode(report.outcome)
     case _ =>
       IO.println(
         "Usage: run | run migrate | run storage-status (JSON on stdin) | " +
@@ -138,20 +140,43 @@ object Main extends IOApp:
   private def statusName(status: StorageStatus): String =
     status.toString.toLowerCase(java.util.Locale.ROOT)
 
-  private def describeKrakowSession(
+  private[toolycity] def validationExitCode(
+      outcome: KrakowValidationOutcome
+  ): ExitCode =
+    outcome match
+      case KrakowValidationOutcome.Accepted => ExitCode.Success
+      case KrakowValidationOutcome.Partial  => ExitCode(2)
+      case KrakowValidationOutcome.Failed   => ExitCode.Error
+
+  private[toolycity] def describeKrakowSession(
       report: KrakowValidationSessionReport
   ): String =
     val header =
-      s"Krakow validation stopped: ${report.stopReason}; " +
+      s"Krakow validation ${report.outcome.key}; stopped: ${report.stopReason}; " +
         s"elapsed=${report.elapsed.toSeconds}s attempts=${report.attempts} " +
         s"bytes=${report.bytes} maxConcurrency=${report.maxConcurrency}"
+    def compatibilityCounts(value: KrakowCompatibilityCounts): String =
+      s"${value.matched}/${value.mismatched}/${value.missing}/${value.ambiguous}/${value.insufficient}"
     val feeds = report.feeds.map { result =>
       val status = result.httpStatus.fold("-")(_.toString)
       val entities =
         result.normalizedEntities.fold("")(value => s" entities=$value")
+      val compatibility = result.compatibility.fold("") { value =>
+        val trip = compatibilityCounts(value.tripIds)
+        val relation = compatibilityCounts(value.tripRelationships)
+        val route = compatibilityCounts(value.routeIds)
+        val direction = compatibilityCounts(value.directionIds)
+        val stop = compatibilityCounts(value.stopIds)
+        val dateRange = compatibilityCounts(value.serviceDateRange)
+        val serviceCalendar = compatibilityCounts(value.serviceCalendar)
+        val version = compatibilityCounts(value.scheduleVersion)
+        s" compatibility=${value.status}" +
+          s" trip=$trip relationship=$relation route=$route direction=$direction" +
+          s" stop=$stop dateRange=$dateRange calendar=$serviceCalendar version=$version"
+      }
       s"${result.dataset}/${result.feedKind} status=$status " +
         s"attempts=${result.attempts} bytes=${result.bytes} " +
-        s"elapsed=${result.elapsed.toMillis}ms outcome=${result.outcome}$entities"
+        s"elapsed=${result.elapsed.toMillis}ms outcome=${result.outcome}$entities$compatibility"
     }
     val states = report.operationalStates.map { state =>
       val age = state.freshnessAge.fold("unknown")(_.toSeconds.toString + "s")
