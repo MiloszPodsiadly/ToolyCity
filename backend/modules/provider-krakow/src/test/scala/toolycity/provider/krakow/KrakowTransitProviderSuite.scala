@@ -188,8 +188,10 @@ final class KrakowTransitProviderSuite extends CatsEffectSuite:
         }
       }
       observed <- requests.get
+      validatorCounts <- provider.validatorStateCounts
     yield
       assertEquals(observed.length, 3)
+      assertEquals(validatorCounts, (0, 0, 0))
       assertEquals(
         observed.map(_.method),
         Vector.fill(3)(org.http4s.Method.GET)

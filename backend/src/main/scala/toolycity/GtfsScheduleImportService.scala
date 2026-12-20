@@ -3,6 +3,7 @@ package toolycity
 import cats.effect.{IO, Resource}
 import java.time.{Instant, LocalDate}
 import java.util.UUID
+import scala.concurrent.duration.*
 import toolycity.domain.*
 import toolycity.gtfs.*
 import toolycity.persistence.*
@@ -37,33 +38,43 @@ final class GtfsScheduleImportService private (
   private[toolycity] def importScheduleWithEvidence(
       attemptId: UUID,
       input: GtfsScheduleInput[IO],
-      retrievedAt: Instant
+      retrievedAt: Instant,
+      remainingBudget: Option[FiniteDuration] = None
   ): IO[GtfsScheduleImportResult] =
-    importScheduleWithinLimit(attemptId, input, retrievedAt)
-      .handleErrorWith {
-        case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
-          IO.raiseError(
-            ScheduleImportFailure(
-              "limit_exceeded",
-              "GTFS acquisition exceeded its configured time limit"
-            )
-          )
-        case error => IO.raiseError(error)
-      }
-      .timeoutTo(
-        limits.maxElapsed,
-        IO.raiseError(
-          ScheduleImportFailure(
-            "limit_exceeded",
-            "GTFS acquisition exceeded its configured time limit"
-          )
+    val budget =
+      remainingBudget.fold(limits.maxElapsed)(_.min(limits.maxElapsed))
+    if budget <= Duration.Zero then
+      IO.raiseError(
+        ScheduleImportFailure(
+          "limit_exceeded",
+          "GTFS acquisition exceeded its configured time limit"
         )
       )
+    else
+      GtfsParserConcurrency
+        .permit[IO](limits.maxConcurrentAcquisitions, budget)
+        .use { ownership =>
+          ownership.within(
+            importScheduleWithinLimit(attemptId, input, retrievedAt, ownership),
+            IO.raiseError(new GtfsParserConcurrency.CapacityDeadlineExceeded)
+          )
+        }
+        .handleErrorWith {
+          case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
+            IO.raiseError(
+              ScheduleImportFailure(
+                "limit_exceeded",
+                "GTFS acquisition exceeded its configured time limit"
+              )
+            )
+          case error => IO.raiseError(error)
+        }
 
   private def importScheduleWithinLimit(
       attemptId: UUID,
       input: GtfsScheduleInput[IO],
-      retrievedAt: Instant
+      retrievedAt: Instant,
+      ownership: GtfsParserConcurrency.Ownership
   ): IO[GtfsScheduleImportResult] =
     if attemptId == null || input == null || retrievedAt == null then
       IO.raiseError(
@@ -82,9 +93,9 @@ final class GtfsScheduleImportService private (
           )
         )
       else
-        preflight(input).flatMap { bytes =>
+        preflight(input, ownership).flatMap { bytes =>
           GtfsSchedulePreparation
-            .prepare[IO](request, bytes, retrievedAt, limits)
+            .prepare[IO](request, bytes, retrievedAt, limits, ownership)
             .flatMap {
               case Left(_) =>
                 IO.raiseError(
@@ -225,35 +236,37 @@ final class GtfsScheduleImportService private (
     imports.activeVersion(datasetId, serviceDate)
 
   private def preflight(
-      input: GtfsScheduleInput[IO]
+      input: GtfsScheduleInput[IO],
+      ownership: GtfsParserConcurrency.Ownership
   ): IO[Array[Byte]] =
-    input.source.open
-      .use { source =>
-        source
-          .take(limits.maxCompressedZipBytes + 1L)
-          .compile
-          .to(Array)
-          .flatMap { bytes =>
-            if bytes.length.toLong > limits.maxCompressedZipBytes then
-              IO.raiseError(
-                ScheduleImportFailure(
-                  "limit_exceeded",
-                  "GTFS archive exceeds its configured input limit"
+    ownership.assertActive[IO] *>
+      input.source.open
+        .use { source =>
+          source
+            .take(limits.maxCompressedZipBytes + 1L)
+            .compile
+            .to(Array)
+            .flatMap { bytes =>
+              if bytes.length.toLong > limits.maxCompressedZipBytes then
+                IO.raiseError(
+                  ScheduleImportFailure(
+                    "limit_exceeded",
+                    "GTFS archive exceeds its configured input limit"
+                  )
                 )
+              else IO.pure(bytes)
+            }
+        }
+        .handleErrorWith {
+          case error: ScheduleImportFailure => IO.raiseError(error)
+          case _                            =>
+            IO.raiseError(
+              ScheduleImportFailure(
+                "provider_error",
+                "GTFS archive could not be read"
               )
-            else IO.pure(bytes)
-          }
-      }
-      .handleErrorWith {
-        case error: ScheduleImportFailure => IO.raiseError(error)
-        case _                            =>
-          IO.raiseError(
-            ScheduleImportFailure(
-              "provider_error",
-              "GTFS archive could not be read"
             )
-          )
-      }
+        }
 
   private def malformed(request: ScheduleRequest): ProviderError =
     ProviderError.InvalidPayload(

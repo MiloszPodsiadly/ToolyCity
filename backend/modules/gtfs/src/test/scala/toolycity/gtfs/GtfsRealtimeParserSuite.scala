@@ -1462,15 +1462,17 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
       activeAtCapacity <- active.get
       peakAtCapacity <- peak.get
       thirdQueuedOpened <- Deferred[IO, Unit]
+      queuedWaitersBefore <- IO.delay(GtfsParserConcurrency.waitingCount)
       queuedFiber <- GtfsRealtimeParser
         .parse(
           blockedRealtimeInput(thirdQueuedOpened, closed, active, peak),
           queuedCancellationLimit
         )
         .start
-      _ <- awaitCapacityWaiter
+      _ <- awaitCapacityWaiterAbove(queuedWaitersBefore)
       queuedWaiters <- IO.delay(GtfsParserConcurrency.waitingCount)
       _ <- queuedFiber.cancel.timeout(2.seconds)
+      _ <- awaitCapacityWaitersAtMost(queuedWaitersBefore)
       thirdQueuedWasOpened <- thirdQueuedOpened.tryGet
       queuedAfterCancellation <- IO.delay(
         GtfsParserConcurrency.waitingCount
@@ -1518,9 +1520,9 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
     yield
       assertEquals(activeAtCapacity, 2)
       assertEquals(peakAtCapacity, 2)
-      assert(queuedWaiters >= 1)
+      assert(queuedWaiters > queuedWaitersBefore)
       assertEquals(thirdQueuedWasOpened, None)
-      assertEquals(queuedAfterCancellation, 0)
+      assert(queuedAfterCancellation <= queuedWaitersBefore)
       assertEquals(
         thirdDefault.left.toOption.map(_.diagnostic.category),
         Some(GtfsFailureCategory.DeadlineExceeded)
@@ -1544,11 +1546,21 @@ final class GtfsRealtimeParserSuite extends CatsEffectSuite:
   }
 
   private def awaitCapacityWaiter: IO[Unit] =
+    awaitCapacityWaiterAbove(0)
+
+  private def awaitCapacityWaiterAbove(baseline: Int): IO[Unit] =
     def waitForWaiter: IO[Unit] = IO.defer {
-      if GtfsParserConcurrency.waitingCount > 0 then IO.unit
+      if GtfsParserConcurrency.waitingCount > baseline then IO.unit
       else IO.cede *> waitForWaiter
     }
     waitForWaiter.timeout(5.seconds)
+
+  private def awaitCapacityWaitersAtMost(maximum: Int): IO[Unit] =
+    def waitForQueue: IO[Unit] = IO.defer {
+      if GtfsParserConcurrency.waitingCount <= maximum then IO.unit
+      else IO.cede *> waitForQueue
+    }
+    waitForQueue.timeout(2.seconds)
 
   test("queued cancellation racing with permit release preserves capacity") {
     def handoff: IO[Unit] =

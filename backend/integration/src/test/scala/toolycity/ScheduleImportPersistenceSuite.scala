@@ -963,6 +963,9 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       val productionFirstAttemptId = UUID.randomUUID()
       val validationAfterProductionAttemptId = UUID.randomUUID()
       val validationFirstAttemptId = UUID.randomUUID()
+      val singleParserPermit = GtfsLimits
+        .create(GtfsLimits.DefaultValues.copy(maxConcurrentAcquisitions = 1))
+        .fold(error => fail(error.toString), identity)
 
       for
         _ <- IntegrationServices.migrate(fixture)
@@ -976,7 +979,8 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                   ScheduleImportLimits(
                     maxTotalBytes = 3L * 1024L * 1024L * 1024L
                   )
-                )
+                ),
+                singleParserPermit
               )
               service.use { gtfsService =>
                 for
@@ -1464,7 +1468,12 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         providerRegions = Some(Set(regionA, regionB))
       )
       val pendingVersion =
-        version(datasetId, "partial-region-version", effective, "partial-region")
+        version(
+          datasetId,
+          "partial-region-version",
+          effective,
+          "partial-region"
+        )
       val records = scheduleRecords(pendingVersion, namespace, "Transit")
       val attemptId = UUID.randomUUID()
 
@@ -4735,7 +4744,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
   ): IO[Array[Byte]] =
     GtfsScheduleParser
       .acquisitionFromBytes[IO](request, version, archive)
-      .flatMap {
+      .use {
         case Left(error) =>
           IO.raiseError(new AssertionError(error.toString))
         case Right(acquisition) =>

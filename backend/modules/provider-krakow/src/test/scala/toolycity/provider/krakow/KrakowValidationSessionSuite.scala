@@ -240,6 +240,8 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
       requests <- Ref.of[IO, Vector[Request[IO]]](Vector.empty)
       sleeps <- Ref.of[IO, Vector[FiniteDuration]](Vector.empty)
       monotonic <- Ref.of[IO, FiniteDuration](Duration.Zero)
+      cooldownClock = new java.util.concurrent.atomic.AtomicLong(0L)
+      cooldown = KrakowOriginCooldown.controlled(() => cooldownClock.get())
       wallClock <- Ref.of[IO, Instant](now)
       active <- Ref.of[IO, Int](0)
       maxActive <- Ref.of[IO, Int](0)
@@ -256,14 +258,16 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
       sleep = (delay: FiniteDuration) =>
         sleeps.update(_ :+ delay) *>
           monotonic.update(_ + delay) *>
-          wallClock.update(_.plusNanos(delay.toNanos))
+          wallClock.update(_.plusNanos(delay.toNanos)) *>
+          IO.delay(cooldownClock.addAndGet(delay.toNanos)).void
       transport <- KrakowHttpTransport.injected(
         client,
         GtfsLimits.defaults,
         settings,
         wallClock.get,
         sleep,
-        IO.pure
+        IO.pure,
+        cooldown
       )
       provider <- KrakowTransitProvider.injected(transport)
       session <- KrakowValidationSession.injected(
@@ -444,6 +448,47 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
           .filter(_.feedKind != KrakowFeedKind.StaticSchedule.key)
           .map(_.outcome),
         Vector.fill(3)("valid_empty")
+      )
+  }
+
+  test(
+    "a repeated run opens a fresh validator context without stale conditionals"
+  ) {
+    val staticFeed = KrakowProviderCatalog
+      .feed(
+        KrakowProviderCatalog.datasetIdFor(KrakowDatasetCode.A),
+        KrakowFeedKind.StaticSchedule
+      )
+      .get
+    for
+      f <- fixture(
+        config(),
+        request =>
+          if request.uri == staticFeed.endpoint then
+            if request.headers.headers.exists(header =>
+                header.name == CIString("If-None-Match")
+              )
+            then IO.pure(Response[IO](status = Status.NotModified))
+            else
+              IO.pure(
+                response(staticArchive()).putHeaders(
+                  Header.Raw(CIString("ETag"), "\"fixture-v1\"")
+                )
+              )
+          else IO.pure(response(emptyRealtime))
+      )
+      first <- f.session.run
+      second <- f.session.run
+      requests <- f.requests.get
+    yield
+      assertEquals(first.outcome, KrakowValidationOutcome.Accepted)
+      assertEquals(second.outcome, KrakowValidationOutcome.Accepted)
+      assertEquals(requests.size, 8)
+      assert(
+        requests.forall(request =>
+          request.headers.headers.forall(_.name != CIString("If-None-Match"))
+        ),
+        "each run must fetch a current Static representation before assessing realtime"
       )
   }
 
@@ -863,6 +908,7 @@ final class KrakowValidationSessionSuite extends CatsEffectSuite:
         Some("static_evidence_not_accepted_in_session")
       )
       assertEquals(compatibility.tripIds.total, 0L)
+      assertNotEquals(report.outcome, KrakowValidationOutcome.Accepted)
   }
 
   test(

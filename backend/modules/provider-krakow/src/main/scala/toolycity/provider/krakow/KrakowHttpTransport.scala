@@ -9,7 +9,7 @@ import java.net.{ConnectException, SocketTimeoutException}
 import java.time.{Duration as JavaDuration, Instant, ZonedDateTime}
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Headers, MediaType, Method, Request, Response, Status}
 import org.http4s.client.Client
 import org.http4s.ember.client.EmberClientBuilder
@@ -80,49 +80,111 @@ private[krakow] final class KrakowValidatorStore[F[_]] private[krakow] (
 
   private[krakow] def current(
       feed: KrakowFeed,
-      generation: String
+      generation: String,
+      contextId: String
   ): F[Option[KrakowResponseValidators]] =
-    if !validFeed(feed) || !validGeneration(generation)
+    if !validFeed(feed) || !validGeneration(generation) ||
+      !validGeneration(contextId)
     then F.pure(None)
-    else state.get.map(_.accepted.get(key(feed, generation)).flatMap(sanitize))
+    else
+      state.get.map { current =>
+        Option
+          .when(current.activeContexts.contains(contextId))(
+            current.accepted
+              .get(key(feed, generation, contextId))
+              .flatMap(sanitize)
+          )
+          .flatten
+      }
 
-  private[krakow] def begin(feed: KrakowFeed, generation: String): F[Long] =
-    if !validFeed(feed) || !validGeneration(generation) then
+  private[krakow] def openContext(contextId: String): F[Unit] =
+    if !validGeneration(contextId) then
       F.raiseError(new IllegalArgumentException("invalid validator scope"))
     else
-      state.modify { current =>
-        val token = if current.nextToken == Long.MaxValue then 1L
-        else current.nextToken + 1L
-        (
-          current.copy(
-            nextToken = token,
-            latest = current.latest.updated(key(feed, generation), token)
-          ),
-          token
+      state
+        .modify { current =>
+          if current.activeContexts.contains(contextId) then
+            (current, Left("validator context is already active"))
+          else if current.activeContexts.size >= MaximumActiveContexts then
+            (current, Left("validator context limit has been reached"))
+          else
+            (
+              current.copy(activeContexts = current.activeContexts + contextId),
+              Right(())
+            )
+        }
+        .flatMap(
+          _.fold(
+            message => F.raiseError[Unit](new IllegalStateException(message)),
+            F.pure
+          )
+        )
+
+  private[krakow] def closeContext(contextId: String): F[Unit] =
+    if !validGeneration(contextId) then F.unit
+    else
+      state.update { current =>
+        current.copy(
+          activeContexts = current.activeContexts - contextId,
+          latest = current.latest.filterNot { case (key, _) =>
+            key.contextId == contextId
+          },
+          accepted = current.accepted.filterNot { case (key, _) =>
+            key.contextId == contextId
+          }
         )
       }
 
-  private[krakow] def commitAccepted(
+  private[krakow] def begin(
       feed: KrakowFeed,
       generation: String,
-      validators: KrakowResponseValidators
-  ): F[Unit] =
-    begin(feed, generation).flatMap(token =>
-      commitAccepted(feed, generation, token, validators)
-    )
+      contextId: String
+  ): F[Long] =
+    if !validFeed(feed) || !validGeneration(generation) ||
+      !validGeneration(contextId)
+    then F.raiseError(new IllegalArgumentException("invalid validator scope"))
+    else
+      state
+        .modify { current =>
+          if !current.activeContexts.contains(contextId) then
+            (current, Left("validator context is not active"))
+          else
+            val token = if current.nextToken == Long.MaxValue then 1L
+            else current.nextToken + 1L
+            (
+              current.copy(
+                nextToken = token,
+                latest = current.latest.updated(
+                  key(feed, generation, contextId),
+                  token
+                )
+              ),
+              Right(token)
+            )
+        }
+        .flatMap(
+          _.fold(
+            message => F.raiseError[Long](new IllegalStateException(message)),
+            F.pure
+          )
+        )
 
   private[krakow] def commitAccepted(
       feed: KrakowFeed,
       generation: String,
+      contextId: String,
       token: Long,
       validators: KrakowResponseValidators
   ): F[Unit] =
-    if !validFeed(feed) || !validGeneration(generation)
+    if !validFeed(feed) || !validGeneration(generation) ||
+      !validGeneration(contextId)
     then F.raiseError(new IllegalArgumentException("invalid validator scope"))
     else
       state.update { current =>
-        val validatorKey = key(feed, generation)
-        if current.latest.get(validatorKey) != Some(token) then current
+        val validatorKey = key(feed, generation, contextId)
+        if !current.activeContexts.contains(contextId) ||
+          current.latest.get(validatorKey) != Some(token)
+        then current
         else
           sanitize(validators) match
             case None =>
@@ -135,20 +197,30 @@ private[krakow] final class KrakowValidatorStore[F[_]] private[krakow] (
 
   private[krakow] def invalidate(
       feed: KrakowFeed,
-      generation: String
+      generation: String,
+      contextId: String
   ): F[Unit] =
-    if !validFeed(feed) || !validGeneration(generation) then F.unit
+    if !validFeed(feed) || !validGeneration(generation) ||
+      !validGeneration(contextId)
+    then F.unit
     else
       state.update { current =>
-        val validatorKey = key(feed, generation)
-        val token = if current.nextToken == Long.MaxValue then 1L
-        else current.nextToken + 1L
-        current.copy(
-          nextToken = token,
-          latest = current.latest.updated(validatorKey, token),
-          accepted = current.accepted - validatorKey
-        )
+        if !current.activeContexts.contains(contextId) then current
+        else
+          val validatorKey = key(feed, generation, contextId)
+          val token = if current.nextToken == Long.MaxValue then 1L
+          else current.nextToken + 1L
+          current.copy(
+            nextToken = token,
+            latest = current.latest.updated(validatorKey, token),
+            accepted = current.accepted - validatorKey
+          )
       }
+
+  private[krakow] def stateCounts: F[(Int, Int, Int)] =
+    state.get.map(current =>
+      (current.activeContexts.size, current.latest.size, current.accepted.size)
+    )
 
   private def sanitize(
       value: KrakowResponseValidators
@@ -166,8 +238,12 @@ private[krakow] final class KrakowValidatorStore[F[_]] private[krakow] (
     feed != null && feed.feedKind == KrakowFeedKind.StaticSchedule &&
       KrakowProviderCatalog.feed(feed.id, feed.datasetId).exists(_ eq feed)
 
-  private def key(feed: KrakowFeed, generation: String): ValidatorKey =
-    ValidatorKey(feed.datasetId, feed.id, generation)
+  private def key(
+      feed: KrakowFeed,
+      generation: String,
+      contextId: String
+  ): ValidatorKey =
+    ValidatorKey(feed.datasetId, feed.id, generation, contextId)
 
   private def validGeneration(value: String): Boolean =
     value != null && value.nonEmpty && value.length <= 128 &&
@@ -176,20 +252,23 @@ private[krakow] final class KrakowValidatorStore[F[_]] private[krakow] (
       )
 
 private[krakow] object KrakowValidatorStore:
+  private val MaximumActiveContexts = 64
   private[krakow] final case class ValidatorKey(
       datasetId: toolycity.domain.DatasetId,
       feedId: FeedId,
-      generation: String
+      generation: String,
+      contextId: String
   )
   private[krakow] final case class State(
       nextToken: Long,
+      activeContexts: Set[String],
       latest: Map[ValidatorKey, Long],
       accepted: Map[ValidatorKey, KrakowResponseValidators]
   )
 
   def create[F[_]: Sync]: F[KrakowValidatorStore[F]] =
     Ref
-      .of[F, State](State(0L, Map.empty, Map.empty))
+      .of[F, State](State(0L, Set.empty, Map.empty, Map.empty))
       .map(new KrakowValidatorStore(_))
 
 private[krakow] final case class KrakowTransportSettings(
@@ -207,29 +286,51 @@ private[krakow] final case class KrakowTransportSettings(
 private[krakow] final class KrakowOriginCooldown private (
     nowNanos: () => Long
 ):
-  private val deadlineNanos = new AtomicLong(0L)
-  private val revision = new AtomicLong(0L)
+  private final case class State(startedAtNanos: Long, durationNanos: Long)
+
+  private val state = new AtomicReference(State(nowNanos(), 0L))
 
   def extend(delay: FiniteDuration): Unit =
     val safeDelay = delay.toNanos.max(0L)
-    val now = nowNanos()
-    val until =
-      if safeDelay > Long.MaxValue - now then Long.MaxValue
-      else now + safeDelay
-    var previous = deadlineNanos.get()
-    var extended = false
-    while until > previous && !extended do
-      extended = deadlineNanos.compareAndSet(previous, until)
-      if !extended then previous = deadlineNanos.get()
-    if extended then revision.incrementAndGet()
+    var previous = state.get()
+    var done = false
+    while !done do
+      val now = nowNanos()
+      if safeDelay <= remainingNanos(previous, now) then done = true
+      else
+        val next = State(now, safeDelay)
+        done = state.compareAndSet(previous, next)
+        if !done then previous = state.get()
 
   def remaining: FiniteDuration =
-    val left = deadlineNanos.get() - nowNanos()
-    if left <= 0L then Duration.Zero else left.nanos
+    remainingNanos(state.get(), nowNanos()).nanos
 
-  def snapshot: (FiniteDuration, Long) = (remaining, revision.get())
+  /** The successful CAS is the admission point. If an extension publishes
+    * first, this retries against its deadline; if admission wins first, that
+    * request is already admitted and may start while the later cooldown is
+    * being published.
+    */
+  def admit(): Either[FiniteDuration, Unit] =
+    var observed = state.get()
+    var result: Option[Either[FiniteDuration, Unit]] = None
+    while result.isEmpty do
+      val left = remainingNanos(observed, nowNanos())
+      if left > 0L then result = Some(Left(left.nanos))
+      else if state.compareAndSet(observed, observed) then
+        result = Some(Right(()))
+      else observed = state.get()
+    result.get
 
-  private[krakow] def reset(): Unit = deadlineNanos.set(0L)
+  private def remainingNanos(current: State, now: Long): Long =
+    if current.durationNanos <= 0L then 0L
+    else
+      // Subtraction is wrap-safe for monotonic intervals shorter than 292 years,
+      // regardless of System.nanoTime's arbitrary signed origin. If a custom
+      // clock moves backwards, retaining the full delay is the safe outcome.
+      val elapsed = now - current.startedAtNanos
+      if elapsed <= 0L then current.durationNanos
+      else if elapsed >= current.durationNanos then 0L
+      else current.durationNanos - elapsed
 
 private[krakow] object KrakowOriginCooldown:
   private val processWide = new KrakowOriginCooldown(() => System.nanoTime())
@@ -271,7 +372,8 @@ private[krakow] final class KrakowHttpTransport[F[_]] private[krakow] (
       configurationGeneration: String = "krakow-catalog-v1",
       remainingSessionBudget: Option[FiniteDuration] = None,
       maxAttempts: Int = 2,
-      maxBodyBytes: Option[Long] = None
+      maxBodyBytes: Option[Long] = None,
+      validatorContextId: Option[String] = None
   ): Resource[F, KrakowTransportResult] =
     if feed == null || maxAttempts < 1 || maxAttempts > 2 ||
       maxBodyBytes.exists(value =>
@@ -326,6 +428,7 @@ private[krakow] final class KrakowHttpTransport[F[_]] private[krakow] (
                 feed,
                 validatorStore,
                 configurationGeneration,
+                validatorContextId,
                 remainingSessionBudget,
                 maxAttempts,
                 maxBodyBytes,
@@ -387,6 +490,7 @@ private[krakow] final class KrakowHttpTransport[F[_]] private[krakow] (
       feed: KrakowFeed,
       validatorStore: Option[KrakowValidatorStore[F]],
       configurationGeneration: String,
+      validatorContextId: Option[String],
       remainingSessionBudget: Option[FiniteDuration],
       maxAttempts: Int,
       maxBodyBytes: Option[Long],
@@ -416,7 +520,11 @@ private[krakow] final class KrakowHttpTransport[F[_]] private[krakow] (
       )
       validatorStore
         .fold(F.pure(Option.empty[KrakowResponseValidators]))(
-          _.current(feed, configurationGeneration)
+          _.current(
+            feed,
+            configurationGeneration,
+            validatorContextId.getOrElse(configurationGeneration)
+          )
         )
         .flatMap { validators =>
           loop(
@@ -553,14 +661,13 @@ private[krakow] final class KrakowHttpTransport[F[_]] private[krakow] (
       budget: FiniteDuration
   ): F[Boolean] =
     def loop: F[Boolean] =
-      val (cooldown, revision) = originCooldown.snapshot
       remaining(started, budget).flatMap { available =>
-        if cooldown <= Duration.Zero then F.pure(available > Duration.Zero)
-        else if cooldown >= available then F.pure(false)
+        if available <= Duration.Zero then F.pure(false)
         else
-          sleep(cooldown) *> F.delay(originCooldown.snapshot._2).flatMap {
-            case current if current == revision => F.pure(true)
-            case _                              => loop
+          F.delay(originCooldown.admit()).flatMap {
+            case Right(_)                                => F.pure(true)
+            case Left(cooldown) if cooldown >= available => F.pure(false)
+            case Left(cooldown) => sleep(cooldown) *> loop
           }
       }
     loop
@@ -1125,15 +1232,21 @@ private[krakow] object KrakowHttpTransport:
   ): Option[RetryDelay] =
     singleHeader(headers, "Retry-After").flatMap { raw =>
       val trimmed = raw.trim
-      trimmed.toLongOption
-        .filter(_ >= 0L)
-        .flatMap { seconds =>
-          val delay = if seconds > Long.MaxValue / 1000000000L then
-            Long.MaxValue.nanos
-          else seconds.seconds
-          val at = try Some(now.plusSeconds(seconds))
-          catch case NonFatal(_) => None
-          Some(RetryDelay(delay, at))
+      Option
+        .when(
+          trimmed.nonEmpty && trimmed.forall(character =>
+            character >= '0' && character <= '9'
+          )
+        )(BigInt(trimmed))
+        .map { seconds =>
+          val maximumNanos = BigInt(Long.MaxValue)
+          val nanos = (seconds * BigInt(1000000000L)).min(maximumNanos).toLong
+          val at =
+            if seconds <= BigInt(Long.MaxValue) then
+              try Some(now.plusSeconds(seconds.toLong))
+              catch case NonFatal(_) => None
+            else None
+          RetryDelay(nanos.nanos, at)
         }
         .orElse {
           parseHttpDate(trimmed).map { at =>

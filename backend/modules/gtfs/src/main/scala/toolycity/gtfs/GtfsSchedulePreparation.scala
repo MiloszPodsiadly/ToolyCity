@@ -72,10 +72,12 @@ private[toolycity] object GtfsSchedulePreparation:
       request: ScheduleRequest,
       bytes: Array[Byte],
       retrievedAt: Instant,
-      limits: GtfsLimits
+      limits: GtfsLimits,
+      ownership: GtfsParserConcurrency.Ownership
   ): F[Either[DomainError, GtfsPreparedSchedule[F]]] =
     val F = Async[F]
-    if request == null || bytes == null || retrievedAt == null || limits == null
+    if request == null || bytes == null || retrievedAt == null || limits == null ||
+      ownership == null
     then F.pure(Left(InvalidSchedule("GTFS schedule input is incomplete")))
     else if request.datasetId.providerId != request.providerId ||
       bytes.length.toLong > limits.maxCompressedZipBytes
@@ -130,12 +132,13 @@ private[toolycity] object GtfsSchedulePreparation:
                 )
               else
                 GtfsScheduleParser
-                  .metadataFromBytes[F](
+                  .metadataFromBytesOwned[F](
                     request,
                     parserVersion,
                     bytes,
                     limits,
-                    Some(replayBudget)
+                    Some(replayBudget),
+                    ownership
                   )
                   .flatMap {
                     case Left(parseFailure) =>
@@ -200,13 +203,14 @@ private[toolycity] object GtfsSchedulePreparation:
                         )
                       else
                         GtfsScheduleParser
-                          .acquisitionFromBytes[F](
+                          .acquisitionFromBytesOwned[F](
                             request,
                             version,
                             bytes,
                             limits,
                             Some(replayBudget),
-                            Some(metadata)
+                            Some(metadata),
+                            ownership
                           )
                           .map { acquisition =>
                             Right(

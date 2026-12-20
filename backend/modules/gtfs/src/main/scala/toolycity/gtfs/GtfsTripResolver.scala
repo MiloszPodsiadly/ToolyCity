@@ -161,7 +161,8 @@ final class GtfsTripResolver[F[_]: Async] private (
                       val stopUpdates = resolveStopDelays(
                         update.stopUpdates,
                         value.reference,
-                        value.trip
+                        value.trip,
+                        snapshot.scope
                       )
                       TripUpdate
                         .from(
@@ -690,7 +691,8 @@ final class GtfsTripResolver[F[_]: Async] private (
   private def resolveStopDelays(
       updates: Vector[StopTimeUpdate],
       reference: TripReference,
-      trip: Option[Trip]
+      trip: Option[Trip],
+      scope: FeedSnapshotScope
   ): Vector[StopTimeUpdate] =
     updates.map { update =>
       if update.kind != StopUpdateKind.Timed then update
@@ -701,7 +703,8 @@ final class GtfsTripResolver[F[_]: Async] private (
             update.stop,
             ScheduledEventKind.Arrival,
             reference,
-            trip
+            trip,
+            scope
           )
         )
         val departure = update.departure.map(event =>
@@ -710,7 +713,8 @@ final class GtfsTripResolver[F[_]: Async] private (
             update.stop,
             ScheduledEventKind.Departure,
             reference,
-            trip
+            trip,
+            scope
           )
         )
         StopTimeUpdate
@@ -723,15 +727,32 @@ final class GtfsTripResolver[F[_]: Async] private (
       stop: SourceStopReference,
       kind: ScheduledEventKind,
       reference: TripReference,
-      trip: Option[Trip]
+      trip: Option[Trip],
+      scope: FeedSnapshotScope
   ): StopTimeEvent =
     event.prediction match
       case Some(TimePrediction.UnresolvedDelay(delay)) =>
-        trip.flatMap(value =>
-          ScheduledStopOccurrence
-            .from(reference, value, stop, kind)
-            .toOption
-        ) match
+        trip
+          .flatMap { value =>
+            val scheduledStopNamespace =
+              SourceNamespace.forDataset(value.scheduleVersionId.datasetId)
+            val suppliedStopAuthorized = stop.stopId.forall(id =>
+              scope
+                .hasReferenceAuthority(id.namespace, SourceReferenceRole.Stop)
+            )
+            val scheduledStopAuthorized = scope.hasReferenceAuthority(
+              scheduledStopNamespace,
+              SourceReferenceRole.Stop
+            )
+            Option.when(suppliedStopAuthorized && scheduledStopAuthorized)(
+              value
+            )
+          }
+          .flatMap(value =>
+            ScheduledStopOccurrence
+              .from(reference, value, stop, kind)
+              .toOption
+          ) match
           case None             => event
           case Some(occurrence) =>
             StopTimeEvent

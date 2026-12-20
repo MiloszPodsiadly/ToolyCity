@@ -174,6 +174,13 @@ final class ScheduleImportService private (
           var totalBytes = 0L
           val records = chunks
             .evalMap {
+              case Left(ProviderError.Timeout(_, _)) =>
+                IO.raiseError[Vector[ScheduleRecord]](
+                  ScheduleImportFailure(
+                    "limit_exceeded",
+                    "GTFS schedule parsing exceeded its configured time limit"
+                  )
+                )
               case Left(_) =>
                 IO.raiseError[Vector[ScheduleRecord]](
                   ScheduleImportFailure(
@@ -607,7 +614,6 @@ final class ScheduleImportService private (
           limits.maxCompletedReuseReceiptsPerDataset
         )
         .map(_.exists(_.versionId == acceptedVersionId))
-        .handleErrorWith(_ => IO.pure(false))
 
   def activate(versionId: ScheduleVersionId, serviceDate: LocalDate): IO[Unit] =
     if versionId == null || serviceDate == null then

@@ -365,15 +365,12 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
         GtfsScheduleParser.metadataFromBytes[IO](request, version, bytes)
       )
       parsed <- archives.traverse(parse(_))
-      acquisition <- GtfsScheduleParser.acquisitionFromBytes[IO](
-        request,
-        version,
-        archives.head
-      )
-      chunks <- acquisition.fold(
-        error => fail(error.toString),
-        _.chunks.compile.toVector
-      )
+      chunks <- GtfsScheduleParser
+        .acquisitionFromBytes[IO](request, version, archives.head)
+        .use {
+          case Left(error) => IO.raiseError(new AssertionError(error.toString))
+          case Right(acquisition) => acquisition.chunks.compile.toVector
+        }
     yield
       partitioned.foreach { result =>
         assertEquals(result.map(_.effectivePeriod), Right(Some(expected)))
@@ -487,11 +484,13 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
       )
       fullParseOfGap <- parse(noMondayInWindow)
       directAcquisitionOfOutOfWindow <-
-        GtfsScheduleParser.acquisitionFromBytes[IO](
-          request,
-          version,
-          allServicesOutOfWindow
-        )
+        GtfsScheduleParser
+          .acquisitionFromBytes[IO](
+            request,
+            version,
+            allServicesOutOfWindow
+          )
+          .use(IO.pure)
     yield
       assertEquals(
         valid(0).map(_.effectivePeriod),
@@ -1131,26 +1130,18 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
         bytes,
         tooFewPasses
       )
-      byteAcquisition <- GtfsScheduleParser.acquisitionFromBytes[IO](
-        request,
-        version,
-        bytes,
-        tooManyReplayBytes
-      )
-      byteResult <- byteAcquisition.fold(
-        error => IO.pure(Vector(Left(error))),
-        _.chunks.compile.toVector
-      )
-      rowAcquisition <- GtfsScheduleParser.acquisitionFromBytes[IO](
-        request,
-        version,
-        bytes,
-        tooManyReplayRows
-      )
-      rowResult <- rowAcquisition.fold(
-        error => IO.pure(Vector(Left(error))),
-        _.chunks.compile.toVector
-      )
+      byteResult <- GtfsScheduleParser
+        .acquisitionFromBytes[IO](request, version, bytes, tooManyReplayBytes)
+        .use {
+          case Left(error)        => IO.pure(Vector(Left(error)))
+          case Right(acquisition) => acquisition.chunks.compile.toVector
+        }
+      rowResult <- GtfsScheduleParser
+        .acquisitionFromBytes[IO](request, version, bytes, tooManyReplayRows)
+        .use {
+          case Left(error)        => IO.pure(Vector(Left(error)))
+          case Right(acquisition) => acquisition.chunks.compile.toVector
+        }
     yield
       assertEquals(
         passResult.swap.toOption.map(_.diagnostic.category),
@@ -1216,8 +1207,8 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
       )
 
     for
-      duplicateAcquisition <- acquisitionFor(duplicateTables)
-      orphanAcquisition <- acquisitionFor(orphanTables)
+      duplicateAcquisition <- acquisitionFor(duplicateTables).use(IO.pure)
+      orphanAcquisition <- acquisitionFor(orphanTables).use(IO.pure)
     yield
       def invalidReference(
           result: Either[ProviderError, ScheduleAcquisition[IO]]
@@ -1315,15 +1306,19 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
         archiveBytes,
         limits
       )
-      incrementalAcquisition <- GtfsScheduleParser.acquisitionFromBytes[IO](
-        request,
-        version,
-        archiveBytes,
-        limits,
-        Some(observedBudget)
-      )
-      firstIncrementalChunk <- incrementalAcquisition
-        .fold(error => fail(error.toString), _.chunks.take(1).compile.toVector)
+      firstIncrementalChunk <- GtfsScheduleParser
+        .acquisitionFromBytes[IO](
+          request,
+          version,
+          archiveBytes,
+          limits,
+          Some(observedBudget)
+        )
+        .use {
+          case Left(error) => IO.raiseError(new AssertionError(error.toString))
+          case Right(acquisition) =>
+            acquisition.chunks.take(1).compile.toVector
+        }
       firstAcquisition <- GtfsScheduleParser.acquisition(input, version, limits)
       secondAcquisition <- GtfsScheduleParser.acquisition(
         reorderedInput,

@@ -4,7 +4,7 @@ import cats.effect.{Clock, IO, Resource}
 import cats.syntax.all.*
 import fs2.{Chunk, Stream}
 import java.time.Instant
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.*
 import toolycity.domain.*
 import toolycity.gtfs.*
 import toolycity.provider.*
@@ -53,27 +53,67 @@ final class KrakowTransitProvider private[krakow] (
           ]
         )
       case Right(feed) =>
-        transport.fetch(feed).flatMap {
-          case KrakowTransportResult.Modified(payload, _, _) =>
-            Resource
-              .eval(
-                Clock[IO].realTimeInstant.flatMap { retrievedAt =>
-                  GtfsSchedulePreparation.prepare[IO](
-                    request,
-                    payload.toArray,
-                    retrievedAt,
-                    limits
+        Resource.eval(Clock[IO].monotonic).flatMap { operationStarted =>
+          transport.fetch(feed).flatMap {
+            case KrakowTransportResult.Modified(payload, _, _) =>
+              Resource.eval(Clock[IO].monotonic).flatMap { fetchedAt =>
+                val remaining =
+                  (staticOperationTimeout - (fetchedAt - operationStarted))
+                    .max(Duration.Zero)
+                val parserBudget = remaining.min(limits.maxElapsed)
+                if parserBudget <= Duration.Zero then
+                  Resource.pure(
+                    Left(
+                      ProviderError.Timeout(
+                        request.providerId,
+                        request.feedId
+                      )
+                    )
                   )
-                }
-              )
-              .map {
-                case Left(_)         => Left(invalidReference(request))
-                case Right(prepared) => prepared.acquisition
+                else
+                  GtfsParserConcurrency
+                    .permit[IO](limits.maxConcurrentAcquisitions, parserBudget)
+                    .flatMap { ownership =>
+                      Resource
+                        .eval(
+                          ownership.within(
+                            Clock[IO].realTimeInstant.flatMap { retrievedAt =>
+                              GtfsSchedulePreparation.prepare[IO](
+                                request,
+                                payload.toArray,
+                                retrievedAt,
+                                limits,
+                                ownership
+                              )
+                            },
+                            IO.raiseError(
+                              new GtfsParserConcurrency.CapacityDeadlineExceeded
+                            )
+                          )
+                        )
+                        .map {
+                          case Left(_) => Left(invalidReference(request))
+                          case Right(prepared) => prepared.acquisition
+                        }
+                    }
+                    .handleErrorWith {
+                      case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
+                        Resource.pure(
+                          Left(
+                            ProviderError.Timeout(
+                              request.providerId,
+                              request.feedId
+                            )
+                          )
+                        )
+                      case error => Resource.eval(IO.raiseError(error))
+                    }
               }
-          case KrakowTransportResult.NotModified(_) =>
-            Resource.pure(Left(unavailable(feed)))
-          case KrakowTransportResult.Failed(error, _) =>
-            Resource.pure(Left(error))
+            case KrakowTransportResult.NotModified(_) =>
+              Resource.pure(Left(unavailable(feed)))
+            case KrakowTransportResult.Failed(error, _) =>
+              Resource.pure(Left(error))
+          }
         }
 
   /** Fetches one static representation for the root's canonical importer. The
@@ -119,7 +159,13 @@ final class KrakowTransitProvider private[krakow] (
             )
           )
         else
-          Resource.eval(validators.begin(feed, generation)).flatMap { token =>
+          val token =
+            if allowConditionals then
+              Resource.eval(
+                validators.begin(feed, generation, acceptanceScope).map(Some(_))
+              )
+            else Resource.pure[IO, Option[Long]](None)
+          token.flatMap { currentToken =>
             transport
               .fetch(
                 feed,
@@ -127,7 +173,8 @@ final class KrakowTransitProvider private[krakow] (
                 configurationGeneration = generation,
                 remainingSessionBudget = remainingSessionBudget,
                 maxAttempts = maxAttempts,
-                maxBodyBytes = maxBodyBytes
+                maxBodyBytes = maxBodyBytes,
+                validatorContextId = Some(acceptanceScope)
               )
               .flatMap {
                 case KrakowTransportResult.Modified(
@@ -165,13 +212,15 @@ final class KrakowTransitProvider private[krakow] (
                       KrakowStaticScheduleFetch.Modified(
                         input,
                         retrievedAt,
-                        validators
-                          .commitAccepted(
+                        currentToken.fold(IO.unit)(token =>
+                          validators.commitAccepted(
                             feed,
                             generation,
+                            acceptanceScope,
                             token,
                             responseValidators
                           )
+                        )
                       ),
                       statistics,
                       Some(payload.sha256)
@@ -202,13 +251,23 @@ final class KrakowTransitProvider private[krakow] (
       case Left(_)     => IO.unit
       case Right(feed) =>
         val generation = validatorGeneration(request, acceptanceScope)
-        validators.invalidate(feed, generation)
+        validators.invalidate(feed, generation, acceptanceScope)
+
+  private[toolycity] def validatorContextResource(
+      contextId: String
+  ): Resource[IO, Unit] =
+    Resource.make(validators.openContext(contextId))(_ =>
+      validators.closeContext(contextId)
+    )
 
   private[toolycity] def staticOperationTimeout: FiniteDuration =
     transport.staticOperationTimeout
 
   private[toolycity] def maximumStaticBodyBytes: Long =
     limits.maxCompressedZipBytes
+
+  private[toolycity] def validatorStateCounts: IO[(Int, Int, Int)] =
+    validators.stateCounts
 
   override def fetchVehicleObservations(
       request: VehicleObservationsRequest

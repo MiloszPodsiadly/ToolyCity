@@ -12,6 +12,7 @@ import scala.annotation.tailrec
 import scala.concurrent.duration.*
 import toolycity.domain.*
 import toolycity.gtfs.{
+  GtfsParserConcurrency,
   GtfsLimits,
   GtfsRealtimeSnapshot,
   GtfsSchedulePreparation
@@ -219,8 +220,6 @@ final class KrakowValidationSession private[krakow] (
     compatibilityIdentifierLimit: Long = 100000L,
     compatibilityByteLimit: Long = 4L * 1024L * 1024L
 ):
-  private val validatorScope = s"validation-${UUID.randomUUID()}"
-
   private final case class State(
       attempts: Int = 0,
       bytes: Long = 0L,
@@ -339,12 +338,21 @@ final class KrakowValidationSession private[krakow] (
           )
         }
         Resource
-          .make(KrakowValidationSession.claim(claimedFeeds))(_ =>
-            KrakowValidationSession.release(claimedFeeds)
-          )
-          .use(_ => runOwned)
+          .eval(IO.delay(s"validation-${UUID.randomUUID()}"))
+          .flatMap { validatorScope =>
+            provider.validatorContextResource(validatorScope).flatMap { _ =>
+              Resource
+                .make(KrakowValidationSession.claim(claimedFeeds))(_ =>
+                  KrakowValidationSession.release(claimedFeeds)
+                )
+                .as(validatorScope)
+            }
+          }
+          .use(runOwned)
 
-  private def runOwned: IO[KrakowValidationSessionReport] =
+  private def runOwned(
+      validatorScope: String
+  ): IO[KrakowValidationSessionReport] =
     for
       started <- monotonic
       initialFeedStates = config.datasets.toVector
@@ -362,7 +370,7 @@ final class KrakowValidationSession private[krakow] (
       )
       _ <- config.datasets.toVector.sortBy(_.value).traverse_ { dataset =>
         shouldContinue(state).flatMap {
-          case true  => acquireStatic(dataset, started, state)
+          case true  => acquireStatic(dataset, started, state, validatorScope)
           case false => IO.unit
         }
       }
@@ -440,7 +448,7 @@ final class KrakowValidationSession private[krakow] (
         Set("normalized", "valid_empty", "unchanged").contains(result.outcome)
     }
     val incompleteCompatibility = current.results.exists(
-      _.compatibility.exists(_.status == "partial")
+      _.compatibility.exists(_.status != "assessed")
     )
     val stale = current.feedOperationalStates.values.exists(
       _.freshness == KrakowFeedFreshness.Stale
@@ -453,7 +461,8 @@ final class KrakowValidationSession private[krakow] (
   private def acquireStatic(
       dataset: KrakowDatasetCode,
       started: FiniteDuration,
-      state: cats.effect.Ref[IO, State]
+      state: cats.effect.Ref[IO, State],
+      validatorScope: String
   ): IO[Unit] =
     val datasetId = KrakowProviderCatalog.datasetIdFor(dataset)
     val feed =
@@ -495,7 +504,8 @@ final class KrakowValidationSession private[krakow] (
                             authorized,
                             budget,
                             remaining,
-                            state
+                            state,
+                            validatorScope
                           )
                     }
                   }
@@ -507,7 +517,8 @@ final class KrakowValidationSession private[krakow] (
       request: ScheduleRequest,
       budget: OperationBudget,
       remaining: FiniteDuration,
-      state: cats.effect.Ref[IO, State]
+      state: cats.effect.Ref[IO, State],
+      validatorScope: String
   ): IO[Unit] =
     for
       began <- monotonic
@@ -548,7 +559,12 @@ final class KrakowValidationSession private[krakow] (
                       .max(0L),
                     (this.compatibilityByteLimit - usedBytes).max(0L)
                   )
-                  normalizeStatic(request, observed.value, evidenceBudget)
+                  normalizeStatic(
+                    request,
+                    observed.value,
+                    evidenceBudget,
+                    parseBudget
+                  )
                     .map(result => (result, observed.contentFingerprint))
                     .timeoutTo(
                       parseBudget,
@@ -584,7 +600,8 @@ final class KrakowValidationSession private[krakow] (
   private def normalizeStatic(
       request: ScheduleRequest,
       fetched: KrakowStaticScheduleFetch,
-      evidenceBudget: EvidenceBudget
+      evidenceBudget: EvidenceBudget,
+      remainingBudget: FiniteDuration
   ): IO[StaticNormalizationResult] = fetched match
     case KrakowStaticScheduleFetch.NotModified =>
       IO.pure(StaticNormalizationResult("not_modified", None, None))
@@ -593,68 +610,114 @@ final class KrakowValidationSession private[krakow] (
         StaticNormalizationResult(errorCategory(error), None, Some(error))
       )
     case value: KrakowStaticScheduleFetch.Modified =>
-      value.input.source.open.use(_.compile.to(Array)).flatMap { bytes =>
-        GtfsSchedulePreparation
-          .prepare[IO](request, bytes, value.retrievedAt, limits)
-          .flatMap {
-            case Left(_) =>
-              IO.pure(
-                StaticNormalizationResult("normalization_failed", None, None)
-              )
-            case Right(prepared) =>
-              prepared.acquisition match
-                case Left(error) =>
-                  IO.pure(
-                    StaticNormalizationResult(
-                      errorCategory(error),
-                      None,
-                      Some(error)
+      val timedOut = StaticNormalizationResult("session_time_cap", None, None)
+      val budget = remainingBudget.min(limits.maxElapsed)
+      if budget <= Duration.Zero then IO.pure(timedOut)
+      else
+        GtfsParserConcurrency
+          .permit[IO](limits.maxConcurrentAcquisitions, budget)
+          .use { ownership =>
+            ownership.within(
+              value.input.source.open.use(_.compile.to(Array)).flatMap {
+                bytes =>
+                  GtfsSchedulePreparation
+                    .prepare[IO](
+                      request,
+                      bytes,
+                      value.retrievedAt,
+                      limits,
+                      ownership
                     )
-                  )
-                case Right(acquisition) =>
-                  acquisition.chunks.compile
-                    .fold(
-                      (0L, Option.empty[String], emptyEvidence(evidenceBudget))
-                    ) {
-                      case ((count, failure, evidence), Left(_)) =>
-                        (count, Some("normalization_failed"), evidence)
-                      case ((count, failure, evidence), Right(chunk)) =>
-                        val nextEvidence = chunk.records.foldLeft(evidence)(
-                          addScheduleEvidence(_, _, evidenceBudget)
-                        )
-                        (count + chunk.records.size, failure, nextEvidence)
-                    }
-                    .flatMap { case (count, failure, evidence) =>
-                      failure match
-                        case Some(category) =>
-                          IO.pure(
-                            StaticNormalizationResult(
-                              category,
-                              Some(count),
-                              None
-                            )
+                    .flatMap {
+                      case Left(_) =>
+                        IO.pure(
+                          StaticNormalizationResult(
+                            "normalization_failed",
+                            None,
+                            None
                           )
-                        case None =>
-                          value.acceptAfterImport.as(
-                            StaticNormalizationResult(
-                              "normalized",
-                              Some(count),
-                              None,
-                              prepared.version.effectivePeriod,
-                              prepared.version.timeZone,
-                              Some(
-                                evidence.copy(
-                                  feedVersion =
-                                    prepared.version.sourceVersionLabel,
-                                  effectivePeriod =
-                                    prepared.version.effectivePeriod
-                                )
+                        )
+                      case Right(prepared) =>
+                        prepared.acquisition match
+                          case Left(error) =>
+                            IO.pure(
+                              StaticNormalizationResult(
+                                errorCategory(error),
+                                None,
+                                Some(error)
                               )
                             )
-                          )
+                          case Right(acquisition) =>
+                            acquisition.chunks.compile
+                              .fold(
+                                (
+                                  0L,
+                                  Option.empty[String],
+                                  emptyEvidence(evidenceBudget)
+                                )
+                              ) {
+                                case (
+                                      (count, failure, evidence),
+                                      Left(error)
+                                    ) =>
+                                  val category = error match
+                                    case _: ProviderError.Timeout =>
+                                      "session_time_cap"
+                                    case _ => errorCategory(error)
+                                  (count, Some(category), evidence)
+                                case (
+                                      (count, failure, evidence),
+                                      Right(chunk)
+                                    ) =>
+                                  val nextEvidence =
+                                    chunk.records.foldLeft(evidence)(
+                                      addScheduleEvidence(_, _, evidenceBudget)
+                                    )
+                                  (
+                                    count + chunk.records.size,
+                                    failure,
+                                    nextEvidence
+                                  )
+                              }
+                              .flatMap { case (count, failure, evidence) =>
+                                failure match
+                                  case Some(category) =>
+                                    IO.pure(
+                                      StaticNormalizationResult(
+                                        category,
+                                        Some(count),
+                                        None
+                                      )
+                                    )
+                                  case None =>
+                                    value.acceptAfterImport.as(
+                                      StaticNormalizationResult(
+                                        "normalized",
+                                        Some(count),
+                                        None,
+                                        prepared.version.effectivePeriod,
+                                        prepared.version.timeZone,
+                                        Some(
+                                          evidence.copy(
+                                            feedVersion =
+                                              prepared.version.sourceVersionLabel,
+                                            effectivePeriod =
+                                              prepared.version.effectivePeriod
+                                          )
+                                        )
+                                      )
+                                    )
+                              }
                     }
+              },
+              IO.pure(timedOut)
+            )
           }
-      }
+          .handleErrorWith {
+            case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
+              IO.pure(timedOut)
+            case error => IO.raiseError(error)
+          }
 
   private def rounds(
       sample: Int,

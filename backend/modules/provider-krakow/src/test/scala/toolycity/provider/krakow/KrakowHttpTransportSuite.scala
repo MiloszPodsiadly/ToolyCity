@@ -35,12 +35,16 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
       handler: Request[IO] => IO[Response[IO]],
       limits: GtfsLimits = GtfsLimits.defaults,
       transportSettings: KrakowTransportSettings = settings,
-      originCooldown: KrakowOriginCooldown = KrakowOriginCooldown.isolated(),
+      originCooldown: Option[KrakowOriginCooldown] = None,
       sleepAction: FiniteDuration => IO[Unit] = _ => IO.unit
   ): IO[Fixture] =
     for
       requests <- Ref.of[IO, Vector[Request[IO]]](Vector.empty)
       sleeps <- Ref.of[IO, Vector[FiniteDuration]](Vector.empty)
+      defaultClock = new java.util.concurrent.atomic.AtomicLong(0L)
+      cooldown = originCooldown.getOrElse(
+        KrakowOriginCooldown.controlled(() => defaultClock.get())
+      )
       client = Client[IO] { request =>
         Resource.eval(requests.update(_ :+ request) *> handler(request))
       }
@@ -49,9 +53,12 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
         limits,
         transportSettings,
         IO.pure(fixedNow),
-        delay => sleeps.update(_ :+ delay) *> sleepAction(delay),
+        delay =>
+          sleeps.update(_ :+ delay) *>
+            IO.delay(defaultClock.addAndGet(delay.toNanos)).void *>
+            sleepAction(delay),
         base => IO.pure(base),
-        originCooldown
+        cooldown
       )
     yield Fixture(transport, requests, sleeps)
 
@@ -448,7 +455,7 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
               Headers(rawHeader("Retry-After", "1"))
             )
           ),
-        originCooldown = cooldown,
+        originCooldown = Some(cooldown),
         sleepAction =
           delay => IO.delay(clockNanos.addAndGet(delay.toNanos)).void
       )
@@ -459,7 +466,7 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
       realtime <- fixture(
         _ =>
           observedStart.set(Some(clockNanos.get())).as(response(this.realtime)),
-        originCooldown = cooldown,
+        originCooldown = Some(cooldown),
         sleepAction =
           delay => IO.delay(clockNanos.addAndGet(delay.toNanos)).void
       )
@@ -479,6 +486,104 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
       assertEquals(requests.size, 1)
   }
 
+  test("a shorter Retry-After cannot shorten the shared admitted deadline") {
+    val clockNanos = new java.util.concurrent.atomic.AtomicLong(0L)
+    val cooldown = KrakowOriginCooldown.controlled(() => clockNanos.get())
+    for
+      longDelay <- fixture(
+        _ =>
+          IO.pure(
+            response(
+              Array.emptyByteArray,
+              Status.ServiceUnavailable,
+              Headers(rawHeader("Retry-After", "5"))
+            )
+          ),
+        originCooldown = Some(cooldown)
+      )
+      longResult <- longDelay.transport
+        .fetch(staticFeed, maxAttempts = 1)
+        .use(IO.pure)
+      shortDelay <- fixture(
+        _ =>
+          IO.pure(
+            response(
+              Array.emptyByteArray,
+              Status.TooManyRequests,
+              Headers(rawHeader("Retry-After", "1"))
+            )
+          ),
+        originCooldown = Some(cooldown)
+      )
+      shortResult <- shortDelay.transport
+        .fetch(rtFeed, maxAttempts = 1)
+        .use(IO.pure)
+      startedAt <- Ref.of[IO, Option[Long]](None)
+      waiting <- fixture(
+        _ => startedAt.set(Some(clockNanos.get())).as(response(realtime)),
+        originCooldown = Some(cooldown),
+        sleepAction =
+          delay => IO.delay(clockNanos.addAndGet(delay.toNanos)).void
+      )
+      result <- waiting.transport.fetch(rtFeed).use(IO.pure)
+      start <- startedAt.get
+      sleeps <- waiting.sleeps.get
+    yield
+      assert(longResult.isInstanceOf[KrakowTransportResult.Failed])
+      assert(shortResult.isInstanceOf[KrakowTransportResult.Failed])
+      assert(result.isInstanceOf[KrakowTransportResult.Modified])
+      assertEquals(sleeps, Vector(5.seconds))
+      assertEquals(start, Some(5_000_000_000L))
+  }
+
+  test("large Retry-After is safe with a negative monotonic clock origin") {
+    val clockNanos =
+      new java.util.concurrent.atomic.AtomicLong(-8_000_000_000_000_000_000L)
+    val cooldown = KrakowOriginCooldown.controlled(() => clockNanos.get())
+    for
+      limited <- fixture(
+        _ =>
+          IO.pure(
+            response(
+              Array.emptyByteArray,
+              Status.TooManyRequests,
+              Headers(rawHeader("Retry-After", s"${Long.MaxValue}0"))
+            )
+          ),
+        originCooldown = Some(cooldown)
+      )
+      first <- limited.transport
+        .fetch(
+          staticFeed,
+          maxAttempts = 1,
+          remainingSessionBudget = Some(1.second)
+        )
+        .use(IO.pure)
+      waiting <- fixture(
+        _ => IO.pure(response(realtime)),
+        originCooldown = Some(cooldown)
+      )
+      second <- waiting.transport
+        .fetch(rtFeed, remainingSessionBudget = Some(1.second))
+        .use(IO.pure)
+      firstRequests <- limited.requests.get
+      secondRequests <- waiting.requests.get
+    yield
+      assert(
+        first match
+          case KrakowTransportResult.Failed(_: ProviderError.RateLimited, _) =>
+            true
+          case _ => false
+      )
+      assert(
+        second match
+          case KrakowTransportResult.Failed(_: ProviderError.Timeout, _) => true
+          case _ => false
+      )
+      assertEquals(firstRequests.size, 1)
+      assertEquals(secondRequests, Vector.empty)
+  }
+
   test(
     "an in-flight Retry-After extends a cooldown while another request waits"
   ) {
@@ -492,8 +597,8 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
     for
       firstReply <- Deferred[IO, Response[IO]]
       secondReply <- Deferred[IO, Response[IO]]
-      first <- fixture(_ => firstReply.get, originCooldown = cooldown)
-      second <- fixture(_ => secondReply.get, originCooldown = cooldown)
+      first <- fixture(_ => firstReply.get, originCooldown = Some(cooldown))
+      second <- fixture(_ => secondReply.get, originCooldown = Some(cooldown))
       waitCount <- Ref.of[IO, Int](0)
       firstWaitStarted <- Deferred[IO, FiniteDuration]
       firstWaitRelease <- Deferred[IO, Unit]
@@ -502,7 +607,7 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
       thirdStartedAt <- Ref.of[IO, Option[Long]](None)
       third <- fixture(
         _ => thirdStartedAt.set(Some(clockNanos.get())).as(response(realtime)),
-        originCooldown = cooldown,
+        originCooldown = Some(cooldown),
         sleepAction = delay =>
           waitCount.getAndUpdate(_ + 1).flatMap {
             case 0 => firstWaitStarted.complete(delay) *> firstWaitRelease.get
@@ -588,10 +693,21 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
         else IO.pure(response(zip, headers = acceptedResponse))
       }
       store <- KrakowValidatorStore.create[IO]
+      _ <- store.openContext("generation-a")
       first <- f.transport.fetch(staticFeed, Some(store)).use(IO.pure)
       _ <- first match
         case KrakowTransportResult.Modified(_, validators, _) =>
-          store.commitAccepted(staticFeed, "generation-a", validators)
+          store
+            .begin(staticFeed, "generation-a", "generation-a")
+            .flatMap(token =>
+              store.commitAccepted(
+                staticFeed,
+                "generation-a",
+                "generation-a",
+                token,
+                validators
+              )
+            )
         case _ =>
           IO.raiseError(new AssertionError("first fetch must be modified"))
       second <- f.transport
@@ -607,12 +723,15 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
         .fetch(rtFeed, Some(store), "generation-a")
         .use(IO.pure)
       requests <- f.requests.get
+      _ <- store.closeContext("generation-a")
+      storeCounts <- store.stateCounts
     yield
       assert(first.isInstanceOf[KrakowTransportResult.Modified])
       assert(second.isInstanceOf[KrakowTransportResult.NotModified])
       assert(otherFeed.isInstanceOf[KrakowTransportResult.Modified])
       assert(otherGeneration.isInstanceOf[KrakowTransportResult.Modified])
       assert(realtimeFetch.isInstanceOf[KrakowTransportResult.Modified])
+      assertEquals(storeCounts, (0, 0, 0))
       assertEquals(requests.size, 5)
       assertEquals(requestHeader(requests(0), "If-None-Match"), None)
       assertEquals(
@@ -626,6 +745,72 @@ final class KrakowHttpTransportSuite extends CatsEffectSuite:
       assertEquals(requestHeader(requests(2), "If-None-Match"), None)
       assertEquals(requestHeader(requests(3), "If-None-Match"), None)
       assertEquals(requestHeader(requests(4), "If-None-Match"), None)
+  }
+
+  test("validator contexts isolate, release and reject stale acceptance") {
+    val acceptedA = KrakowResponseValidators(Some("\"a\""), None)
+    val acceptedB = KrakowResponseValidators(Some("\"b\""), None)
+    for
+      store <- KrakowValidatorStore.create[IO]
+      initial <- store.stateCounts
+      _ <- store.openContext("context-a")
+      _ <- store.openContext("context-b")
+      tokenA <- store.begin(staticFeed, "generation", "context-a")
+      tokenB <- store.begin(staticFeed, "generation", "context-b")
+      _ <- store.commitAccepted(
+        staticFeed,
+        "generation",
+        "context-a",
+        tokenA,
+        acceptedA
+      )
+      _ <- store.commitAccepted(
+        staticFeed,
+        "generation",
+        "context-b",
+        tokenB,
+        acceptedB
+      )
+      activeCounts <- store.stateCounts
+      _ <- store.closeContext("context-a")
+      _ <- store.commitAccepted(
+        staticFeed,
+        "generation",
+        "context-a",
+        tokenA,
+        KrakowResponseValidators(Some("\"stale\""), None)
+      )
+      releasedValue <- store.current(staticFeed, "generation", "context-a")
+      retainedValue <- store.current(staticFeed, "generation", "context-b")
+      afterOneRelease <- store.stateCounts
+      _ <- store.closeContext("context-b")
+      afterBothReleased <- store.stateCounts
+      _ <- (0 until 8).toList.traverse_ { index =>
+        val contextId = s"sequential-$index"
+        for
+          _ <- store.openContext(contextId)
+          token <- store.begin(staticFeed, "generation", contextId)
+          _ <- store.commitAccepted(
+            staticFeed,
+            "generation",
+            contextId,
+            token,
+            acceptedA
+          )
+          _ <- store.closeContext(contextId)
+          counts <- store.stateCounts
+          _ <- IO(assertEquals(counts, (0, 0, 0)))
+        yield ()
+      }
+      finalCounts <- store.stateCounts
+    yield
+      assertEquals(initial, (0, 0, 0))
+      assertEquals(activeCounts, (2, 2, 2))
+      assertEquals(releasedValue, None)
+      assertEquals(retainedValue, Some(acceptedB))
+      assertEquals(afterOneRelease, (1, 1, 1))
+      assertEquals(afterBothReleased, (0, 0, 0))
+      assertEquals(finalCounts, (0, 0, 0))
   }
 
   test("304 without usable baseline triggers one bounded unconditional fetch") {

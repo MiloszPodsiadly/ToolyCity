@@ -1,6 +1,6 @@
 package toolycity.gtfs
 
-import cats.effect.Async
+import cats.effect.{Async, Resource}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import fs2.Stream
@@ -1691,11 +1691,32 @@ object GtfsScheduleParser:
       version: ScheduleVersion,
       bytes: Array[Byte],
       limits: GtfsLimits = GtfsLimits.defaults,
-      sharedBudget: Option[GtfsReplayBudget] = None,
-      parserPermitHeld: Boolean = false
+      sharedBudget: Option[GtfsReplayBudget] = None
+  ): F[Either[GtfsParseFailure, GtfsScheduleMetadata]] =
+    GtfsParserConcurrency
+      .permit[F](limits.maxConcurrentAcquisitions, limits.maxElapsed)
+      .use(ownership =>
+        metadataFromBytesOwned(
+          request,
+          version,
+          bytes,
+          limits,
+          sharedBudget,
+          ownership
+        )
+      )
+
+  private[gtfs] def metadataFromBytesOwned[F[_]: Async](
+      request: ScheduleRequest,
+      version: ScheduleVersion,
+      bytes: Array[Byte],
+      limits: GtfsLimits,
+      sharedBudget: Option[GtfsReplayBudget],
+      ownership: GtfsParserConcurrency.Ownership
   ): F[Either[GtfsParseFailure, GtfsScheduleMetadata]] =
     val F = Async[F]
     if request == null || version == null || limits == null || bytes == null
+      || ownership == null
     then F.pure(Left(failure(None, None, None, GtfsFailureCategory.Malformed)))
     else if request.datasetId != version.datasetId then
       F.pure(
@@ -1739,13 +1760,15 @@ object GtfsScheduleParser:
                     case Left(error)   => F.pure(Left(error))
                     case Right(merged) => loop(partition + 1, Some(merged))
           }
-      val metadata =
-        if parserPermitHeld then loop(0, None)
-        else
-          GtfsParserConcurrency
-            .permit[F](limits.maxConcurrentAcquisitions, limits.maxElapsed)
-            .use(_ => loop(0, None))
-      metadata
+      ownership
+        .within(
+          loop(0, None),
+          F.pure(
+            Left(
+              failure(None, None, None, GtfsFailureCategory.DeadlineExceeded)
+            )
+          )
+        )
         .handleErrorWith {
           case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
             F.pure(
@@ -1775,16 +1798,38 @@ object GtfsScheduleParser:
       bytes: Array[Byte],
       limits: GtfsLimits = GtfsLimits.defaults,
       sharedBudget: Option[GtfsReplayBudget] = None,
-      validatedMetadata: Option[GtfsScheduleMetadata] = None,
-      parserPermitHeld: Boolean = false
+      validatedMetadata: Option[GtfsScheduleMetadata] = None
+  ): Resource[F, Either[ProviderError, ScheduleAcquisition[F]]] =
+    GtfsParserConcurrency
+      .permit[F](limits.maxConcurrentAcquisitions, limits.maxElapsed)
+      .evalMap(ownership =>
+        acquisitionFromBytesOwned(
+          request,
+          version,
+          bytes,
+          limits,
+          sharedBudget,
+          validatedMetadata,
+          ownership
+        )
+      )
+
+  private[gtfs] def acquisitionFromBytesOwned[F[_]: Async](
+      request: ScheduleRequest,
+      version: ScheduleVersion,
+      bytes: Array[Byte],
+      limits: GtfsLimits,
+      sharedBudget: Option[GtfsReplayBudget],
+      validatedMetadata: Option[GtfsScheduleMetadata],
+      ownership: GtfsParserConcurrency.Ownership
   ): F[Either[ProviderError, ScheduleAcquisition[F]]] =
     val F = Async[F]
     if request == null then
       F.raiseError(
         new IllegalArgumentException("GTFS schedule request is missing")
       )
-    else if version == null || limits == null || bytes == null then
-      F.pure(Left(malformedProviderError(request)))
+    else if version == null || limits == null || bytes == null || ownership == null
+    then F.pure(Left(malformedProviderError(request)))
     else if request.datasetId != version.datasetId then
       F.pure(Left(malformedProviderError(request)))
     else if bytes.length.toLong > limits.maxCompressedZipBytes ||
@@ -1810,19 +1855,19 @@ object GtfsScheduleParser:
               )
             )
         case None =>
-          metadataFromBytes[F](
+          metadataFromBytesOwned[F](
             request,
             version,
             bytes,
             limits,
             Some(budget),
-            parserPermitHeld
+            ownership
           )
       metadataResult.map {
         case Left(error) =>
           Left(error.toProviderError(request.providerId, request.feedId))
         case Right(_) =>
-          val chunks = Stream
+          val rawChunks = Stream
             .range(0, TripPartitionCount)
             .covary[F]
             .flatMap { partition =>
@@ -1862,6 +1907,10 @@ object GtfsScheduleParser:
                     Stream.fromIterator(chunkValues, chunkSize = 1).covary[F]
                 }
             }
+          val chunks = ownership.withinStream(
+            rawChunks,
+            Left(ProviderError.Timeout(request.providerId, request.feedId))
+          )
           ScheduleAcquisition
             .from(request, version, chunks)
             .leftMap(_ => malformedProviderError(request))
@@ -2068,40 +2117,50 @@ object GtfsScheduleParser:
             limits.maxElapsed
           )
         )
-        .flatMap { _ =>
-          Stream
-            .eval(
-              input.source.open
-                .use(source =>
-                  source
-                    .take(limits.maxCompressedZipBytes + 1L)
-                    .compile
-                    .to(Array)
-                )
-                .attempt
-            )
-            .flatMap {
-              case Left(_) =>
-                Stream.emit(Left(malformedProviderError(input.request)))
-              case Right(bytes) =>
-                Stream
-                  .eval(
-                    acquisitionFromBytes(
-                      input.request,
-                      version,
-                      bytes,
-                      limits,
-                      parserPermitHeld = true
+        .flatMap { ownership =>
+          val acquisition = Stream
+            .eval {
+              ownership.within(
+                input.source.open
+                  .use(source =>
+                    source
+                      .take(limits.maxCompressedZipBytes + 1L)
+                      .compile
+                      .to(Array)
+                  )
+                  .attempt
+                  .flatMap {
+                    case Left(_) =>
+                      F.pure(Left(malformedProviderError(input.request)))
+                    case Right(bytes) =>
+                      acquisitionFromBytesOwned(
+                        input.request,
+                        version,
+                        bytes,
+                        limits,
+                        None,
+                        None,
+                        ownership
+                      )
+                  },
+                F.pure(
+                  Left(
+                    ProviderError.Timeout(
+                      input.request.providerId,
+                      input.request.feedId
                     )
                   )
-                  .flatMap {
-                    case Left(error)  => Stream.emit(Left(error))
-                    case Right(value) => value.chunks
-                  }
+                )
+              )
             }
+            .flatMap {
+              case Left(error)  => Stream.emit(Left(error))
+              case Right(value) => value.chunks
+            }
+          acquisition
         }
         .covary[F]
-      val boundedWork = work.handleErrorWith {
+      val chunks = work.handleErrorWith {
         case _: GtfsParserConcurrency.CapacityDeadlineExceeded =>
           Stream.emit(
             Left(
@@ -2112,19 +2171,6 @@ object GtfsScheduleParser:
             )
           )
         case error => Stream.raiseError[F](error)
-      }
-      val chunks = Stream.eval(F.monotonic).flatMap { startedAt =>
-        boundedWork.interruptAfter(limits.maxElapsed) ++
-          Stream.eval(F.monotonic).flatMap { completedAt =>
-            if completedAt - startedAt >= limits.maxElapsed then
-              Stream.emit(
-                Left(
-                  ProviderError
-                    .Timeout(input.request.providerId, input.request.feedId)
-                )
-              )
-            else Stream.empty
-          }
       }
       F.pure(
         ScheduleAcquisition

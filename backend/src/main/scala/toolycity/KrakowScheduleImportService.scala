@@ -25,6 +25,14 @@ final class KrakowScheduleImportService private (
     accepted: Ref[IO, Map[ScheduleImportOwner, GtfsAcceptedImportEvidence]],
     serial: Semaphore[IO]
 ):
+  private final case class RecoveryPlan(
+      attemptsLeft: Int,
+      bytesLeft: Long
+  )
+
+  private type ImportDecision =
+    Either[RecoveryPlan, Either[ProviderError, Option[ScheduleVersionId]]]
+
   def importSchedule(
       attemptId: UUID,
       request: ScheduleRequest,
@@ -85,7 +93,8 @@ final class KrakowScheduleImportService private (
               request,
               Some(remaining),
               acceptanceScope = validatorScope,
-              allowConditionals = usable
+              allowConditionals = true,
+              maxAttempts = KrakowScheduleImportService.MaxStaticHttpAttempts
             )
             .use { measured =>
               measured.value match
@@ -98,35 +107,48 @@ final class KrakowScheduleImportService private (
                     attemptId,
                     input,
                     retrievedAt,
-                    acceptValidators
-                  )
+                    acceptValidators,
+                    totalBudget,
+                    started
+                  ).map(result => Right(result): ImportDecision)
                 case KrakowStaticScheduleFetch.NotModified =>
-                  returnNotModifiedOrRecover(
-                    attemptId,
+                  decideNotModified(
                     request,
                     totalBudget,
                     started,
                     prior.filter(_ => usable),
-                    measured
+                    measured.statistics.requestCount,
+                    measured.statistics.bodyBytesRead
                   )
                 case KrakowStaticScheduleFetch.Failed(error) =>
-                  IO.pure(Left(error))
+                  IO.pure(Right(Left(error)))
+            }
+            .flatMap {
+              case Right(completed) => IO.pure(completed)
+              case Left(plan)       =>
+                recoverUnconditionally(
+                  attemptId,
+                  request,
+                  totalBudget,
+                  started,
+                  plan
+                )
             }
     yield result
 
-  private def returnNotModifiedOrRecover(
-      attemptId: UUID,
+  private def decideNotModified(
       request: ScheduleRequest,
       totalBudget: FiniteDuration,
       started: FiniteDuration,
       prior: Option[GtfsAcceptedImportEvidence],
-      observed: KrakowMeasured[KrakowStaticScheduleFetch]
-  ): IO[Either[ProviderError, Option[ScheduleVersionId]]] =
+      requestCount: Int,
+      bodyBytesRead: Long
+  ): IO[ImportDecision] =
     prior
       .traverse(imports.acceptedEvidenceUsable(_, request))
       .map(_.getOrElse(false))
       .flatMap {
-        case true  => IO.pure(Right(None))
+        case true  => IO.pure(Right(Right(None)))
         case false =>
           accepted.update(_ - ownerOf(request)) *> provider
             .invalidateStaticValidators(
@@ -134,82 +156,118 @@ final class KrakowScheduleImportService private (
               validatorScope
             ) *>
             remainingBudget(started, totalBudget).flatMap { remaining =>
-              val attemptsLeft = 2 - observed.statistics.requestCount
+              val attemptsLeft =
+                KrakowScheduleImportService.MaxStaticHttpAttempts - requestCount
               val bytesLeft =
-                provider.maximumStaticBodyBytes - observed.statistics.bodyBytesRead
+                provider.maximumStaticBodyBytes - bodyBytesRead
               if remaining <= Duration.Zero then
                 IO.pure(
-                  Left(
-                    ProviderError.Timeout(request.providerId, request.feedId)
+                  Right(
+                    Left(
+                      ProviderError.Timeout(request.providerId, request.feedId)
+                    )
                   )
                 )
               else if attemptsLeft <= 0 || bytesLeft <= 0L then
                 IO.pure(
-                  Left(
-                    ProviderError
-                      .Unavailable(request.providerId, request.feedId)
+                  Right(
+                    Left(
+                      ProviderError
+                        .Unavailable(request.providerId, request.feedId)
+                    )
                   )
                 )
-              else
-                provider
-                  .fetchStaticScheduleMeasured(
-                    request,
-                    Some(remaining),
-                    maxAttempts = attemptsLeft,
-                    maxBodyBytes = Some(bytesLeft),
-                    acceptanceScope = validatorScope,
-                    allowConditionals = false
-                  )
-                  .use {
-                    case KrakowMeasured(
-                          KrakowStaticScheduleFetch.Modified(
-                            input,
-                            retrievedAt,
-                            acceptValidators
-                          ),
-                          _,
-                          _
-                        ) =>
-                      importModified(
-                        attemptId,
-                        input,
-                        retrievedAt,
-                        acceptValidators
-                      )
-                    case KrakowMeasured(
-                          KrakowStaticScheduleFetch.Failed(error),
-                          _,
-                          _
-                        ) =>
-                      IO.pure(Left(error))
-                    case _ =>
-                      IO.pure(
-                        Left(
-                          ProviderError
-                            .Unavailable(request.providerId, request.feedId)
-                        )
-                      )
-                  }
+              else IO.pure(Left(RecoveryPlan(attemptsLeft, bytesLeft)))
             }
       }
+
+  private def recoverUnconditionally(
+      attemptId: UUID,
+      request: ScheduleRequest,
+      totalBudget: FiniteDuration,
+      started: FiniteDuration,
+      plan: RecoveryPlan
+  ): IO[Either[ProviderError, Option[ScheduleVersionId]]] =
+    remainingBudget(started, totalBudget).flatMap { remaining =>
+      if remaining <= Duration.Zero then
+        IO.pure(Left(ProviderError.Timeout(request.providerId, request.feedId)))
+      else
+        provider
+          .fetchStaticScheduleMeasured(
+            request,
+            Some(remaining),
+            maxAttempts = plan.attemptsLeft,
+            maxBodyBytes = Some(plan.bytesLeft),
+            acceptanceScope = validatorScope,
+            allowConditionals = true
+          )
+          .use {
+            case KrakowMeasured(
+                  KrakowStaticScheduleFetch.Modified(
+                    input,
+                    retrievedAt,
+                    acceptValidators
+                  ),
+                  _,
+                  _
+                ) =>
+              importModified(
+                attemptId,
+                input,
+                retrievedAt,
+                acceptValidators,
+                totalBudget,
+                started
+              )
+            case KrakowMeasured(
+                  KrakowStaticScheduleFetch.Failed(error),
+                  _,
+                  _
+                ) =>
+              IO.pure(Left(error))
+            case _ =>
+              IO.pure(
+                Left(
+                  ProviderError.Unavailable(request.providerId, request.feedId)
+                )
+              )
+          }
+    }
 
   private def importModified(
       attemptId: UUID,
       input: toolycity.gtfs.GtfsScheduleInput[IO],
       retrievedAt: java.time.Instant,
-      acceptValidators: IO[Unit]
+      acceptValidators: IO[Unit],
+      totalBudget: FiniteDuration,
+      started: FiniteDuration
   ): IO[Either[ProviderError, Option[ScheduleVersionId]]] =
-    imports
-      .importScheduleWithEvidence(attemptId, input, retrievedAt)
-      .flatMap { result =>
-        val accept = result.acceptedEvidence match
-          case Some(evidence) =>
-            acceptValidators *> accepted.update(
-              _.updated(evidence.owner, evidence)
-            )
-          case None => IO.unit
-        accept.as(Right(Some(result.versionId)))
-      }
+    remainingBudget(started, totalBudget).flatMap { remaining =>
+      if remaining <= Duration.Zero then
+        IO.pure(
+          Left(
+            ProviderError
+              .Timeout(input.request.providerId, input.request.feedId)
+          )
+        )
+      else
+        imports
+          .importScheduleWithEvidence(
+            attemptId,
+            input,
+            retrievedAt,
+            Some(remaining)
+          )
+          .flatMap { result =>
+            val accept = result.acceptedEvidence match
+              case Some(evidence) =>
+                acceptValidators *> accepted.update(
+                  _.updated(evidence.owner, evidence)
+                )
+              case None => IO.unit
+            accept.as(Right(Some(result.versionId)))
+          }
+    }
 
   private def remainingBudget(
       started: FiniteDuration,
@@ -228,6 +286,8 @@ final class KrakowScheduleImportService private (
     )
 
 object KrakowScheduleImportService:
+  private[toolycity] val MaxStaticHttpAttempts = 2
+
   def resource(
       provider: KrakowTransitProvider,
       imports: GtfsScheduleImportService
@@ -241,21 +301,21 @@ object KrakowScheduleImportService:
         )
       )
     else
-      Resource.eval(
-        Ref
-          .of[IO, Map[ScheduleImportOwner, GtfsAcceptedImportEvidence]](
+      for
+        validatorScope <- Resource.eval(
+          IO.delay(s"canonical-${UUID.randomUUID()}")
+        )
+        _ <- provider.validatorContextResource(validatorScope)
+        accepted <- Resource.eval(
+          Ref.of[IO, Map[ScheduleImportOwner, GtfsAcceptedImportEvidence]](
             Map.empty
           )
-          .map { accepted =>
-            Semaphore[IO](1).map { serial =>
-              new KrakowScheduleImportService(
-                provider,
-                imports,
-                s"canonical-${UUID.randomUUID()}",
-                accepted,
-                serial
-              )
-            }
-          }
-          .flatten
+        )
+        serial <- Resource.eval(Semaphore[IO](1))
+      yield new KrakowScheduleImportService(
+        provider,
+        imports,
+        validatorScope,
+        accepted,
+        serial
       )
