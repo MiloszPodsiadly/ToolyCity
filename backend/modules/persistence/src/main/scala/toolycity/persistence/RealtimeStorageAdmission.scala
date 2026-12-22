@@ -10,6 +10,12 @@ trait RealtimeStorageAdmission:
       estimatedBytes: Long
   ): Resource[IO, RealtimeStorageReservation]
 
+  def reservePooled(
+      rows: Long,
+      estimatedBytes: Long
+  ): Resource[IO, RealtimeStorageReservation] =
+    reserve(UUID.randomUUID(), rows, estimatedBytes)
+
 trait RealtimeStorageReservation:
   def reservationId: UUID
   def ownerId: String

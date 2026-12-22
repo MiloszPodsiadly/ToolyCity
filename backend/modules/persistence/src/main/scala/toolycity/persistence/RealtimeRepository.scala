@@ -2,7 +2,7 @@ package toolycity.persistence
 
 import cats.effect.IO
 import cats.syntax.all.*
-import java.sql.{Connection, PreparedStatement, ResultSet, Types}
+import java.sql.{Connection, PreparedStatement, ResultSet, Timestamp, Types}
 import java.time.{Instant, LocalDate, LocalDateTime, ZoneOffset}
 import scala.util.Using
 import toolycity.domain.*
@@ -17,6 +17,8 @@ enum RealtimePersistenceRejectionKind:
   case PartitionOutOfRange
   case TimestampPrecision
   case TripEvidenceUnavailable
+  case MissingStableEntityKey
+  case TypedStateCapacityExceeded
   case InvalidStoredData
 
 final class RealtimePersistenceRejected(
@@ -31,7 +33,8 @@ final case class RealtimeWriteResult(
     latestStatusesApplied: Int,
     olderOrConflictingLatestWrites: Int,
     orderingUnavailable: Int,
-    anonymousObservations: Int
+    anonymousObservations: Int,
+    changedVehicles: Vector[VehicleId] = Vector.empty
 )
 
 final case class LatestVehiclePosition(
@@ -46,6 +49,75 @@ private final case class IdentityRequirement(
     role: SourceReferenceRole
 )
 
+private final case class TypedEntityWrite(
+    entityKey: String,
+    sourceNamespace: SourceNamespace,
+    sourceEntityId: String,
+    tripReference: Option[TripReference],
+    relationship: Option[SourceTripRelationship],
+    identityRequirements: Set[IdentityRequirement],
+    observedAt: Option[Instant],
+    payload: String,
+    fingerprint: String,
+    quality: String,
+    expiresAt: Instant
+)
+
+private final case class TypedSnapshotWrite(
+    mode: SnapshotUpdateMode,
+    completeness: SnapshotCompleteness,
+    hasDiagnostics: Boolean,
+    entities: Vector[TypedEntityWrite],
+    removals: Vector[String]
+):
+  def mayReplaceFeedMembership: Boolean =
+    completeness == SnapshotCompleteness.Complete && !hasDiagnostics
+
+private final case class TypedSnapshotRecords[A <: RealtimeCandidate](
+    mode: SnapshotUpdateMode,
+    completeness: SnapshotCompleteness,
+    hasDiagnostics: Boolean,
+    upserts: Vector[AdmittedFeedRecord[A]],
+    removals: Vector[FeedEntityKey]
+)
+
+private final case class TypedFeedState(
+    lastReceivedAt: Instant,
+    lastPublishedAt: Option[Instant],
+    retainedRows: Int,
+    retainedBytes: Long
+)
+
+private final case class VehicleEventDecision(
+    transport: ExistingRealtimeReceipt,
+    logicalFingerprint: Option[String],
+    terminalOutcome: Option[String]
+)
+
+private final case class TypedCleanupScope(
+    providerId: String,
+    datasetId: String,
+    feedId: String,
+    scopeId: Long,
+    capability: String
+)
+
+private final case class ExpiredTypedEntity(
+    entityKey: String,
+    revision: Long,
+    retainedBytes: Long
+)
+
+private final case class TypedEntityState(
+    revision: Long,
+    isActive: Boolean,
+    fingerprint: String,
+    observedAt: Option[Instant],
+    quality: String,
+    tripInstanceId: Option[Long],
+    retainedBytes: Long
+)
+
 final class RealtimeRepository private (
     transactions: JdbcTransactionRunner,
     admission: RealtimeStorageAdmission
@@ -54,6 +126,7 @@ final class RealtimeRepository private (
 
   private val MaxSnapshotRecords = 1000
   private val MaxLatestPositions = 500
+  private val TypedStateStorageOverheadBytes = 1024L
 
   def writeSnapshot(
       snapshot: FeedSnapshot[VehicleObservation]
@@ -84,130 +157,3074 @@ final class RealtimeRepository private (
                   estimatedBytes,
                   "realtime"
                 )
-                val requirements =
-                  requiredIdentityRoles(records).toVector.sortBy {
-                    requirement =>
-                      val (kind, value) = namespace(requirement.namespace)
-                      (
-                        kind,
-                        value,
-                        requirement.role.toString.toLowerCase(
-                          java.util.Locale.ROOT
-                        )
-                      )
-                  }
-                val scopeId = lockAndAdmitSnapshotScope(
+                writeAdmittedSnapshot(
                   connection,
-                  snapshot.scope,
-                  Some(updateMode)
-                )
-                requirements.foreach { requirement =>
-                  lockIdentityAuthorization(
-                    connection,
-                    snapshot.scope,
-                    requirement
-                  )
-                }
-                var positionsApplied = 0
-                var statusesApplied = 0
-                var staleWrites = 0
-                var orderingUnavailable = 0
-                var anonymous = 0
-
-                records.foreach { record =>
-                  val observation = record.value
-                  val metadata = observation.metadata
-                  requireTimestampPrecision(metadata.observedAt)
-                  requireTimestampPrecision(metadata.publishedAt)
-                  requireTimestampPrecision(Some(metadata.receivedAt))
-                  requireTimestampPrecision(snapshot.publishedAt)
-                  requireTimestampPrecision(Some(snapshot.receivedAt))
-                  requireLocalTimestampPrecision(metadata.unresolvedObservedAt)
-
-                  if !ensurePartition(connection, metadata.receivedAt) then
-                    throw new RealtimePersistenceRejected(PartitionOutOfRange)
-
-                  observation.vehicleId match
-                    case Some(vehicleId) =>
-                      putVehicleIdentity(
-                        connection,
-                        vehicleId,
-                        metadata.receivedAt
-                      )
-                    case None => anonymous += 1
-
-                  val tripInstanceId = observation.tripReference.flatMap {
-                    reference =>
-                      reference.status match
-                        case TripReferenceStatus.Resolved(key) =>
-                          Some(putTripInstance(connection, key, reference))
-                        case _ => None
-                  }
-                  val observationId = insertObservation(
-                    connection,
-                    snapshot,
-                    scopeId,
-                    record,
-                    tripInstanceId
-                  )
-
-                  observation match
-                    case positioned: PositionedVehicleObservation =>
-                      positioned.vehicleId match
-                        case Some(vehicleId) =>
-                          positioned.metadata.observedAt match
-                            case Some(observedAt) =>
-                              if putLatestPosition(
-                                  connection,
-                                  vehicleId,
-                                  positioned,
-                                  observationId,
-                                  tripInstanceId,
-                                  observedAt
-                                )
-                              then positionsApplied += 1
-                              else staleWrites += 1
-                              if hasStatus(positioned) && putLatestStatus(
-                                  connection,
-                                  vehicleId,
-                                  positioned,
-                                  observationId,
-                                  tripInstanceId,
-                                  observedAt
-                                )
-                              then statusesApplied += 1
-                            case None => orderingUnavailable += 1
-                        case None => ()
-                    case positionless: PositionlessVehicleUpdate =>
-                      positionless.vehicleId match
-                        case Some(vehicleId) if hasStatus(positionless) =>
-                          positionless.metadata.observedAt match
-                            case Some(observedAt) =>
-                              if putLatestStatus(
-                                  connection,
-                                  vehicleId,
-                                  positionless,
-                                  observationId,
-                                  tripInstanceId,
-                                  observedAt
-                                )
-                              then statusesApplied += 1
-                              else staleWrites += 1
-                            case None => orderingUnavailable += 1
-                        case _ => ()
-                }
-
-                RealtimeWriteResult(
-                  records.size,
-                  positionsApplied,
-                  statusesApplied,
-                  staleWrites,
-                  orderingUnavailable,
-                  anonymous
+                  snapshot,
+                  updateMode,
+                  records
                 )
               }
               .flatTap(_ => reservation.commit(0L, 0L))
           }
+
+  private def writeAdmittedSnapshot(
+      connection: Connection,
+      snapshot: FeedSnapshot[VehicleObservation],
+      updateMode: SnapshotUpdateMode,
+      records: Vector[AdmittedFeedRecord[VehicleObservation]],
+      authorizedScopeId: Option[Long] = None
+  ): RealtimeWriteResult =
+    val scopeId = authorizedScopeId.getOrElse {
+      val requirements =
+        requiredIdentityRoles(records).toVector.sortBy { requirement =>
+          val (kind, value) = namespace(requirement.namespace)
+          (
+            kind,
+            value,
+            requirement.role.toString.toLowerCase(java.util.Locale.ROOT)
+          )
+        }
+      val admittedScopeId = lockAndAdmitSnapshotScope(
+        connection,
+        snapshot.scope,
+        Some(updateMode)
+      )
+      requirements.foreach { requirement =>
+        lockIdentityAuthorization(connection, snapshot.scope, requirement)
+      }
+      admittedScopeId
+    }
+    var positionsApplied = 0
+    var statusesApplied = 0
+    var staleWrites = 0
+    var orderingUnavailable = 0
+    var anonymous = 0
+    val changedVehicles =
+      scala.collection.mutable.LinkedHashSet.empty[VehicleId]
+
+    records.foreach { record =>
+      val observation = record.value
+      val metadata = observation.metadata
+      requireTimestampPrecision(metadata.observedAt)
+      requireTimestampPrecision(metadata.publishedAt)
+      requireTimestampPrecision(Some(metadata.receivedAt))
+      requireTimestampPrecision(snapshot.publishedAt)
+      requireTimestampPrecision(Some(snapshot.receivedAt))
+      requireLocalTimestampPrecision(metadata.unresolvedObservedAt)
+
+      if !ensurePartition(connection, metadata.receivedAt) then
+        throw new RealtimePersistenceRejected(PartitionOutOfRange)
+
+      observation.vehicleId match
+        case Some(vehicleId) =>
+          putVehicleIdentity(connection, vehicleId, metadata.receivedAt)
+        case None => anonymous += 1
+
+      val tripInstanceId = observation.tripReference.flatMap { reference =>
+        reference.status match
+          case TripReferenceStatus.Resolved(key) =>
+            Some(putTripInstance(connection, key, reference))
+          case _ => None
+      }
+      val observationId = insertObservation(
+        connection,
+        snapshot,
+        scopeId,
+        record,
+        tripInstanceId
+      )
+
+      observation match
+        case positioned: PositionedVehicleObservation =>
+          positioned.vehicleId match
+            case Some(vehicleId) =>
+              positioned.metadata.observedAt match
+                case Some(observedAt) =>
+                  if putLatestPosition(
+                      connection,
+                      vehicleId,
+                      positioned,
+                      observationId,
+                      tripInstanceId,
+                      observedAt
+                    )
+                  then
+                    positionsApplied += 1
+                    changedVehicles += vehicleId
+                  else staleWrites += 1
+                  if hasStatus(positioned) && putLatestStatus(
+                      connection,
+                      vehicleId,
+                      positioned,
+                      observationId,
+                      tripInstanceId,
+                      observedAt
+                    )
+                  then
+                    statusesApplied += 1
+                    changedVehicles += vehicleId
+                case None => orderingUnavailable += 1
+            case None => ()
+        case positionless: PositionlessVehicleUpdate =>
+          positionless.vehicleId match
+            case Some(vehicleId) if hasStatus(positionless) =>
+              positionless.metadata.observedAt match
+                case Some(observedAt) =>
+                  if putLatestStatus(
+                      connection,
+                      vehicleId,
+                      positionless,
+                      observationId,
+                      tripInstanceId,
+                      observedAt
+                    )
+                  then
+                    statusesApplied += 1
+                    changedVehicles += vehicleId
+                  else staleWrites += 1
+                case None => orderingUnavailable += 1
+            case _ => ()
+    }
+
+    changedVehicles.foreach(vehicle =>
+      persistProjectionIntent(connection, vehicle)
+    )
+
+    RealtimeWriteResult(
+      records.size,
+      positionsApplied,
+      statusesApplied,
+      staleWrites,
+      orderingUnavailable,
+      anonymous,
+      changedVehicles.toVector
+    )
+
+  def processVehicleEvent(
+      snapshot: FeedSnapshot[VehicleObservation],
+      identity: RealtimeEventIdentity
+  ): IO[RealtimeProcessingOutcome] =
+    (
+      validateSnapshot(snapshot),
+      RealtimeEventIdentityValidation.validate(snapshot, identity)
+    ) match
+      case (Left(kind), _) =>
+        IO.raiseError(new RealtimePersistenceRejected(kind))
+      case (_, None) =>
+        IO.raiseError(
+          new IllegalArgumentException("realtime event identity is invalid")
+        )
+      case (Right(Some((updateMode, records))), Some(validated))
+          if records.size == 1 => {
+        val estimatedRows = 8L
+        val estimatedBytes = 32768L
+        admission
+          .reservePooled(estimatedRows, estimatedBytes)
+          .use { reservation =>
+            transactions
+              .transaction { connection =>
+                val scopeId = lockAndAuthorizeVehicleSnapshot(
+                  connection,
+                  snapshot,
+                  records
+                )
+                lockReceiptIdentities(connection, snapshot, validated)
+                val eventDecision = vehicleEventDecision(
+                  connection,
+                  snapshot,
+                  validated,
+                  records.head.value.metadata.observedAt
+                )
+                eventDecision.transport match
+                  case ExistingRealtimeReceipt.Durable(outcome) =>
+                    StorageReservationGate.assertActive(
+                      connection,
+                      reservation.reservationId,
+                      "realtime_history",
+                      reservation.ownerId,
+                      reservation.fenceEpoch
+                    )
+                    outcome
+                  case ExistingRealtimeReceipt.RecordConflict =>
+                    consumeReceiptGrowth(
+                      connection,
+                      reservation,
+                      rows = 1L,
+                      bytes = RealtimeReceiptLimits.RowBytes
+                    )
+                    insertEventReceipt(
+                      connection,
+                      snapshot,
+                      validated,
+                      "conflict",
+                      expiresAt = terminalReceiptExpiry(connection)
+                    )
+                    RealtimeProcessingOutcome.Conflict
+                  case ExistingRealtimeReceipt.New =>
+                    eventDecision.terminalOutcome match
+                      case Some(outcome) =>
+                        consumeReceiptGrowth(
+                          connection,
+                          reservation,
+                          rows = 1L,
+                          bytes = RealtimeReceiptLimits.RowBytes
+                        )
+                        insertEventReceipt(
+                          connection,
+                          snapshot,
+                          validated,
+                          outcome,
+                          expiresAt = terminalReceiptExpiry(connection)
+                        )
+                        processingOutcome(outcome)
+                      case None =>
+                        eventDecision.logicalFingerprint match
+                          case Some(existingFingerprint)
+                              if existingFingerprint ==
+                                validated.canonicalFingerprint =>
+                            consumeReceiptGrowth(
+                              connection,
+                              reservation,
+                              rows = 1L,
+                              bytes = RealtimeReceiptLimits.RowBytes
+                            )
+                            insertEventReceipt(
+                              connection,
+                              snapshot,
+                              validated,
+                              "duplicate",
+                              expiresAt = validated.appendedAt.plusSeconds(
+                                RealtimeReceiptLimits.vehicleRetentionSeconds
+                              )
+                            )
+                            RealtimeProcessingOutcome.Duplicate
+                          case Some(_) =>
+                            consumeReceiptGrowth(
+                              connection,
+                              reservation,
+                              rows = 1L,
+                              bytes = RealtimeReceiptLimits.RowBytes
+                            )
+                            insertEventReceipt(
+                              connection,
+                              snapshot,
+                              validated,
+                              "conflict",
+                              expiresAt = terminalReceiptExpiry(connection)
+                            )
+                            RealtimeProcessingOutcome.Conflict
+                          case None =>
+                            consumeReceiptGrowth(
+                              connection,
+                              reservation,
+                              rows = 8L,
+                              bytes = 2L * RealtimeReceiptLimits.RowBytes +
+                                24L * 1024L
+                            )
+                            insertLogicalMeasurement(
+                              connection,
+                              snapshot,
+                              validated
+                            )
+                            val write = writeAdmittedSnapshot(
+                              connection,
+                              snapshot,
+                              updateMode,
+                              records,
+                              Some(scopeId)
+                            )
+                            val storedOutcome =
+                              if write.changedVehicles.isEmpty &&
+                                write.olderOrConflictingLatestWrites > 0
+                              then "stale"
+                              else "applied"
+                            insertEventReceipt(
+                              connection,
+                              snapshot,
+                              validated,
+                              storedOutcome,
+                              expiresAt = validated.appendedAt.plusSeconds(
+                                RealtimeReceiptLimits.vehicleRetentionSeconds
+                              ),
+                              capacityRows = 2,
+                              capacityBytes =
+                                2L * RealtimeReceiptLimits.RowBytes
+                            )
+                            if storedOutcome == "stale" then
+                              RealtimeProcessingOutcome.Stale
+                            else RealtimeProcessingOutcome.Applied(write)
+              }
+              .flatTap(_ => reservation.commit(0L, 0L))
+          }
+      }
+      case (Right(_), _) =>
+        IO.raiseError(
+          new RealtimePersistenceRejected(UnsupportedSnapshotMutation)
+        )
+
+  def processTripUpdateEvent(
+      snapshot: FeedSnapshot[TripUpdate],
+      identity: RealtimeEventIdentity
+  ): IO[RealtimeProcessingOutcome] =
+    validateTypedSnapshot(snapshot, TransitCapability.TripUpdates) match
+      case Left(kind)  => IO.raiseError(new RealtimePersistenceRejected(kind))
+      case Right(None) =>
+        processTypedEvent(snapshot, identity, None)
+      case Right(Some(records)) =>
+        prepareTripUpdateEntities(snapshot, records) match
+          case Left(kind) =>
+            IO.raiseError(new RealtimePersistenceRejected(kind))
+          case Right(entities) =>
+            val write = TypedSnapshotWrite(
+              records.mode,
+              records.completeness,
+              records.hasDiagnostics,
+              entities,
+              records.removals.map(stableEntityKey)
+            )
+            processTypedEvent(snapshot, identity, Some(write))
+
+  def processServiceAlertEvent(
+      snapshot: FeedSnapshot[ServiceAlert],
+      identity: RealtimeEventIdentity
+  ): IO[RealtimeProcessingOutcome] =
+    validateTypedSnapshot(snapshot, TransitCapability.ServiceAlerts) match
+      case Left(kind)  => IO.raiseError(new RealtimePersistenceRejected(kind))
+      case Right(None) =>
+        processTypedEvent(snapshot, identity, None)
+      case Right(Some(records)) =>
+        prepareServiceAlertEntities(snapshot, records) match
+          case Left(kind) =>
+            IO.raiseError(new RealtimePersistenceRejected(kind))
+          case Right(entities) =>
+            val write = TypedSnapshotWrite(
+              records.mode,
+              records.completeness,
+              records.hasDiagnostics,
+              entities,
+              records.removals.map(stableEntityKey)
+            )
+            processTypedEvent(snapshot, identity, Some(write))
+
+  def readTypedCurrentState(
+      scope: FeedSnapshotScope,
+      maximumRows: Int = 100
+  ): IO[Vector[RealtimeTypedCurrentState]] =
+    readTypedCurrentStatePage(scope, None, maximumRows)
+
+  def readTypedCurrentStatePage(
+      scope: FeedSnapshotScope,
+      afterEntityKey: Option[String],
+      maximumRows: Int = 100
+  ): IO[Vector[RealtimeTypedCurrentState]] =
+    val supported = scope != null && (scope.capability match
+      case TransitCapability.TripUpdates | TransitCapability.ServiceAlerts =>
+        true
+      case _ => false)
+    if !supported || afterEntityKey == null || afterEntityKey.exists(value =>
+        value == null || value.length > 1024
+      ) || maximumRows <= 0 || maximumRows > 1000
+    then
+      IO.raiseError(
+        new IllegalArgumentException("typed realtime read is invalid")
+      )
+    else
+      transactions.transaction { connection =>
+        val scopeId = lockAndAdmitSnapshotScope(connection, scope, None)
+        val afterKeyCondition = afterEntityKey.fold("")(_ =>
+          "AND entity_key COLLATE \"C\" > ? COLLATE \"C\""
+        )
+        query(
+          connection,
+          s"""SELECT entity_key, capability, payload::text,
+            |       source_observed_at, source_published_at, source_received_at,
+            |       source_quality, current_revision, expires_at
+            |FROM toolycity.realtime_typed_entity_state
+            |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+            |  AND feed_scope_id = ? AND capability = ? AND is_active
+            |  AND expires_at > clock_timestamp()
+            |  $afterKeyCondition
+            |ORDER BY entity_key COLLATE "C" LIMIT ?""".stripMargin
+        ) { statement =>
+          statement.setString(1, scope.datasetId.providerId.value)
+          statement.setString(2, scope.datasetId.value)
+          statement.setString(3, scope.feedId.value)
+          statement.setLong(4, scopeId)
+          statement.setString(5, capabilityCode(scope.capability))
+          val limitIndex = afterEntityKey.fold(6) { afterKey =>
+            statement.setString(6, afterKey)
+            7
+          }
+          statement.setInt(limitIndex, maximumRows)
+        } { result =>
+          RealtimeTypedCurrentState(
+            result.getString(1),
+            scope.capability,
+            result.getString(3),
+            Option(result.getTimestamp(4)).map(_.toInstant),
+            Option(result.getTimestamp(5)).map(_.toInstant),
+            result.getTimestamp(6).toInstant,
+            result.getString(7),
+            result.getLong(8),
+            result.getTimestamp(9).toInstant
+          )
+        }
+      }
+
+  def readRealtimeProjectionBatch(
+      maximumRows: Int = 64
+  ): IO[Vector[RealtimeProjectionWork]] =
+    if maximumRows <= 0 || maximumRows > 256 then
+      IO.raiseError(
+        new IllegalArgumentException("projection batch limit is invalid")
+      )
+    else
+      transactions.transaction { connection =>
+        val vehicles = query(
+          connection,
+          """SELECT intent.provider_id, intent.namespace_kind,
+            |       intent.namespace_value, intent.vehicle_id,
+            |       state.projection_revision, intent.projection_revision,
+            |       jsonb_build_object(
+            |         'providerId', state.provider_id,
+            |         'datasetId', state.position_dataset_id,
+            |         'namespaceKind', state.namespace_kind,
+            |         'namespace', state.namespace_value,
+            |         'vehicleId', state.vehicle_id,
+            |         'position', jsonb_build_object(
+            |           'longitude', ST_X(state.position),
+            |           'latitude', ST_Y(state.position)
+            |         ),
+            |         'positionObservedAt', state.position_observed_at,
+            |         'positionReceivedAt', state.position_received_at,
+            |         'positionEvidence', state.position_evidence,
+            |         'status', CASE WHEN state.status_observation_id IS NULL THEN NULL
+            |           ELSE jsonb_strip_nulls(jsonb_build_object(
+            |             'observedAt', state.status_observed_at,
+            |             'receivedAt', state.status_received_at,
+            |             'tripInstanceId', state.status_trip_instance_id,
+            |             'stopNamespaceKind', state.status_stop_namespace_kind,
+            |             'stopNamespace', state.status_stop_namespace_value,
+            |             'stopId', state.status_stop_id,
+            |             'stopSequence', state.status_stop_sequence,
+            |             'occupancy', state.status_occupancy,
+            |             'vehicleStopStatus', state.status_vehicle_stop_status
+            |           )) END,
+            |         'revision', state.projection_revision
+            |       )::text,
+            |       intent.requested_at
+            |FROM toolycity.realtime_projection_intent AS intent
+            |JOIN toolycity.realtime_latest_vehicle_state AS state
+            |  USING (provider_id, namespace_kind, namespace_value, vehicle_id)
+|ORDER BY intent.requested_at, intent.provider_id, intent.namespace_value,
+            |         intent.vehicle_id
+            |LIMIT ?""".stripMargin
+        )(_.setInt(1, maximumRows)) { result =>
+          RealtimeProjectionWork(
+            RealtimeProjectionTarget.Vehicle(
+              result.getString(1),
+              result.getString(2),
+              result.getString(3),
+              result.getString(4)
+            ),
+            result.getLong(5),
+            result.getLong(6),
+            Some(result.getString(7)),
+            300L,
+            result.getTimestamp(8).toInstant
+          )
+        }
+        val typed = query(
+          connection,
+          """SELECT intent.provider_id, intent.dataset_id, intent.feed_id,
+                |       intent.feed_scope_id, intent.capability, intent.entity_key,
+                |       state.current_revision, intent.projection_revision,
+                |       CASE WHEN state.is_active
+                |          AND state.expires_at > clock_timestamp()
+                |         THEN jsonb_build_object(
+                |           'providerId', state.provider_id,
+                |           'datasetId', state.dataset_id,
+                |           'feedId', state.feed_id,
+                |           'capability', state.capability,
+                |           'entityKey', state.entity_key,
+                |           'payload', state.payload,
+                |           'sourceObservedAt', state.source_observed_at,
+                |           'sourcePublishedAt', state.source_published_at,
+                |           'sourceReceivedAt', state.source_received_at,
+                |           'sourceQuality', state.source_quality,
+                |           'expiresAt', state.expires_at,
+                |           'revision', state.current_revision
+                |         )::text
+                |         ELSE NULL END,
+                |       CASE WHEN state.is_active
+                |          AND state.expires_at > clock_timestamp()
+                |         THEN GREATEST(1, LEAST(86400,
+                |           CEIL(EXTRACT(EPOCH FROM state.expires_at - clock_timestamp()))::bigint
+                |         )) ELSE 0 END,
+                |       intent.requested_at
+                |FROM toolycity.realtime_typed_projection_intent AS intent
+|JOIN toolycity.realtime_typed_entity_state AS state
+                |  USING (provider_id, dataset_id, feed_id, feed_scope_id, capability, entity_key)
+                |ORDER BY intent.requested_at, intent.provider_id, intent.feed_id,
+                |         intent.capability, intent.entity_key COLLATE "C"
+                |LIMIT ?""".stripMargin
+        )(_.setInt(1, maximumRows)) { result =>
+          RealtimeProjectionWork(
+            RealtimeProjectionTarget.Typed(
+              result.getString(1),
+              result.getString(2),
+              result.getString(3),
+              result.getLong(4),
+              result.getString(5),
+              result.getString(6)
+            ),
+            result.getLong(7),
+            result.getLong(8),
+            Option(result.getString(9)),
+            result.getLong(10),
+            result.getTimestamp(11).toInstant
+          )
+        }
+        (vehicles ++ typed).sortBy(_.requestedAt).take(maximumRows)
+      }
+
+  def acknowledgeRealtimeProjection(
+      work: RealtimeProjectionWork
+  ): IO[Boolean] =
+    acknowledgeRealtimeProjections(Vector(work)).map(_.head)
+
+  def acknowledgeRealtimeProjections(
+      works: Vector[RealtimeProjectionWork]
+  ): IO[Vector[Boolean]] =
+    if works == null || works.size > MaxProjectionAcknowledgements ||
+      works.exists(work =>
+        work == null || work.target == null || work.revision <= 0L ||
+          work.intentRevision <= 0L
+      ) || works.map(_.target).distinct.size != works.size
+    then
+      IO.raiseError(
+        new IllegalArgumentException("projection work batch is invalid")
+      )
+    else if works.isEmpty then IO.pure(Vector.empty)
+    else
+      transactions.transaction(connection =>
+        acknowledgeRealtimeProjections(connection, works)
+      )
+
+  private val MaxProjectionAcknowledgements = 64
+
+  private def acknowledgeRealtimeProjections(
+      connection: Connection,
+      works: Vector[RealtimeProjectionWork]
+  ): Vector[Boolean] =
+    val vehicleWork = works.zipWithIndex.collect { case (work, index) =>
+      work.target match
+        case RealtimeProjectionTarget.Vehicle(
+              providerId,
+              namespaceKind,
+              namespaceValue,
+              vehicleId
+            ) =>
+          Some(
+            (
+              index,
+              providerId,
+              namespaceKind,
+              namespaceValue,
+              vehicleId,
+              work.intentRevision
+            )
+          )
+        case RealtimeProjectionTarget.Typed(_, _, _, _, _, _) => None
+    }.flatten
+    val typedWork = works.zipWithIndex.collect { case (work, index) =>
+      work.target match
+        case RealtimeProjectionTarget.Typed(
+              providerId,
+              datasetId,
+              feedId,
+              scopeId,
+              capability,
+              entityKey
+            ) =>
+          Some(
+            (
+              index,
+              providerId,
+              datasetId,
+              feedId,
+              scopeId,
+              capability,
+              entityKey,
+              work.intentRevision
+            )
+          )
+        case RealtimeProjectionTarget.Vehicle(_, _, _, _) => None
+    }.flatten
+    val vehicleRows =
+      if vehicleWork.isEmpty then
+        "SELECT NULL::integer AS work_index, NULL::text AS provider_id, " +
+          "NULL::text AS namespace_kind, NULL::text AS namespace_value, " +
+          "NULL::text AS vehicle_id, NULL::bigint AS intent_revision " +
+          "WHERE false"
+      else
+        vehicleWork.map(_ => "(?, ?, ?, ?, ?, ?)").mkString("VALUES ", ", ", "")
+    val typedRows =
+      if typedWork.isEmpty then
+        "SELECT NULL::integer AS work_index, NULL::text AS provider_id, " +
+          "NULL::text AS dataset_id, NULL::text AS feed_id, " +
+          "NULL::bigint AS feed_scope_id, NULL::text AS capability, " +
+          "NULL::text AS entity_key, NULL::bigint AS intent_revision " +
+          "WHERE false"
+      else
+        typedWork
+          .map(_ => "(?, ?, ?, ?, ?, ?, ?, ?)")
+          .mkString("VALUES ", ", ", "")
+    val sql =
+      """WITH vehicle_work(work_index, provider_id, namespace_kind, namespace_value,
+        |                    vehicle_id, intent_revision) AS MATERIALIZED (
+        |  """.stripMargin + vehicleRows +
+        """
+        |), typed_work(work_index, provider_id, dataset_id, feed_id, feed_scope_id,
+        |              capability, entity_key, intent_revision) AS MATERIALIZED (
+        |  """.stripMargin + typedRows +
+        """
+        |), deleted_vehicle AS (
+        |  DELETE FROM toolycity.realtime_projection_intent AS intent
+        |  USING vehicle_work AS work
+        |  WHERE intent.provider_id = work.provider_id
+        |    AND intent.namespace_kind = work.namespace_kind
+        |    AND intent.namespace_value = work.namespace_value
+        |    AND intent.vehicle_id = work.vehicle_id
+        |    AND intent.projection_revision = work.intent_revision
+        |  RETURNING work.work_index
+        |), deleted_typed AS (
+        |  DELETE FROM toolycity.realtime_typed_projection_intent AS intent
+        |  USING typed_work AS work
+        |  WHERE intent.provider_id = work.provider_id
+        |    AND intent.dataset_id = work.dataset_id
+        |    AND intent.feed_id = work.feed_id
+        |    AND intent.feed_scope_id = work.feed_scope_id
+        |    AND intent.capability = work.capability
+        |    AND intent.entity_key = work.entity_key
+        |    AND intent.projection_revision = work.intent_revision
+        |  RETURNING work.work_index
+        |)
+        |SELECT work_index FROM deleted_vehicle
+        |UNION ALL
+        |SELECT work_index FROM deleted_typed""".stripMargin
+    val deletedIndexes = query(connection, sql) { statement =>
+      var index = 1
+      vehicleWork.foreach {
+        case (
+              workIndex,
+              providerId,
+              namespaceKind,
+              namespaceValue,
+              vehicleId,
+              revision
+            ) =>
+          statement.setInt(index, workIndex)
+          statement.setString(index + 1, providerId)
+          statement.setString(index + 2, namespaceKind)
+          statement.setString(index + 3, namespaceValue)
+          statement.setString(index + 4, vehicleId)
+          statement.setLong(index + 5, revision)
+          index += 6
+      }
+      typedWork.foreach {
+        case (
+              workIndex,
+              providerId,
+              datasetId,
+              feedId,
+              scopeId,
+              capability,
+              entityKey,
+              revision
+            ) =>
+          statement.setInt(index, workIndex)
+          statement.setString(index + 1, providerId)
+          statement.setString(index + 2, datasetId)
+          statement.setString(index + 3, feedId)
+          statement.setLong(index + 4, scopeId)
+          statement.setString(index + 5, capability)
+          statement.setString(index + 6, entityKey)
+          statement.setLong(index + 7, revision)
+          index += 8
+      }
+    }(_.getInt(1))
+    val deleted = deletedIndexes.toSet
+    works.indices.map(deleted.contains).toVector
+
+  def realtimeProjectionBacklog: IO[RealtimeProjectionBacklog] =
+    transactions.transaction { connection =>
+      query(
+        connection,
+        """SELECT count(*)::bigint, min(requested_at)
+          |FROM (
+          |  SELECT requested_at FROM toolycity.realtime_projection_intent
+          |  UNION ALL
+          |  SELECT requested_at FROM toolycity.realtime_typed_projection_intent
+          |) AS pending""".stripMargin
+      )(_ => ()) { result =>
+        RealtimeProjectionBacklog(
+          result.getLong(1),
+          Option(result.getTimestamp(2)).map(_.toInstant)
+        )
+      }.headOption.getOrElse(RealtimeProjectionBacklog(0L, None))
+    }
+
+  def cleanupExpiredTypedCurrentState(
+      maximumRows: Int = 100
+  ): IO[RealtimeTypedCleanupResult] =
+    if maximumRows <= 0 || maximumRows > 256 then
+      IO.raiseError(
+        new IllegalArgumentException("typed realtime cleanup limit is invalid")
+      )
+    else
+      countExpiredTypedEntities(maximumRows).flatMap { expiredCount =>
+        if expiredCount == 0 then
+          transactions.transaction { connection =>
+            cleanupTypedState(
+              connection,
+              maximumRows,
+              expireLimit = 0,
+              reservation = None
+            )
+          }
+        else
+          val reservedBytes = Math.multiplyExact(expiredCount.toLong, 256L)
+          admission
+            .reserve(
+              java.util.UUID.randomUUID(),
+              expiredCount.toLong,
+              reservedBytes
+            )
+            .use { reservation =>
+              reservation.beforeWrite *> transactions
+                .transaction { connection =>
+                  StorageReservationGate.assertActive(
+                    connection,
+                    reservation.reservationId,
+                    "realtime_history",
+                    reservation.ownerId,
+                    reservation.fenceEpoch
+                  )
+                  cleanupTypedState(
+                    connection,
+                    maximumRows,
+                    expiredCount,
+                    Some(reservation)
+                  )
+                }
+                .flatTap(_ => reservation.commit(0L, 0L))
+            }
+      }
+
+  private def countExpiredTypedEntities(maximumRows: Int): IO[Int] =
+    transactions.transaction { connection =>
+      query(
+        connection,
+        """SELECT count(*)::integer
+          |FROM (
+          |  SELECT 1
+          |  FROM toolycity.realtime_typed_entity_state
+          |  WHERE is_active AND expires_at <= clock_timestamp()
+          |  ORDER BY expires_at, provider_id, dataset_id, feed_id,
+          |           feed_scope_id, capability, entity_key COLLATE "C"
+          |  LIMIT ?
+          |) AS expired""".stripMargin
+      )(_.setInt(1, maximumRows))(_.getInt(1)).headOption.getOrElse(0)
+    }
+
+  private def cleanupTypedState(
+      connection: Connection,
+      maximumRows: Int,
+      expireLimit: Int,
+      reservation: Option[RealtimeStorageReservation]
+  ): RealtimeTypedCleanupResult =
+    val scopes = typedCleanupScopes(connection, maximumRows, expireLimit > 0)
+    var remaining = maximumRows
+    var remainingExpirations = expireLimit
+    var expiredEntities = 0
+    var deletedTombstones = 0
+    var deletedBytes = 0L
+    scopes.foreach { scope =>
+      val expired =
+        if remaining > 0 && remainingExpirations > 0 then
+          expiredTypedEntities(
+            connection,
+            scope,
+            Math.min(remaining, remainingExpirations)
+          )
+        else Vector.empty
+      var retainedByteDelta = 0L
+      expired.foreach { entity =>
+        val activeReservation = reservation.getOrElse(
+          throw new IllegalStateException(
+            "typed realtime expiry is missing its storage reservation"
+          )
+        )
+        consumeTypedStateGrowth(connection, activeReservation, 256L)
+        val revision = Math.addExact(entity.revision, 1L)
+        val changed = executeUpdate(
+          connection,
+          """UPDATE toolycity.realtime_typed_entity_state
+            |SET trip_instance_id = NULL, source_quality = 'deleted',
+            |    content_fingerprint = ?, payload = NULL, is_active = false,
+            |    current_revision = ?,
+            |    expires_at = clock_timestamp() + interval '26 hours'
+            |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+            |  AND feed_scope_id = ? AND capability = ? AND entity_key = ?
+            |  AND is_active AND expires_at <= clock_timestamp()""".stripMargin
+        ) { statement =>
+          statement.setString(1, fingerprint(s"deleted:$revision"))
+          statement.setLong(2, revision)
+          statement.setString(3, scope.providerId)
+          statement.setString(4, scope.datasetId)
+          statement.setString(5, scope.feedId)
+          statement.setLong(6, scope.scopeId)
+          statement.setString(7, scope.capability)
+          statement.setString(8, entity.entityKey)
+        }
+        if changed != 1 then
+          throw new IllegalStateException(
+            "typed realtime expiry row changed while locked"
+          )
+        upsertTypedProjectionIntent(
+          connection,
+          scope.providerId,
+          scope.datasetId,
+          scope.feedId,
+          scope.scopeId,
+          scope.capability,
+          entity.entityKey,
+          revision
+        )
+        retainedByteDelta = Math.addExact(
+          retainedByteDelta,
+          256L - entity.retainedBytes
+        )
+      }
+      if expired.nonEmpty then
+        executeUpdate(
+          connection,
+          """UPDATE toolycity.realtime_typed_feed_state
+            |SET retained_bytes = retained_bytes + ?
+            |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+            |  AND feed_scope_id = ? AND capability = ?""".stripMargin
+        ) { statement =>
+          statement.setLong(1, retainedByteDelta)
+          statement.setString(2, scope.providerId)
+          statement.setString(3, scope.datasetId)
+          statement.setString(4, scope.feedId)
+          statement.setLong(5, scope.scopeId)
+          statement.setString(6, scope.capability)
+        }
+      expiredEntities += expired.size
+      remainingExpirations -= expired.size
+      remaining -= expired.size
+
+      if remaining > 0 then
+        val removed = cleanupTypedTombstones(
+          connection,
+          scope.providerId,
+          scope.datasetId,
+          scope.feedId,
+          scope.scopeId,
+          scope.capability,
+          remaining
+        )
+        deletedTombstones += removed._1
+        deletedBytes = Math.addExact(deletedBytes, removed._2)
+        remaining -= removed._1
+    }
+    RealtimeTypedCleanupResult(
+      expiredEntities,
+      deletedTombstones,
+      deletedBytes
+    )
+
+  private def typedCleanupScopes(
+      connection: Connection,
+      maximumScopes: Int,
+      includeExpiredActive: Boolean
+  ): Vector[TypedCleanupScope] =
+    query(
+      connection,
+      """SELECT feed.provider_id, feed.dataset_id, feed.feed_id,
+        |       feed.feed_scope_id, feed.capability
+        |FROM toolycity.realtime_typed_feed_state AS feed
+        |WHERE (
+        |  (? AND EXISTS (
+        |    SELECT 1 FROM toolycity.realtime_typed_entity_state AS entity
+        |    WHERE entity.provider_id = feed.provider_id
+        |      AND entity.dataset_id = feed.dataset_id
+        |      AND entity.feed_id = feed.feed_id
+        |      AND entity.feed_scope_id = feed.feed_scope_id
+        |      AND entity.capability = feed.capability
+        |      AND entity.is_active AND entity.expires_at <= clock_timestamp()
+        |  )) OR EXISTS (
+        |    SELECT 1 FROM toolycity.realtime_typed_entity_state AS entity
+        |    WHERE entity.provider_id = feed.provider_id
+        |      AND entity.dataset_id = feed.dataset_id
+        |      AND entity.feed_id = feed.feed_id
+        |      AND entity.feed_scope_id = feed.feed_scope_id
+        |      AND entity.capability = feed.capability
+        |      AND NOT entity.is_active
+        |      AND entity.expires_at <= clock_timestamp()
+        |      AND NOT EXISTS (
+        |        SELECT 1 FROM toolycity.realtime_typed_projection_intent AS intent
+        |        WHERE intent.provider_id = entity.provider_id
+        |          AND intent.dataset_id = entity.dataset_id
+        |          AND intent.feed_id = entity.feed_id
+        |          AND intent.feed_scope_id = entity.feed_scope_id
+        |          AND intent.capability = entity.capability
+        |          AND intent.entity_key = entity.entity_key
+        |      )
+        |  )
+        |)
+        |ORDER BY feed.provider_id, feed.dataset_id, feed.feed_id,
+        |         feed.feed_scope_id, feed.capability
+        |LIMIT ? FOR UPDATE OF feed SKIP LOCKED""".stripMargin
+    ) { statement =>
+      statement.setBoolean(1, includeExpiredActive)
+      statement.setInt(2, maximumScopes)
+    } { result =>
+      TypedCleanupScope(
+        result.getString(1),
+        result.getString(2),
+        result.getString(3),
+        result.getLong(4),
+        result.getString(5)
+      )
+    }
+
+  private def expiredTypedEntities(
+      connection: Connection,
+      scope: TypedCleanupScope,
+      maximumRows: Int
+  ): Vector[ExpiredTypedEntity] =
+    query(
+      connection,
+      """SELECT entity_key, current_revision,
+        |       octet_length(payload::text)::bigint + 1024
+        |FROM toolycity.realtime_typed_entity_state
+        |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+        |  AND feed_scope_id = ? AND capability = ? AND is_active
+        |  AND expires_at <= clock_timestamp()
+        |ORDER BY expires_at, entity_key COLLATE "C"
+        |LIMIT ? FOR UPDATE SKIP LOCKED""".stripMargin
+    ) { statement =>
+      statement.setString(1, scope.providerId)
+      statement.setString(2, scope.datasetId)
+      statement.setString(3, scope.feedId)
+      statement.setLong(4, scope.scopeId)
+      statement.setString(5, scope.capability)
+      statement.setInt(6, maximumRows)
+    } { result =>
+      ExpiredTypedEntity(
+        result.getString(1),
+        result.getLong(2),
+        result.getLong(3)
+      )
+    }
+
+  private def processTypedEvent[A <: RealtimeCandidate](
+      snapshot: FeedSnapshot[A],
+      identity: RealtimeEventIdentity,
+      typedWrite: Option[TypedSnapshotWrite]
+  ): IO[RealtimeProcessingOutcome] =
+    RealtimeEventIdentityValidation.validate(snapshot, identity) match
+      case None =>
+        IO.raiseError(
+          new IllegalArgumentException("realtime event identity is invalid")
+        )
+      case Some(validated) =>
+        val payloadBytes =
+          typedWrite.toVector.flatMap(_.entities).foldLeft(0L) {
+            case (total, entity) =>
+              Math.addExact(
+                total,
+                entity.payload
+                  .getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                  .length
+                  .toLong +
+                  TypedStateStorageOverheadBytes
+              )
+          }
+        if payloadBytes > 16L * 1024L * 1024L then
+          IO.raiseError(new RealtimePersistenceRejected(SnapshotTooLarge))
+        else
+          val initial = transactions.transaction { connection =>
+            lockAndAuthorizeTypedSnapshot(connection, snapshot, typedWrite)
+            val transport =
+              existingTransportDecision(connection, snapshot, validated)
+            val activeRows =
+              if transport == ExistingRealtimeReceipt.New &&
+                typedWrite.exists(write =>
+                  write.mode == SnapshotUpdateMode.Full &&
+                    write.mayReplaceFeedMembership
+                )
+              then activeTypedEntityCount(connection, snapshot.scope)
+              else 0
+            transport -> activeRows
+          }
+          initial.flatMap {
+            case (ExistingRealtimeReceipt.Durable(outcome), _) =>
+              IO.pure(outcome)
+            case (initialDecision, activeRows) =>
+              val createsCapacity = typedWrite
+                .map(write => write.entities.size + write.removals.size)
+                .getOrElse(0)
+              val needsReplacementCapacity =
+                typedWrite.exists(write =>
+                  write.mode == SnapshotUpdateMode.Full &&
+                    write.mayReplaceFeedMembership
+                )
+              val reserveRows =
+                if initialDecision == ExistingRealtimeReceipt.RecordConflict
+                then 1L
+                else
+                  2L + createsCapacity.toLong +
+                    (if needsReplacementCapacity then activeRows.toLong else 0L)
+              val reserveBytes =
+                if initialDecision == ExistingRealtimeReceipt.RecordConflict
+                then RealtimeReceiptLimits.RowBytes
+                else
+                  2L * RealtimeReceiptLimits.RowBytes +
+                    2L * payloadBytes +
+                    (if needsReplacementCapacity then activeRows.toLong * 256L
+                     else 0L)
+              admission
+                .reservePooled(
+                  reserveRows,
+                  reserveBytes
+                )
+                .use { reservation =>
+                  reservation.beforeWrite *> transactions
+                    .transaction { connection =>
+                      StorageReservationGate.assertActive(
+                        connection,
+                        reservation.reservationId,
+                        "realtime_history",
+                        reservation.ownerId,
+                        reservation.fenceEpoch
+                      )
+                      lockAndAuthorizeTypedSnapshot(
+                        connection,
+                        snapshot,
+                        typedWrite
+                      )
+                      lockReceiptIdentities(connection, snapshot, validated)
+                      existingTransportDecision(
+                        connection,
+                        snapshot,
+                        validated
+                      ) match
+                        case ExistingRealtimeReceipt.Durable(outcome) => outcome
+                        case ExistingRealtimeReceipt.RecordConflict   =>
+                          consumeReceiptGrowth(
+                            connection,
+                            reservation,
+                            rows = 1L,
+                            bytes = RealtimeReceiptLimits.RowBytes
+                          )
+                          insertEventReceipt(
+                            connection,
+                            snapshot,
+                            validated,
+                            "conflict",
+                            terminalReceiptExpiry(connection)
+                          )
+                          RealtimeProcessingOutcome.Conflict
+                        case ExistingRealtimeReceipt.New =>
+                          brokerEvidenceOutcome(
+                            connection,
+                            validated.appendedAt,
+                            RealtimeReceiptLimits.snapshotRetentionSeconds
+                          ) match
+                            case Some(outcome) =>
+                              consumeReceiptGrowth(
+                                connection,
+                                reservation,
+                                rows = 1L,
+                                bytes = RealtimeReceiptLimits.RowBytes
+                              )
+                              insertEventReceipt(
+                                connection,
+                                snapshot,
+                                validated,
+                                outcome,
+                                terminalReceiptExpiry(connection)
+                              )
+                              processingOutcome(outcome)
+                            case None =>
+                              existingLogicalMeasurement(
+                                connection,
+                                snapshot,
+                                validated
+                              ) match
+                                case Some(existingFingerprint)
+                                    if existingFingerprint ==
+                                      validated.canonicalFingerprint =>
+                                  consumeReceiptGrowth(
+                                    connection,
+                                    reservation,
+                                    rows = 1L,
+                                    bytes = RealtimeReceiptLimits.RowBytes
+                                  )
+                                  insertEventReceipt(
+                                    connection,
+                                    snapshot,
+                                    validated,
+                                    "duplicate",
+                                    validated.appendedAt.plusSeconds(
+                                      RealtimeReceiptLimits.snapshotRetentionSeconds
+                                    )
+                                  )
+                                  RealtimeProcessingOutcome.Duplicate
+                                case Some(_) =>
+                                  consumeReceiptGrowth(
+                                    connection,
+                                    reservation,
+                                    rows = 1L,
+                                    bytes = RealtimeReceiptLimits.RowBytes
+                                  )
+                                  insertEventReceipt(
+                                    connection,
+                                    snapshot,
+                                    validated,
+                                    "conflict",
+                                    terminalReceiptExpiry(connection)
+                                  )
+                                  RealtimeProcessingOutcome.Conflict
+                                case None =>
+                                  consumeReceiptGrowth(
+                                    connection,
+                                    reservation,
+                                    rows = 1L,
+                                    bytes = RealtimeReceiptLimits.RowBytes
+                                  )
+                                  insertLogicalMeasurement(
+                                    connection,
+                                    snapshot,
+                                    validated
+                                  )
+                                  val write = typedWrite.fold(
+                                    RealtimeSnapshotWriteResult(0, 0, 0, 0L)
+                                  )(value =>
+                                    writeTypedSnapshot(
+                                      connection,
+                                      snapshot,
+                                      validated,
+                                      value,
+                                      reservation
+                                    )
+                                  )
+                                  val outcome =
+                                    if write.revision < 0L then "stale"
+                                    else "applied"
+                                  consumeReceiptGrowth(
+                                    connection,
+                                    reservation,
+                                    rows = 1L,
+                                    bytes = RealtimeReceiptLimits.RowBytes
+                                  )
+                                  insertEventReceipt(
+                                    connection,
+                                    snapshot,
+                                    validated,
+                                    outcome,
+                                    validated.appendedAt.plusSeconds(
+                                      RealtimeReceiptLimits.snapshotRetentionSeconds
+                                    ),
+                                    capacityRows = 2,
+                                    capacityBytes =
+                                      2L * RealtimeReceiptLimits.RowBytes
+                                  )
+                                  if outcome == "stale" then
+                                    RealtimeProcessingOutcome.Stale
+                                  else
+                                    RealtimeProcessingOutcome.AppliedSnapshot(
+                                      write
+                                    )
+                    }
+                    .flatTap(_ => reservation.commit(0L, 0L))
+                }
+          }
+
+  private def lockAndAuthorizeTypedSnapshot[A <: RealtimeCandidate](
+      connection: Connection,
+      snapshot: FeedSnapshot[A],
+      typedWrite: Option[TypedSnapshotWrite]
+  ): Unit =
+    val updateMode = typedWrite.map(_.mode)
+    lockAndAdmitSnapshotScope(connection, snapshot.scope, updateMode)
+    typedWrite.toVector
+      .flatMap(_.entities)
+      .flatMap(_.identityRequirements)
+      .toVector
+      .distinct
+      .sortBy { requirement =>
+        val (kind, value) = namespace(requirement.namespace)
+        (
+          kind,
+          value,
+          requirement.role.toString.toLowerCase(java.util.Locale.ROOT)
+        )
+      }
+      .foreach(requirement =>
+        lockIdentityAuthorization(connection, snapshot.scope, requirement)
+      )
+
+  private def activeTypedEntityCount(
+      connection: Connection,
+      scope: FeedSnapshotScope
+  ): Int =
+    val scopeId = admittedScopeId(connection, scope, None)
+    query(
+      connection,
+      """SELECT count(*) FROM toolycity.realtime_typed_entity_state
+        |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+        |  AND feed_scope_id = ? AND capability = ? AND is_active""".stripMargin
+    ) { statement =>
+      statement.setString(1, scope.datasetId.providerId.value)
+      statement.setString(2, scope.datasetId.value)
+      statement.setString(3, scope.feedId.value)
+      statement.setLong(4, scopeId)
+      statement.setString(5, capabilityCode(scope.capability))
+    }(_.getInt(1)).headOption.getOrElse(0)
+
+  private def writeTypedSnapshot[A <: RealtimeCandidate](
+      connection: Connection,
+      snapshot: FeedSnapshot[A],
+      identity: ValidatedRealtimeEventIdentity,
+      write: TypedSnapshotWrite,
+      reservation: RealtimeStorageReservation
+  ): RealtimeSnapshotWriteResult =
+    val scopeId = lockAndAdmitSnapshotScope(
+      connection,
+      snapshot.scope,
+      Some(write.mode)
+    )
+    val feedState = lockTypedFeedState(connection, snapshot, scopeId)
+    if !typedGenerationIsNewer(snapshot, feedState) then
+      RealtimeSnapshotWriteResult(write.entities.size, 0, 0, -1L)
+    else
+      val cleaned = cleanupTypedTombstones(
+        connection,
+        snapshot.scope.datasetId.providerId.value,
+        snapshot.scope.datasetId.value,
+        snapshot.scope.feedId.value,
+        scopeId,
+        capabilityCode(snapshot.scope.capability),
+        256
+      )
+      var retainedRows = feedState.retainedRows - cleaned._1
+      var retainedBytes = feedState.retainedBytes - cleaned._2
+      var changedEntities = 0
+      var removedEntities = 0
+      var latestRevision = 0L
+      val upsertKeys = write.entities.iterator.map(_.entityKey).toSet
+      write.entities.foreach { entity =>
+        val tripInstanceId = entity.tripReference.flatMap { reference =>
+          reference.status match
+            case TripReferenceStatus.Resolved(key) =>
+              Some(putTripInstance(connection, key, reference))
+            case TripReferenceStatus.Unresolved(_) |
+                TripReferenceStatus.Ambiguous(_, _) =>
+              None
+        }
+        val previous = typedEntityState(
+          connection,
+          snapshot.scope,
+          scopeId,
+          entity.entityKey
+        )
+        val same = previous.exists { existing =>
+          existing.isActive && existing.fingerprint == entity.fingerprint &&
+          existing.observedAt == entity.observedAt &&
+          existing.quality == entity.quality &&
+          existing.tripInstanceId == tripInstanceId
+        }
+        if !same then
+          val storedBytes =
+            canonicalJsonBytes(connection, entity.payload) +
+              TypedStateStorageOverheadBytes
+          val previousBytes = previous.fold(0L)(_.retainedBytes)
+          val rowDelta = if previous.isEmpty then 1 else 0
+          val nextRows = Math.addExact(retainedRows, rowDelta)
+          val nextBytes =
+            Math.addExact(retainedBytes - previousBytes, storedBytes)
+          if nextRows > 8192 || nextBytes > 16L * 1024L * 1024L then
+            throw new RealtimePersistenceRejected(TypedStateCapacityExceeded)
+          val revision = previous.fold(1L)(state => state.revision + 1L)
+          consumeTypedStateGrowth(
+            connection,
+            reservation,
+            storedBytes
+          )
+          upsertTypedEntity(
+            connection,
+            snapshot,
+            scopeId,
+            entity,
+            tripInstanceId,
+            revision
+          )
+          upsertTypedProjectionIntent(
+            connection,
+            snapshot.scope,
+            scopeId,
+            entity.entityKey,
+            revision
+          )
+          retainedRows = nextRows
+          retainedBytes = nextBytes
+          changedEntities += 1
+          latestRevision = Math.max(latestRevision, revision)
+      }
+
+      val removals =
+        if write.mode == SnapshotUpdateMode.Delta && write.mayReplaceFeedMembership
+        then write.removals
+        else Vector.empty
+      val omitted =
+        if write.mode == SnapshotUpdateMode.Full && write.mayReplaceFeedMembership
+        then
+          activeTypedEntityKeys(connection, snapshot.scope, scopeId)
+            .filterNot(upsertKeys.contains)
+        else Vector.empty
+      (removals ++ omitted).distinct.foreach { entityKey =>
+        markTypedEntityDeleted(
+          connection,
+          snapshot,
+          scopeId,
+          entityKey,
+          reservation
+        ) match
+          case Some((revision, bytesDelta)) =>
+            retainedBytes = Math.addExact(retainedBytes, bytesDelta)
+            changedEntities += 1
+            removedEntities += 1
+            latestRevision = Math.max(latestRevision, revision)
+          case None => ()
+      }
+
+      execute(
+        connection,
+        """UPDATE toolycity.realtime_typed_feed_state
+          |SET last_snapshot_received_at = ?, last_snapshot_published_at = ?,
+          |    last_generation_id = ?, last_update_mode = ?,
+          |    last_completeness = ?, retained_rows = ?, retained_bytes = ?
+          |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+          |  AND feed_scope_id = ? AND capability = ?""".stripMargin
+      ) { statement =>
+        statement.setTimestamp(1, Timestamp.from(snapshot.receivedAt))
+        setOptionalTimestamp(statement, 2, snapshot.publishedAt)
+        statement.setString(3, identity.logicalMeasurementId)
+        statement.setString(4, snapshotModeCode(write.mode))
+        statement.setString(5, completenessCode(write.completeness))
+        statement.setInt(6, retainedRows)
+        statement.setLong(7, retainedBytes)
+        statement.setString(8, snapshot.scope.datasetId.providerId.value)
+        statement.setString(9, snapshot.scope.datasetId.value)
+        statement.setString(10, snapshot.scope.feedId.value)
+        statement.setLong(11, scopeId)
+        statement.setString(12, capabilityCode(snapshot.scope.capability))
+      }
+      RealtimeSnapshotWriteResult(
+        write.entities.size,
+        changedEntities,
+        removedEntities,
+        latestRevision
+      )
+
+  private def lockTypedFeedState[A <: RealtimeCandidate](
+      connection: Connection,
+      snapshot: FeedSnapshot[A],
+      scopeId: Long
+  ): TypedFeedState =
+    val (kind, namespaceValue) = namespace(snapshot.scope.identityNamespace)
+    execute(
+      connection,
+      """INSERT INTO toolycity.realtime_typed_feed_state
+        |  (provider_id, dataset_id, feed_id, feed_scope_id,
+        |   scope_namespace_kind, scope_namespace_value, capability,
+        |   last_snapshot_received_at, last_generation_id, last_update_mode,
+        |   last_completeness)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, TIMESTAMPTZ 'epoch', ?, 'delta', 'partial')
+        |ON CONFLICT DO NOTHING""".stripMargin
+    ) { statement =>
+      statement.setString(1, snapshot.scope.datasetId.providerId.value)
+      statement.setString(2, snapshot.scope.datasetId.value)
+      statement.setString(3, snapshot.scope.feedId.value)
+      statement.setLong(4, scopeId)
+      statement.setString(5, kind)
+      statement.setString(6, namespaceValue)
+      statement.setString(7, capabilityCode(snapshot.scope.capability))
+      statement.setString(8, "0" * 64)
+    }
+    query(
+      connection,
+      """SELECT last_snapshot_received_at, last_snapshot_published_at,
+        |       retained_rows, retained_bytes
+        |FROM toolycity.realtime_typed_feed_state
+        |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+        |  AND feed_scope_id = ? AND capability = ? FOR UPDATE""".stripMargin
+    ) { statement =>
+      statement.setString(1, snapshot.scope.datasetId.providerId.value)
+      statement.setString(2, snapshot.scope.datasetId.value)
+      statement.setString(3, snapshot.scope.feedId.value)
+      statement.setLong(4, scopeId)
+      statement.setString(5, capabilityCode(snapshot.scope.capability))
+    } { result =>
+      TypedFeedState(
+        result.getTimestamp(1).toInstant,
+        Option(result.getTimestamp(2)).map(_.toInstant),
+        result.getInt(3),
+        result.getLong(4)
+      )
+    }.headOption.getOrElse(
+      throw new IllegalStateException(
+        "typed realtime feed state is unavailable"
+      )
+    )
+
+  private def typedGenerationIsNewer[A <: RealtimeCandidate](
+      snapshot: FeedSnapshot[A],
+      state: TypedFeedState
+  ): Boolean =
+    if state.lastReceivedAt == Instant.EPOCH then true
+    else
+      (snapshot.publishedAt, state.lastPublishedAt) match
+        case (Some(incoming), Some(previous)) =>
+          incoming.isAfter(previous) && snapshot.receivedAt.isAfter(
+            state.lastReceivedAt
+          )
+        case (None, None) => snapshot.receivedAt.isAfter(state.lastReceivedAt)
+        case _            => false
+
+  private def typedEntityState(
+      connection: Connection,
+      scope: FeedSnapshotScope,
+      scopeId: Long,
+      entityKey: String
+  ): Option[TypedEntityState] =
+    query(
+      connection,
+      """SELECT current_revision, is_active, content_fingerprint,
+        |       source_observed_at, source_quality, trip_instance_id,
+        |       CASE WHEN payload IS NULL THEN 256 ELSE octet_length(payload::text) + 1024 END
+        |FROM toolycity.realtime_typed_entity_state
+        |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+        |  AND feed_scope_id = ? AND capability = ? AND entity_key = ? FOR UPDATE""".stripMargin
+    ) { statement =>
+      statement.setString(1, scope.datasetId.providerId.value)
+      statement.setString(2, scope.datasetId.value)
+      statement.setString(3, scope.feedId.value)
+      statement.setLong(4, scopeId)
+      statement.setString(5, capabilityCode(scope.capability))
+      statement.setString(6, entityKey)
+    } { result =>
+      val tripInstance = result.getLong(6)
+      val tripInstanceOption = Option.when(!result.wasNull())(tripInstance)
+      TypedEntityState(
+        result.getLong(1),
+        result.getBoolean(2),
+        result.getString(3),
+        Option(result.getTimestamp(4)).map(_.toInstant),
+        result.getString(5),
+        tripInstanceOption,
+        result.getLong(7)
+      )
+    }.headOption
+
+  private def canonicalJsonBytes(connection: Connection, value: String): Long =
+    query(connection, "SELECT octet_length(?::jsonb::text)::bigint")(
+      _.setString(1, value)
+    )(_.getLong(1)).headOption.getOrElse(
+      throw new IllegalStateException("typed realtime payload is unavailable")
+    )
+
+  private def consumeTypedStateGrowth(
+      connection: Connection,
+      reservation: RealtimeStorageReservation,
+      bytes: Long
+  ): Unit =
+    StorageReservationGate.consume(
+      connection,
+      reservation.reservationId,
+      "realtime_history",
+      reservation.ownerId,
+      reservation.fenceEpoch,
+      rows = 1L,
+      bytes = bytes,
+      phase = "realtime"
+    )
+
+  private def upsertTypedEntity(
+      connection: Connection,
+      snapshot: FeedSnapshot[?],
+      scopeId: Long,
+      entity: TypedEntityWrite,
+      tripInstanceId: Option[Long],
+      revision: Long
+  ): Unit =
+    val (entityKind, entityNamespaceValue) = namespace(entity.sourceNamespace)
+    val sourceTrip = entity.tripReference.map(_.source)
+    val tripNamespace = sourceTrip.map(value => namespace(value.namespace))
+    val relationship = entity.relationship.map(relationshipCode)
+    execute(
+      connection,
+      """INSERT INTO toolycity.realtime_typed_entity_state
+        |  (provider_id, dataset_id, feed_id, feed_scope_id, capability,
+        |   entity_key, source_namespace_kind, source_namespace_value,
+        |   source_entity_id, trip_instance_id, trip_namespace_kind,
+        |   trip_namespace_value, source_trip_id, source_service_date,
+        |   source_start_seconds, source_relationship, source_relationship_code,
+        |   source_observed_at, source_published_at, source_received_at,
+        |   source_quality, content_fingerprint, payload, is_active,
+        |   current_revision, expires_at)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, true, ?, ?)
+        |ON CONFLICT (provider_id, dataset_id, feed_id, feed_scope_id, capability, entity_key)
+        |DO UPDATE SET source_namespace_kind = EXCLUDED.source_namespace_kind,
+        |  source_namespace_value = EXCLUDED.source_namespace_value,
+        |  source_entity_id = EXCLUDED.source_entity_id,
+        |  trip_instance_id = EXCLUDED.trip_instance_id,
+        |  trip_namespace_kind = EXCLUDED.trip_namespace_kind,
+        |  trip_namespace_value = EXCLUDED.trip_namespace_value,
+        |  source_trip_id = EXCLUDED.source_trip_id,
+        |  source_service_date = EXCLUDED.source_service_date,
+        |  source_start_seconds = EXCLUDED.source_start_seconds,
+        |  source_relationship = EXCLUDED.source_relationship,
+        |  source_relationship_code = EXCLUDED.source_relationship_code,
+        |  source_observed_at = EXCLUDED.source_observed_at,
+        |  source_published_at = EXCLUDED.source_published_at,
+        |  source_received_at = EXCLUDED.source_received_at,
+        |  source_quality = EXCLUDED.source_quality,
+        |  content_fingerprint = EXCLUDED.content_fingerprint,
+        |  payload = EXCLUDED.payload, is_active = true,
+        |  current_revision = EXCLUDED.current_revision,
+        |  expires_at = EXCLUDED.expires_at""".stripMargin
+    ) { statement =>
+      statement.setString(1, snapshot.scope.datasetId.providerId.value)
+      statement.setString(2, snapshot.scope.datasetId.value)
+      statement.setString(3, snapshot.scope.feedId.value)
+      statement.setLong(4, scopeId)
+      statement.setString(5, capabilityCode(snapshot.scope.capability))
+      statement.setString(6, entity.entityKey)
+      statement.setString(7, entityKind)
+      statement.setString(8, entityNamespaceValue)
+      statement.setString(9, entity.sourceEntityId)
+      setOptionalLong(statement, 10, tripInstanceId)
+      statement.setString(11, tripNamespace.map(_._1).orNull)
+      statement.setString(12, tripNamespace.map(_._2).orNull)
+      statement.setString(13, sourceTrip.flatMap(_.tripId.map(_.value)).orNull)
+      statement.setObject(
+        14,
+        sourceTrip.flatMap(_.serviceDate.map(_.value)).orNull
+      )
+      setOptionalLong(
+        statement,
+        15,
+        sourceTrip.flatMap(_.startTime.map(_.seconds))
+      )
+      statement.setString(16, relationship.map(_._1).orNull)
+      statement.setString(17, relationship.flatMap(_._2).orNull)
+      setOptionalTimestamp(statement, 18, entity.observedAt)
+      setOptionalTimestamp(statement, 19, snapshot.publishedAt)
+      statement.setTimestamp(20, Timestamp.from(snapshot.receivedAt))
+      statement.setString(21, entity.quality)
+      statement.setString(22, entity.fingerprint)
+      statement.setString(23, entity.payload)
+      statement.setLong(24, revision)
+      statement.setTimestamp(25, Timestamp.from(entity.expiresAt))
+    }
+
+  private def upsertTypedProjectionIntent(
+      connection: Connection,
+      scope: FeedSnapshotScope,
+      scopeId: Long,
+      entityKey: String,
+      revision: Long
+  ): Unit =
+    upsertTypedProjectionIntent(
+      connection,
+      scope.datasetId.providerId.value,
+      scope.datasetId.value,
+      scope.feedId.value,
+      scopeId,
+      capabilityCode(scope.capability),
+      entityKey,
+      revision
+    )
+
+  private def upsertTypedProjectionIntent(
+      connection: Connection,
+      providerId: String,
+      datasetId: String,
+      feedId: String,
+      scopeId: Long,
+      capability: String,
+      entityKey: String,
+      revision: Long
+  ): Unit =
+    execute(
+      connection,
+      """INSERT INTO toolycity.realtime_typed_projection_intent
+        |  (provider_id, dataset_id, feed_id, feed_scope_id, capability,
+        |   entity_key, projection_revision)
+        |VALUES (?, ?, ?, ?, ?, ?, ?)
+        |ON CONFLICT (provider_id, dataset_id, feed_id, feed_scope_id, capability, entity_key)
+        |DO UPDATE SET projection_revision = EXCLUDED.projection_revision,
+        |  requested_at = clock_timestamp()
+        |WHERE toolycity.realtime_typed_projection_intent.projection_revision <
+        |      EXCLUDED.projection_revision""".stripMargin
+    ) { statement =>
+      statement.setString(1, providerId)
+      statement.setString(2, datasetId)
+      statement.setString(3, feedId)
+      statement.setLong(4, scopeId)
+      statement.setString(5, capability)
+      statement.setString(6, entityKey)
+      statement.setLong(7, revision)
+    }
+
+  private def activeTypedEntityKeys(
+      connection: Connection,
+      scope: FeedSnapshotScope,
+      scopeId: Long
+  ): Vector[String] =
+    query(
+      connection,
+      """SELECT entity_key FROM toolycity.realtime_typed_entity_state
+        |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+        |  AND feed_scope_id = ? AND capability = ? AND is_active
+        |ORDER BY entity_key COLLATE "C" LIMIT 8193""".stripMargin
+    ) { statement =>
+      statement.setString(1, scope.datasetId.providerId.value)
+      statement.setString(2, scope.datasetId.value)
+      statement.setString(3, scope.feedId.value)
+      statement.setLong(4, scopeId)
+      statement.setString(5, capabilityCode(scope.capability))
+    }(_.getString(1))
+
+  private def markTypedEntityDeleted(
+      connection: Connection,
+      snapshot: FeedSnapshot[?],
+      scopeId: Long,
+      entityKey: String,
+      reservation: RealtimeStorageReservation
+  ): Option[(Long, Long)] =
+    typedEntityState(connection, snapshot.scope, scopeId, entityKey) match
+      case Some(existing) if existing.isActive =>
+        val revision = existing.revision + 1L
+        val tombstoneBytes = 256L
+        val previousBytes = existing.retainedBytes
+        consumeTypedStateGrowth(connection, reservation, tombstoneBytes)
+        execute(
+          connection,
+          """UPDATE toolycity.realtime_typed_entity_state
+            |SET trip_instance_id = NULL, source_quality = 'deleted',
+            |    content_fingerprint = ?, payload = NULL, is_active = false,
+            |    current_revision = ?, source_published_at = ?,
+            |    source_received_at = ?, expires_at = ?
+            |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+            |  AND feed_scope_id = ? AND capability = ? AND entity_key = ?""".stripMargin
+        ) { statement =>
+          statement.setString(1, fingerprint(s"deleted:$revision"))
+          statement.setLong(2, revision)
+          setOptionalTimestamp(statement, 3, snapshot.publishedAt)
+          statement.setTimestamp(4, Timestamp.from(snapshot.receivedAt))
+          statement.setTimestamp(
+            5,
+            Timestamp.from(
+              snapshot.receivedAt.plusSeconds(
+                RealtimeReceiptLimits.snapshotRetentionSeconds
+              )
+            )
+          )
+          statement.setString(6, snapshot.scope.datasetId.providerId.value)
+          statement.setString(7, snapshot.scope.datasetId.value)
+          statement.setString(8, snapshot.scope.feedId.value)
+          statement.setLong(9, scopeId)
+          statement.setString(10, capabilityCode(snapshot.scope.capability))
+          statement.setString(11, entityKey)
+        }
+        upsertTypedProjectionIntent(
+          connection,
+          snapshot.scope,
+          scopeId,
+          entityKey,
+          revision
+        )
+        Some((revision, tombstoneBytes - previousBytes))
+      case _ => None
+
+  private def cleanupTypedTombstones(
+      connection: Connection,
+      providerId: String,
+      datasetId: String,
+      feedId: String,
+      scopeId: Long,
+      capability: String,
+      maximumRows: Int
+  ): (Int, Long) =
+    val removed = query(
+      connection,
+      """WITH expired AS (
+        |  SELECT state.entity_key,
+        |         CASE WHEN state.payload IS NULL THEN 256
+        |              ELSE octet_length(state.payload::text) + 1024 END AS bytes
+        |  FROM toolycity.realtime_typed_entity_state AS state
+        |  WHERE state.provider_id = ? AND state.dataset_id = ?
+        |    AND state.feed_id = ? AND state.feed_scope_id = ?
+        |    AND state.capability = ? AND NOT state.is_active
+        |    AND state.expires_at <= clock_timestamp()
+        |    AND NOT EXISTS (
+        |      SELECT 1 FROM toolycity.realtime_typed_projection_intent AS intent
+        |      WHERE intent.provider_id = state.provider_id
+        |        AND intent.dataset_id = state.dataset_id
+        |        AND intent.feed_id = state.feed_id
+        |        AND intent.feed_scope_id = state.feed_scope_id
+        |        AND intent.capability = state.capability
+        |        AND intent.entity_key = state.entity_key
+        |    )
+        |  ORDER BY state.expires_at, state.entity_key COLLATE "C"
+        |  FOR UPDATE SKIP LOCKED LIMIT ?
+        |), deleted AS (
+        |  DELETE FROM toolycity.realtime_typed_entity_state AS state
+        |  USING expired
+        |  WHERE state.provider_id = ? AND state.dataset_id = ?
+        |    AND state.feed_id = ? AND state.feed_scope_id = ?
+        |    AND state.capability = ? AND state.entity_key = expired.entity_key
+        |  RETURNING expired.bytes
+        |)
+        |SELECT count(*)::integer, COALESCE(sum(bytes), 0)::bigint FROM deleted""".stripMargin
+    ) { statement =>
+      statement.setString(1, providerId)
+      statement.setString(2, datasetId)
+      statement.setString(3, feedId)
+      statement.setLong(4, scopeId)
+      statement.setString(5, capability)
+      statement.setInt(6, maximumRows)
+      statement.setString(7, providerId)
+      statement.setString(8, datasetId)
+      statement.setString(9, feedId)
+      statement.setLong(10, scopeId)
+      statement.setString(11, capability)
+    } { result => (result.getInt(1), result.getLong(2)) }.headOption
+      .getOrElse((0, 0L))
+    if removed._1 > 0 then
+      execute(
+        connection,
+        """UPDATE toolycity.realtime_typed_feed_state
+          |SET retained_rows = retained_rows - ?,
+          |    retained_bytes = retained_bytes - ?
+          |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+          |  AND feed_scope_id = ? AND capability = ?""".stripMargin
+      ) { statement =>
+        statement.setInt(1, removed._1)
+        statement.setLong(2, removed._2)
+        statement.setString(3, providerId)
+        statement.setString(4, datasetId)
+        statement.setString(5, feedId)
+        statement.setLong(6, scopeId)
+        statement.setString(7, capability)
+      }
+    removed
+
+  private def snapshotModeCode(value: SnapshotUpdateMode): String = value match
+    case SnapshotUpdateMode.Full  => "full"
+    case SnapshotUpdateMode.Delta => "delta"
+
+  private def completenessCode(value: SnapshotCompleteness): String =
+    value match
+      case SnapshotCompleteness.Complete => "complete"
+      case SnapshotCompleteness.Partial  => "partial"
+
+  private def validateTypedSnapshot[A <: RealtimeCandidate](
+      snapshot: FeedSnapshot[A],
+      expectedCapability: TransitCapability
+  ): Either[
+    RealtimePersistenceRejectionKind,
+    Option[TypedSnapshotRecords[A]]
+  ] =
+    if snapshot == null || snapshot.scope == null then
+      Left(UnsupportedCapability)
+    else if snapshot.scope.purpose != AdmissionPurpose.Production then
+      Left(ControlledValidation)
+    else if snapshot.scope.capability != expectedCapability then
+      Left(UnsupportedCapability)
+    else
+      snapshot.result match
+        case AdmittedFeedSnapshotResult.Unchanged => Right(None)
+        case records: AdmittedFeedSnapshotResult.Records[A] @unchecked =>
+          if records.scope != snapshot.scope || records.upserts.exists(
+              _.scope != snapshot.scope
+            )
+          then Left(MissingAdmittedScope)
+          else if records.upserts.size > MaxSnapshotRecords ||
+            records.removals.size > MaxSnapshotRecords
+          then Left(SnapshotTooLarge)
+          else if records.upserts.exists(record =>
+              record.value.metadata == null ||
+                record.value.metadata.source == null ||
+                record.value.metadata.source.feedId != snapshot.scope.feedId ||
+                record.value.metadata.source.datasetId != snapshot.scope.datasetId
+            )
+          then Left(MissingAdmittedScope)
+          else
+            Right(
+              Some(
+                TypedSnapshotRecords(
+                  records.mode,
+                  records.completeness,
+                  records.diagnostics.nonEmpty,
+                  records.upserts,
+                  records.removals
+                )
+              )
+            )
+
+  private def prepareTripUpdateEntities(
+      snapshot: FeedSnapshot[TripUpdate],
+      records: TypedSnapshotRecords[TripUpdate]
+  ): Either[RealtimePersistenceRejectionKind, Vector[TypedEntityWrite]] =
+    records.upserts.traverse { record =>
+      val update = record.value
+      val key = record.entityKey match
+        case Some(value) =>
+          Some((snapshot.scope.identityNamespace, value.entityId.value))
+        case None =>
+          update.tripReference.flatMap { reference =>
+            reference.source.tripId.flatMap { tripId =>
+              reference.source.serviceDate.map { serviceDate =>
+                val start =
+                  reference.source.startTime.fold("")(_.seconds.toString)
+                (
+                  reference.source.namespace,
+                  s"trip:${tripId.value}:${serviceDate.value}:$start"
+                )
+              }
+            }
+          }
+      key.toRight(MissingStableEntityKey).flatMap {
+        case (sourceNamespace, id) =>
+          val payload = tripUpdatePayload(update)
+          if payload
+              .getBytes(java.nio.charset.StandardCharsets.UTF_8)
+              .length > 65536
+          then Left(SnapshotTooLarge)
+          else
+            Right(
+              TypedEntityWrite(
+                stableEntityKey(sourceNamespace, id),
+                sourceNamespace,
+                id,
+                update.tripReference,
+                Some(update.relationship),
+                tripUpdateRequirements(update),
+                update.metadata.observedAt,
+                payload,
+                fingerprint(payload),
+                update.tripReference.fold("source_scoped")(_.status match
+                  case TripReferenceStatus.Resolved(_)     => "resolved"
+                  case TripReferenceStatus.Unresolved(_)   => "unresolved"
+                  case TripReferenceStatus.Ambiguous(_, _) => "ambiguous"),
+                snapshot.receivedAt.plusSeconds(30L * 60L)
+              )
+            )
+      }
+    }
+
+  private def prepareServiceAlertEntities(
+      snapshot: FeedSnapshot[ServiceAlert],
+      records: TypedSnapshotRecords[ServiceAlert]
+  ): Either[RealtimePersistenceRejectionKind, Vector[TypedEntityWrite]] =
+    records.upserts.traverse { record =>
+      val alert = record.value
+      val key = record.entityKey match
+        case Some(value) =>
+          Some((snapshot.scope.identityNamespace, value.entityId.value))
+        case None => alert.id.map(id => id.namespace -> id.value)
+      key.toRight(MissingStableEntityKey).flatMap { case (namespace, id) =>
+        val payload = serviceAlertPayload(alert)
+        if payload
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8)
+            .length > 65536
+        then Left(SnapshotTooLarge)
+        else
+          Right(
+            TypedEntityWrite(
+              stableEntityKey(namespace, id),
+              namespace,
+              id,
+              None,
+              None,
+              serviceAlertRequirements(alert),
+              alert.metadata.observedAt,
+              payload,
+              fingerprint(payload),
+              "source_scoped",
+              alertExpiry(alert, snapshot.receivedAt)
+            )
+          )
+      }
+    }
+
+  private def stableEntityKey(namespace: SourceNamespace, id: String): String =
+    val (kind, value) = this.namespace(namespace)
+    s"$kind:${value.length}:$value:${id.length}:$id"
+
+  private def stableEntityKey(entity: FeedEntityKey): String =
+    stableEntityKey(entity.identityNamespace, entity.entityId.value)
+
+  private def tripUpdatePayload(update: TripUpdate): String =
+    val reference = update.tripReference.fold("null")(tripReferenceJson)
+    val vehicle =
+      update.vehicleId.fold("null")(id => jsonSourceId(id.namespace, id.value))
+    val (relationship, relationshipCodeValue) =
+      relationshipCode(update.relationship)
+    val relationshipJson = jsonObject(
+      "kind" -> jsonString(relationship),
+      "sourceCode" -> relationshipCodeValue.fold("null")(jsonString)
+    )
+    val stops = update.stopUpdates.map { stop =>
+      jsonObject(
+        "sequence" -> stop.stop.sequence.fold("null")(value =>
+          value.value.toString
+        ),
+        "stopId" -> stop.stop.stopId.fold("null")(id =>
+          jsonSourceId(id.namespace, id.value)
+        ),
+        "kind" -> jsonString(
+          stop.kind.toString.toLowerCase(java.util.Locale.ROOT)
+        ),
+        "arrival" -> stop.arrival.fold("null")(stopTimeEventJson),
+        "departure" -> stop.departure.fold("null")(stopTimeEventJson)
+      )
+    }
+    jsonObject(
+      "tripReference" -> reference,
+      "vehicleId" -> vehicle,
+      "relationship" -> relationshipJson,
+      "calculatedAt" -> update.calculatedAt.fold("null")(instant =>
+        jsonString(instant.toString)
+      ),
+      "tripDelaySeconds" -> update.tripDelay.fold("null")(_.seconds.toString),
+      "stopUpdates" -> jsonArray(stops)
+    )
+
+  private def tripReferenceJson(reference: TripReference): String =
+    val source = reference.source
+    val (relationship, relationshipCodeValue) = relationshipCode(
+      source.relationship
+    )
+    val status = reference.status match
+      case TripReferenceStatus.Resolved(key) =>
+        jsonObject(
+          "kind" -> jsonString("resolved"),
+          "versionId" -> jsonString(key.trip.scheduleVersionId.value),
+          "tripId" -> jsonString(key.trip.tripId.value),
+          "serviceDate" -> jsonString(key.serviceDate.value.toString),
+          "occurrence" -> (key.occurrence match
+            case TripOccurrence.Scheduled        => jsonString("scheduled")
+            case TripOccurrence.Frequency(start) =>
+              jsonObject(
+                "kind" -> jsonString("frequency"),
+                "startSeconds" -> start.seconds.toString
+              ))
+        )
+      case TripReferenceStatus.Unresolved(reason) =>
+        jsonObject(
+          "kind" -> jsonString("unresolved"),
+          "reason" -> jsonString(tripReasonCode(reason))
+        )
+      case TripReferenceStatus.Ambiguous(reason, candidates) =>
+        jsonObject(
+          "kind" -> jsonString("ambiguous"),
+          "reason" -> jsonString(tripReasonCode(reason)),
+          "candidatesAtLeast" -> candidates.toString
+        )
+    jsonObject(
+      "namespace" -> jsonNamespace(source.namespace),
+      "tripId" -> source.tripId.fold("null")(id =>
+        jsonSourceId(id.namespace, id.value)
+      ),
+      "routeId" -> source.routeId.fold("null")(id =>
+        jsonSourceId(id.namespace, id.value)
+      ),
+      "routeLabel" -> source.routeLabel.fold("null")(value =>
+        jsonString(value.value)
+      ),
+      "serviceDate" -> source.serviceDate.fold("null")(value =>
+        jsonString(value.value.toString)
+      ),
+      "startSeconds" -> source.startTime.fold("null")(_.seconds.toString),
+      "directionId" -> source.directionId.fold("null")(id =>
+        jsonSourceId(id.namespace, id.value)
+      ),
+      "blockOrBrigade" -> source.blockOrBrigade.fold("null")(value =>
+        jsonString(value.value)
+      ),
+      "relationship" -> jsonObject(
+        "kind" -> jsonString(relationship),
+        "sourceCode" -> relationshipCodeValue.fold("null")(jsonString)
+      ),
+      "newOccurrenceTripId" -> source.newOccurrenceTripId.fold("null")(id =>
+        jsonSourceId(id.namespace, id.value)
+      ),
+      "newOccurrenceServiceDate" -> source.newOccurrenceServiceDate.fold(
+        "null"
+      )(value => jsonString(value.value.toString)),
+      "newOccurrenceStartSeconds" -> source.newOccurrenceStartTime.fold("null")(
+        _.seconds.toString
+      ),
+      "resolution" -> status
+    )
+
+  private def stopTimeEventJson(event: StopTimeEvent): String =
+    val prediction = event.prediction.fold("null") {
+      case TimePrediction.Actual(value) =>
+        jsonObject(
+          "kind" -> jsonString("actual"),
+          "at" -> jsonString(value.toString)
+        )
+      case TimePrediction.Estimated(value) =>
+        jsonObject(
+          "kind" -> jsonString("estimated"),
+          "at" -> jsonString(value.toString)
+        )
+      case TimePrediction.DelayFromSchedule(delay, occurrence) =>
+        jsonObject(
+          "kind" -> jsonString("delay_from_schedule"),
+          "delaySeconds" -> delay.seconds.toString,
+          "scheduledAt" -> jsonString(occurrence.scheduledAt.toString),
+          "tripInstance" -> tripInstanceKeyJson(occurrence.tripInstance),
+          "stopSequence" -> occurrence.stopSequence.value.toString,
+          "stopId" -> jsonSourceId(
+            occurrence.stopId.namespace,
+            occurrence.stopId.value
+          ),
+          "eventKind" -> jsonString(
+            occurrence.eventKind.toString.toLowerCase(java.util.Locale.ROOT)
+          ),
+          "scheduleTimezone" -> jsonString(occurrence.scheduleTimezone.getId),
+          "stopIdIsUnique" -> occurrence.stopIdIsUniqueEvidence.toString
+        )
+      case TimePrediction.UnresolvedDelay(delay) =>
+        jsonObject(
+          "kind" -> jsonString("unresolved_delay"),
+          "delaySeconds" -> delay.seconds.toString
+        )
+    }
+    jsonObject(
+      "scheduledAt" -> event.scheduledTime.fold("null")(value =>
+        jsonString(value.toString)
+      ),
+      "prediction" -> prediction,
+      "uncertaintySeconds" -> event.uncertainty.fold("null")(_.seconds.toString)
+    )
+
+  private def tripInstanceKeyJson(key: TripInstanceKey): String =
+    jsonObject(
+      "versionId" -> jsonString(key.trip.scheduleVersionId.value),
+      "tripId" -> jsonString(key.trip.tripId.value),
+      "serviceDate" -> jsonString(key.serviceDate.value.toString),
+      "occurrence" -> (key.occurrence match
+        case TripOccurrence.Scheduled        => jsonString("scheduled")
+        case TripOccurrence.Frequency(start) =>
+          jsonObject(
+            "kind" -> jsonString("frequency"),
+            "startSeconds" -> start.seconds.toString
+          ))
+    )
+
+  private def serviceAlertPayload(alert: ServiceAlert): String =
+    val texts =
+      if alert.headerText.nonEmpty || alert.descriptionText.nonEmpty then
+        alert.headerText.map(text => localizedTextJson("header", text)) ++
+          alert.descriptionText.map(text =>
+            localizedTextJson("description", text)
+          )
+      else alert.text.map(text => localizedTextJson("text", text))
+    jsonObject(
+      "sourceAlertId" -> alert.id.fold("null")(id =>
+        jsonSourceId(id.namespace, id.value)
+      ),
+      "activePeriods" -> jsonArray(
+        alert.activePeriods.map(period =>
+          jsonObject(
+            "start" -> period.start.fold("null")(value =>
+              jsonString(value.toString)
+            ),
+            "end" -> period.end.fold("null")(value =>
+              jsonString(value.toString)
+            )
+          )
+        )
+      ),
+      "text" -> jsonArray(texts),
+      "cause" -> alert.cause.fold("null")(alertCauseJson),
+      "effect" -> alert.effect.fold("null")(alertEffectJson),
+      "selectors" -> alert.selectors.fold("null")(values =>
+        jsonArray(
+          values.map(selector =>
+            jsonArray(selector.targets.map(alertTargetJson))
+          )
+        )
+      )
+    )
+
+  private def localizedTextJson(role: String, text: LocalizedText): String =
+    jsonObject(
+      "role" -> jsonString(role),
+      "language" -> text.language.fold("null")(jsonString),
+      "value" -> jsonString(text.value)
+    )
+
+  private def alertCauseJson(cause: AlertCause): String = cause match
+    case AlertCause.Other(code) =>
+      jsonObject(
+        "kind" -> jsonString("other"),
+        "sourceCode" -> jsonString(code)
+      )
+    case other => jsonString(other.toString.toLowerCase(java.util.Locale.ROOT))
+
+  private def alertEffectJson(effect: AlertEffect): String = effect match
+    case AlertEffect.Other(code) =>
+      jsonObject(
+        "kind" -> jsonString("other"),
+        "sourceCode" -> jsonString(code)
+      )
+    case other => jsonString(other.toString.toLowerCase(java.util.Locale.ROOT))
+
+  private def alertTargetJson(target: AlertTarget): String = target match
+    case AlertTarget.Network(value) =>
+      jsonObject(
+        "kind" -> jsonString("network"),
+        "id" -> jsonString(value.value)
+      )
+    case AlertTarget.Agency(value) =>
+      jsonObject(
+        "kind" -> jsonString("agency"),
+        "id" -> jsonSourceId(value.namespace, value.value)
+      )
+    case AlertTarget.Route(value) =>
+      jsonObject(
+        "kind" -> jsonString("route"),
+        "id" -> jsonSourceId(value.namespace, value.value)
+      )
+    case AlertTarget.Trip(value) =>
+      jsonObject(
+        "kind" -> jsonString("trip"),
+        "reference" -> tripReferenceJson(value)
+      )
+    case AlertTarget.Stop(value) =>
+      jsonObject(
+        "kind" -> jsonString("stop"),
+        "id" -> jsonSourceId(value.namespace, value.value)
+      )
+
+  private def jsonSourceId(namespace: SourceNamespace, value: String): String =
+    jsonObject(
+      "namespace" -> jsonNamespace(namespace),
+      "value" -> jsonString(value)
+    )
+
+  private def jsonNamespace(value: SourceNamespace): String =
+    val (kind, namespaceValue) = namespace(value)
+    jsonObject(
+      "kind" -> jsonString(kind),
+      "value" -> jsonString(namespaceValue)
+    )
+
+  private def jsonObject(fields: (String, String)*): String =
+    fields
+      .map { case (key, value) => s"${jsonString(key)}:$value" }
+      .mkString("{", ",", "}")
+
+  private def jsonArray(values: Vector[String]): String =
+    values.mkString("[", ",", "]")
+
+  private def jsonString(value: String): String =
+    val result = new StringBuilder(value.length + 2)
+    result.append('"')
+    value.foreach {
+      case '"'                          => result.append("\\\"")
+      case '\\'                         => result.append("\\\\")
+      case '\b'                         => result.append("\\b")
+      case '\f'                         => result.append("\\f")
+      case '\n'                         => result.append("\\n")
+      case '\r'                         => result.append("\\r")
+      case '\t'                         => result.append("\\t")
+      case character if character < ' ' =>
+        result.append(f"\\u${character.toInt}%04x")
+      case character => result.append(character)
+    }
+    result.append('"').toString
+
+  private def fingerprint(value: String): String =
+    java.util.HexFormat
+      .of()
+      .formatHex(
+        java.security.MessageDigest
+          .getInstance("SHA-256")
+          .digest(
+            value.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+          )
+      )
+
+  private def alertExpiry(alert: ServiceAlert, receivedAt: Instant): Instant =
+    val ends = alert.activePeriods.flatMap(_.end)
+    if alert.activePeriods.exists(_.end.isEmpty) || ends.isEmpty then
+      receivedAt.plusSeconds(24L * 60L * 60L)
+    else ends.maxBy(_.toEpochMilli)
+
+  def recordTerminalRejection(
+      position: RealtimeBrokerPosition,
+      category: String,
+      payloadDigest: String
+  ): IO[RealtimeTerminalRejectionOutcome] =
+    if position == null || position.topic == null || position.appendedAt == null ||
+      position.partition < 0 || position.partition > 15 || position.offset < 0 ||
+      !Set(
+        "toolycity.vehicle.observed.v1",
+        "toolycity.trip.updated.v1",
+        "toolycity.service.alerts.v1"
+      ).contains(position.topic) || category == null ||
+      !category.matches("[a-z][a-z0-9_]{0,47}") || payloadDigest == null ||
+      !payloadDigest.matches("[0-9a-f]{64}")
+    then
+      IO.raiseError(
+        new IllegalArgumentException("terminal rejection is invalid")
+      )
+    else
+      val capacityShard = Math.floorMod(
+        position.partition * 31 + (position.offset % Int.MaxValue).toInt,
+        RealtimeReceiptLimits.Shards
+      )
+      transactions
+        .transaction(connection =>
+          findTerminalRejection(connection, position, category, payloadDigest)
+        )
+        .flatMap {
+          case Some(true) =>
+            IO.pure(RealtimeTerminalRejectionOutcome.Duplicate)
+          case Some(false) =>
+            IO.raiseError(
+              new IllegalStateException(
+                "Kafka offset was replayed with different rejection evidence"
+              )
+            )
+          case None =>
+            admission
+              .reserve(
+                java.util.UUID.randomUUID(),
+                1L,
+                RealtimeReceiptLimits.RowBytes
+              )
+              .use { reservation =>
+                reservation.beforeWrite *> transactions
+                  .transaction { connection =>
+                    StorageReservationGate.assertActive(
+                      connection,
+                      reservation.reservationId,
+                      "realtime_history",
+                      reservation.ownerId,
+                      reservation.fenceEpoch
+                    )
+                    lockReceiptShard(connection, capacityShard)
+                    findTerminalRejection(
+                      connection,
+                      position,
+                      category,
+                      payloadDigest
+                    ) match
+                      case Some(true) =>
+                        RealtimeTerminalRejectionOutcome.Duplicate
+                      case Some(false) =>
+                        throw new IllegalStateException(
+                          "Kafka offset was replayed with different rejection evidence"
+                        )
+                      case None =>
+                        consumeReceiptGrowth(
+                          connection,
+                          reservation,
+                          rows = 1L,
+                          bytes = RealtimeReceiptLimits.RowBytes
+                        )
+                        addReceiptCapacity(
+                          connection,
+                          capacityShard,
+                          1,
+                          RealtimeReceiptLimits.RowBytes
+                        )
+                        insertTerminalRejection(
+                          connection,
+                          position,
+                          category,
+                          payloadDigest,
+                          capacityShard
+                        )
+                        RealtimeTerminalRejectionOutcome.Recorded
+                  }
+                  .flatTap(_ => reservation.commit(0L, 0L))
+              }
+        }
+
+  def cleanupReceiptShard(
+      shardId: Int,
+      maximumRows: Int = RealtimeReceiptLimits.CleanupBatchRows
+  ): IO[RealtimeReceiptCleanupResult] =
+    if shardId < 0 || shardId >= RealtimeReceiptLimits.Shards ||
+      maximumRows <= 0 || maximumRows > RealtimeReceiptLimits.CleanupBatchRows
+    then
+      IO.raiseError(
+        new IllegalArgumentException(
+          "realtime receipt cleanup limit is invalid"
+        )
+      )
+    else
+      transactions.transaction { connection =>
+        lockReceiptShard(connection, shardId)
+        var remaining = maximumRows
+        var deletedRows = 0
+        var deletedBytes = 0L
+        Vector(
+          "realtime_terminal_rejection",
+          "realtime_event_receipt",
+          "realtime_measurement_identity"
+        ).foreach { table =>
+          if remaining > 0 then
+            val deleted = deleteExpiredReceiptRows(
+              connection,
+              table,
+              shardId,
+              remaining
+            )
+            remaining -= deleted._1
+            deletedRows += deleted._1
+            deletedBytes = Math.addExact(deletedBytes, deleted._2)
+        }
+        if deletedRows > 0 then
+          adjustReceiptCapacity(
+            connection,
+            shardId,
+            -deletedRows,
+            -deletedBytes
+          )
+        RealtimeReceiptCleanupResult(deletedRows, deletedBytes)
+      }
+
+  private def lockAndAuthorizeVehicleSnapshot(
+      connection: Connection,
+      snapshot: FeedSnapshot[VehicleObservation],
+      records: Vector[AdmittedFeedRecord[VehicleObservation]]
+  ): Long =
+    val updateMode = snapshot.result match
+      case rows: AdmittedFeedSnapshotResult.Records[
+            VehicleObservation
+          ] @unchecked =>
+        rows.mode
+      case _ =>
+        throw new RealtimePersistenceRejected(UnsupportedSnapshotMutation)
+    val orderedRequirements = requiredIdentityRoles(records).toVector
+      .sortBy { requirement =>
+        val (kind, value) = namespace(requirement.namespace)
+        (
+          kind,
+          value,
+          requirement.role.toString.toLowerCase(java.util.Locale.ROOT)
+        )
+      }
+    val requirementRows =
+      if orderedRequirements.isEmpty then
+        "SELECT NULL::text AS namespace_kind, NULL::text AS namespace_value, " +
+          "NULL::text AS reference_role, 0 AS lock_order WHERE false"
+      else
+        orderedRequirements.zipWithIndex
+          .map { case (_, index) => "(?, ?, ?, " + index + ")" }
+          .mkString("VALUES ", ", ", "")
+    val sql =
+      """WITH scope AS MATERIALIZED (
+        |  SELECT toolycity.lock_realtime_snapshot_scope(
+        |    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        |  ) AS scope_id,
+        |  ?::text AS provider_id,
+        |  ?::text AS dataset_id,
+        |  ?::text AS feed_id
+        |), requirements(namespace_kind, namespace_value, reference_role, lock_order)
+        |  AS MATERIALIZED (
+        |    """.stripMargin + requirementRows +
+        """
+        |  ), identity_authorizations AS MATERIALIZED (
+        |    SELECT requirement.lock_order,
+        |      toolycity.lock_realtime_identity_authorization(
+        |        scope.provider_id,
+        |        scope.dataset_id,
+        |        scope.feed_id,
+        |        requirement.namespace_kind,
+        |        requirement.namespace_value,
+        |        requirement.reference_role
+        |      ) AS authorized
+        |    FROM scope
+        |    CROSS JOIN requirements AS requirement
+        |    WHERE scope.scope_id IS NOT NULL
+        |    ORDER BY requirement.lock_order
+        |  )
+        |SELECT scope.scope_id,
+        |  COALESCE((
+        |    SELECT bool_and(identity_authorizations.authorized)
+        |    FROM identity_authorizations
+        |  ), true)
+        |FROM scope""".stripMargin
+    val (namespaceKind, namespaceValue) =
+      namespace(snapshot.scope.identityNamespace)
+    val mode = snapshot.scope.mode.map(modeCode)
+    val authorization = query(connection, sql) { statement =>
+      statement.setString(1, snapshot.scope.datasetId.providerId.value)
+      statement.setString(2, snapshot.scope.datasetId.value)
+      statement.setString(3, snapshot.scope.feedId.value)
+      statement.setString(4, namespaceKind)
+      statement.setString(5, namespaceValue)
+      setOptionalString(statement, 6, snapshot.scope.region.map(_.value))
+      setOptionalString(statement, 7, snapshot.scope.network.map(_.value))
+      setOptionalString(statement, 8, mode.map(_._1))
+      setOptionalString(statement, 9, mode.flatMap(_._2))
+      statement.setString(
+        10,
+        updateMode match
+          case SnapshotUpdateMode.Full  => "full"
+          case SnapshotUpdateMode.Delta => "delta"
+      )
+      statement.setString(11, snapshot.scope.datasetId.providerId.value)
+      statement.setString(12, snapshot.scope.datasetId.value)
+      statement.setString(13, snapshot.scope.feedId.value)
+      orderedRequirements.zipWithIndex.foreach { case (requirement, index) =>
+        val (kind, value) = namespace(requirement.namespace)
+        val start = 14 + index * 3
+        statement.setString(start, kind)
+        statement.setString(start + 1, value)
+        statement.setString(
+          start + 2,
+          requirement.role.toString.toLowerCase(java.util.Locale.ROOT)
+        )
+      }
+    } { result =>
+      val scopeId = Option(result.getObject(1)).map(_ => result.getLong(1))
+      scopeId -> result.getBoolean(2)
+    }.headOption.getOrElse(None -> false)
+    authorization match
+      case (Some(scopeId), true) => scopeId
+      case _ => throw new RealtimePersistenceRejected(MissingAdmittedScope)
+
+  private def existingTransportDecision(
+      connection: Connection,
+      snapshot: FeedSnapshot[?],
+      identity: ValidatedRealtimeEventIdentity
+  ): ExistingRealtimeReceipt =
+    val provider = snapshot.scope.datasetId.providerId.value
+    val dataset = snapshot.scope.datasetId.value
+    val feed = snapshot.scope.feedId.value
+    val (namespaceKind, namespaceValue) =
+      namespace(snapshot.scope.identityNamespace)
+    val mode = snapshot.scope.mode.map(modeCode)
+    val scopePredicate =
+      """provider_id = ? AND dataset_id = ? AND feed_id = ?
+        |  AND namespace_kind = ? AND namespace_value = ?
+        |  AND scope_region_id IS NOT DISTINCT FROM ?
+        |  AND scope_network_id IS NOT DISTINCT FROM ?
+        |  AND scope_mode IS NOT DISTINCT FROM ?
+        |  AND scope_mode_source_code IS NOT DISTINCT FROM ?
+        |  AND admission_purpose = 'production'
+        |  AND capability = ? AND event_id = ?""".stripMargin
+    val (accepted, conflictRecorded) = query(
+      connection,
+      s"""WITH accepted AS MATERIALIZED (
+         |  SELECT logical_measurement_id, canonical_fingerprint, outcome
+         |  FROM toolycity.realtime_event_receipt
+         |  WHERE $scopePredicate AND outcome <> 'conflict'
+         |  LIMIT 1
+         |), conflict AS MATERIALIZED (
+         |  SELECT true AS recorded
+         |  FROM toolycity.realtime_event_receipt
+         |  WHERE $scopePredicate AND canonical_fingerprint = ?
+         |    AND outcome = 'conflict'
+         |  LIMIT 1
+         |)
+         |SELECT accepted.logical_measurement_id,
+         |       accepted.canonical_fingerprint,
+         |       accepted.outcome,
+         |       EXISTS (SELECT 1 FROM conflict)
+         |FROM (VALUES (1)) AS singleton(value)
+         |LEFT JOIN accepted ON true""".stripMargin
+    ) { statement =>
+      def bindScope(start: Int): Unit =
+        statement.setString(start, provider)
+        statement.setString(start + 1, dataset)
+        statement.setString(start + 2, feed)
+        statement.setString(start + 3, namespaceKind)
+        statement.setString(start + 4, namespaceValue)
+        statement.setString(
+          start + 5,
+          snapshot.scope.region.map(_.value).orNull
+        )
+        statement.setString(
+          start + 6,
+          snapshot.scope.network.map(_.value).orNull
+        )
+        statement.setString(start + 7, mode.map(_._1).orNull)
+        statement.setString(start + 8, mode.flatMap(_._2).orNull)
+        statement.setString(
+          start + 9,
+          capabilityCode(snapshot.scope.capability)
+        )
+        statement.setString(start + 10, identity.eventId)
+      bindScope(1)
+      bindScope(12)
+      statement.setString(23, identity.canonicalFingerprint)
+    } { result =>
+      val accepted = for
+        logicalId <- Option(result.getString(1))
+        fingerprint <- Option(result.getString(2))
+        outcome <- Option(result.getString(3))
+      yield (logicalId, fingerprint, outcome)
+      accepted -> result.getBoolean(4)
+    }.headOption.getOrElse(None -> false)
+    accepted match
+      case Some((logicalId, fingerprint, outcome))
+          if logicalId == identity.logicalMeasurementId &&
+            fingerprint == identity.canonicalFingerprint =>
+        ExistingRealtimeReceipt.Durable(processingOutcome(outcome))
+      case Some(_) =>
+        if conflictRecorded then
+          ExistingRealtimeReceipt.Durable(
+            RealtimeProcessingOutcome.Conflict
+          )
+        else ExistingRealtimeReceipt.RecordConflict
+      case None =>
+        if conflictRecorded then
+          ExistingRealtimeReceipt.Durable(
+            RealtimeProcessingOutcome.Conflict
+          )
+        else ExistingRealtimeReceipt.New
+
+  private def vehicleEventDecision(
+      connection: Connection,
+      snapshot: FeedSnapshot[?],
+      identity: ValidatedRealtimeEventIdentity,
+      observedAt: Option[Instant]
+  ): VehicleEventDecision =
+    val provider = snapshot.scope.datasetId.providerId.value
+    val dataset = snapshot.scope.datasetId.value
+    val feed = snapshot.scope.feedId.value
+    val (namespaceKind, namespaceValue) =
+      namespace(snapshot.scope.identityNamespace)
+    val mode = snapshot.scope.mode.map(modeCode)
+    val scopePredicate =
+      """provider_id = ? AND dataset_id = ? AND feed_id = ?
+        |  AND namespace_kind = ? AND namespace_value = ?
+        |  AND scope_region_id IS NOT DISTINCT FROM ?
+        |  AND scope_network_id IS NOT DISTINCT FROM ?
+        |  AND scope_mode IS NOT DISTINCT FROM ?
+        |  AND scope_mode_source_code IS NOT DISTINCT FROM ?
+        |  AND admission_purpose = 'production'
+        |  AND capability = ? AND event_id = ?""".stripMargin
+    val (accepted, conflictRecorded, logicalFingerprint, terminalOutcome) =
+      query(
+        connection,
+        s"""WITH accepted AS MATERIALIZED (
+           |  SELECT receipt.logical_measurement_id,
+           |         receipt.canonical_fingerprint, receipt.outcome
+           |  FROM toolycity.realtime_event_receipt AS receipt
+           |  WHERE $scopePredicate
+           |    AND receipt.outcome <> 'conflict'
+           |  LIMIT 1
+           |), conflict AS MATERIALIZED (
+           |  SELECT true AS recorded
+           |  FROM toolycity.realtime_event_receipt AS receipt
+           |  WHERE $scopePredicate
+           |    AND receipt.canonical_fingerprint = ?
+           |    AND receipt.outcome = 'conflict'
+           |  LIMIT 1
+           |), logical AS MATERIALIZED (
+           |  SELECT measurement.canonical_fingerprint
+           |  FROM toolycity.realtime_measurement_identity AS measurement
+           |  WHERE measurement.provider_id = ? AND measurement.dataset_id = ?
+           |    AND measurement.feed_id = ?
+           |    AND measurement.namespace_kind = ?
+           |    AND measurement.namespace_value = ?
+           |    AND measurement.scope_region_id IS NOT DISTINCT FROM ?
+           |    AND measurement.scope_network_id IS NOT DISTINCT FROM ?
+           |    AND measurement.scope_mode IS NOT DISTINCT FROM ?
+           |    AND measurement.scope_mode_source_code IS NOT DISTINCT FROM ?
+           |    AND measurement.admission_purpose = 'production'
+           |    AND measurement.capability = ?
+           |    AND measurement.logical_measurement_id = ?
+           |  LIMIT 1
+           |), evidence AS MATERIALIZED (
+           |  SELECT CASE
+           |    WHEN timestamps.appended_at < timestamps.checked_at - interval '2 hours'
+           |      THEN 'expired_replay'
+           |    WHEN timestamps.appended_at > timestamps.checked_at + interval '5 minutes'
+           |      THEN 'permanently_rejected'
+           |    WHEN timestamps.observed_at IS NULL
+           |      THEN 'permanently_rejected'
+           |    WHEN timestamps.observed_at < timestamps.checked_at - interval '2 hours'
+           |      THEN 'expired_replay'
+           |    WHEN timestamps.observed_at > timestamps.checked_at + interval '5 minutes'
+           |      THEN 'permanently_rejected'
+           |    ELSE NULL
+           |  END AS terminal_outcome
+           |  FROM (
+           |    SELECT clock_timestamp() AS checked_at,
+           |           ?::timestamptz AS appended_at,
+           |           ?::timestamptz AS observed_at
+           |  ) AS timestamps
+           |)
+           |SELECT accepted.logical_measurement_id,
+           |       accepted.canonical_fingerprint,
+           |       accepted.outcome,
+           |       EXISTS (SELECT 1 FROM conflict),
+           |       logical.canonical_fingerprint,
+           |       evidence.terminal_outcome
+           |FROM (VALUES (1)) AS singleton(value)
+           |LEFT JOIN accepted ON true
+           |LEFT JOIN logical ON true
+           |CROSS JOIN evidence""".stripMargin
+      ) { statement =>
+        def bindReceiptScope(start: Int): Unit =
+          statement.setString(start, provider)
+          statement.setString(start + 1, dataset)
+          statement.setString(start + 2, feed)
+          statement.setString(start + 3, namespaceKind)
+          statement.setString(start + 4, namespaceValue)
+          statement.setString(
+            start + 5,
+            snapshot.scope.region.map(_.value).orNull
+          )
+          statement.setString(
+            start + 6,
+            snapshot.scope.network.map(_.value).orNull
+          )
+          statement.setString(start + 7, mode.map(_._1).orNull)
+          statement.setString(start + 8, mode.flatMap(_._2).orNull)
+          statement.setString(
+            start + 9,
+            capabilityCode(snapshot.scope.capability)
+          )
+          statement.setString(start + 10, identity.eventId)
+        bindReceiptScope(1)
+        bindReceiptScope(12)
+        statement.setString(23, identity.canonicalFingerprint)
+        statement.setString(24, provider)
+        statement.setString(25, dataset)
+        statement.setString(26, feed)
+        statement.setString(27, namespaceKind)
+        statement.setString(28, namespaceValue)
+        statement.setString(29, snapshot.scope.region.map(_.value).orNull)
+        statement.setString(30, snapshot.scope.network.map(_.value).orNull)
+        statement.setString(31, mode.map(_._1).orNull)
+        statement.setString(32, mode.flatMap(_._2).orNull)
+        statement.setString(33, capabilityCode(snapshot.scope.capability))
+        statement.setString(34, identity.logicalMeasurementId)
+        statement.setTimestamp(35, Timestamp.from(identity.appendedAt))
+        observedAt match
+          case Some(timestamp) =>
+            statement.setTimestamp(36, Timestamp.from(timestamp))
+          case None =>
+            statement.setNull(36, Types.TIMESTAMP_WITH_TIMEZONE)
+      } { result =>
+        val accepted = for
+          logicalId <- Option(result.getString(1))
+          fingerprint <- Option(result.getString(2))
+          outcome <- Option(result.getString(3))
+        yield (logicalId, fingerprint, outcome)
+        (
+          accepted,
+          result.getBoolean(4),
+          Option(result.getString(5)),
+          Option(result.getString(6))
+        )
+      }.headOption.getOrElse((None, false, None, None))
+    val transport = accepted match
+      case Some((logicalId, fingerprint, outcome))
+          if logicalId == identity.logicalMeasurementId &&
+            fingerprint == identity.canonicalFingerprint =>
+        ExistingRealtimeReceipt.Durable(processingOutcome(outcome))
+      case Some(_) =>
+        if conflictRecorded then
+          ExistingRealtimeReceipt.Durable(RealtimeProcessingOutcome.Conflict)
+        else ExistingRealtimeReceipt.RecordConflict
+      case None =>
+        if conflictRecorded then
+          ExistingRealtimeReceipt.Durable(RealtimeProcessingOutcome.Conflict)
+        else ExistingRealtimeReceipt.New
+    VehicleEventDecision(transport, logicalFingerprint, terminalOutcome)
+
+  private def brokerEvidenceOutcome(
+      connection: Connection,
+      appendedAt: Instant,
+      retentionSeconds: Long = RealtimeReceiptLimits.vehicleRetentionSeconds
+  ): Option[String] =
+    query(
+      connection,
+      """SELECT CASE
+        |WHEN ? < clock_timestamp() - (? * interval '1 second') THEN 'expired_replay'
+        |WHEN ? > clock_timestamp() + interval '5 minutes'
+        |  THEN 'permanently_rejected'
+        |ELSE NULL END""".stripMargin
+    ) { statement =>
+      statement.setTimestamp(1, Timestamp.from(appendedAt))
+      statement.setLong(2, retentionSeconds)
+      statement.setTimestamp(3, Timestamp.from(appendedAt))
+    }(result => Option(result.getString(1))).headOption.flatten
+
+  private def terminalReceiptExpiry(connection: Connection): Instant =
+    query(
+      connection,
+      "SELECT clock_timestamp() + interval '26 hours'"
+    )(_ => ())(_.getTimestamp(1).toInstant).headOption.getOrElse(
+      throw new IllegalStateException("database clock is unavailable")
+    )
+
+  private def existingLogicalMeasurement(
+      connection: Connection,
+      snapshot: FeedSnapshot[?],
+      identity: ValidatedRealtimeEventIdentity
+  ): Option[String] =
+    val (kind, value) = namespace(snapshot.scope.identityNamespace)
+    val mode = snapshot.scope.mode.map(modeCode)
+    query(
+      connection,
+      """SELECT canonical_fingerprint
+        |FROM toolycity.realtime_measurement_identity
+        |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+        |  AND namespace_kind = ? AND namespace_value = ?
+        |  AND scope_region_id IS NOT DISTINCT FROM ?
+        |  AND scope_network_id IS NOT DISTINCT FROM ?
+        |  AND scope_mode IS NOT DISTINCT FROM ?
+        |  AND scope_mode_source_code IS NOT DISTINCT FROM ?
+        |  AND admission_purpose = 'production'
+        |  AND capability = ? AND logical_measurement_id = ?""".stripMargin
+    ) { statement =>
+      statement.setString(1, snapshot.scope.datasetId.providerId.value)
+      statement.setString(2, snapshot.scope.datasetId.value)
+      statement.setString(3, snapshot.scope.feedId.value)
+      statement.setString(4, kind)
+      statement.setString(5, value)
+      statement.setString(6, snapshot.scope.region.map(_.value).orNull)
+      statement.setString(7, snapshot.scope.network.map(_.value).orNull)
+      statement.setString(8, mode.map(_._1).orNull)
+      statement.setString(9, mode.flatMap(_._2).orNull)
+      statement.setString(10, capabilityCode(snapshot.scope.capability))
+      statement.setString(11, identity.logicalMeasurementId)
+    }(_.getString(1)).headOption
+
+  private def insertLogicalMeasurement(
+      connection: Connection,
+      snapshot: FeedSnapshot[?],
+      identity: ValidatedRealtimeEventIdentity
+  ): Unit =
+    val (kind, value) = namespace(snapshot.scope.identityNamespace)
+    val mode = snapshot.scope.mode.map(modeCode)
+    execute(
+      connection,
+      """INSERT INTO toolycity.realtime_measurement_identity
+        |  (provider_id, dataset_id, feed_id, namespace_kind, namespace_value,
+        |   scope_region_id, scope_network_id, scope_mode, scope_mode_source_code,
+        |   admission_purpose, capability, family, logical_measurement_id,
+        |   canonical_fingerprint, first_event_id, expires_at, capacity_shard)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'production', ?, ?, ?, ?, ?, ?, ?)""".stripMargin
+    ) { statement =>
+      statement.setString(1, snapshot.scope.datasetId.providerId.value)
+      statement.setString(2, snapshot.scope.datasetId.value)
+      statement.setString(3, snapshot.scope.feedId.value)
+      statement.setString(4, kind)
+      statement.setString(5, value)
+      statement.setString(6, snapshot.scope.region.map(_.value).orNull)
+      statement.setString(7, snapshot.scope.network.map(_.value).orNull)
+      statement.setString(8, mode.map(_._1).orNull)
+      statement.setString(9, mode.flatMap(_._2).orNull)
+      statement.setString(10, capabilityCode(snapshot.scope.capability))
+      statement.setString(11, eventFamilyCode(snapshot.scope.capability))
+      statement.setString(12, identity.logicalMeasurementId)
+      statement.setString(13, identity.canonicalFingerprint)
+      statement.setString(14, identity.eventId)
+      statement.setTimestamp(
+        15,
+        Timestamp.from(
+          identity.appendedAt.plusSeconds(
+            eventRetentionSeconds(snapshot.scope.capability)
+          )
+        )
+      )
+      statement.setInt(16, identity.capacityShard)
+    }
+
+  private def insertEventReceipt(
+      connection: Connection,
+      snapshot: FeedSnapshot[?],
+      identity: ValidatedRealtimeEventIdentity,
+      outcome: String,
+      expiresAt: Instant,
+      capacityRows: Int = 1,
+      capacityBytes: Long = RealtimeReceiptLimits.RowBytes
+  ): Unit =
+    val (kind, value) = namespace(snapshot.scope.identityNamespace)
+    val mode = snapshot.scope.mode.map(modeCode)
+    val inserted = executeUpdate(
+      connection,
+      """WITH capacity AS (
+        |  UPDATE toolycity.realtime_receipt_budget
+        |  SET retained_rows = retained_rows + ?,
+        |      retained_bytes = retained_bytes + ?
+        |  WHERE shard_id = ? AND retained_rows <= ? - ?
+        |    AND retained_bytes <= ? - ?
+        |  RETURNING shard_id
+        |)
+        |INSERT INTO toolycity.realtime_event_receipt
+        |  (provider_id, dataset_id, feed_id, namespace_kind, namespace_value,
+        |   scope_region_id, scope_network_id, scope_mode, scope_mode_source_code,
+        |   admission_purpose, capability, family, event_id,
+        |   logical_measurement_id, canonical_fingerprint, topic, partition_id,
+        |   offset_value, broker_timestamp, outcome, expires_at, capacity_shard)
+        |SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'production', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        |FROM capacity""".stripMargin
+    ) { statement =>
+      statement.setInt(1, capacityRows)
+      statement.setLong(2, capacityBytes)
+      statement.setInt(3, identity.capacityShard)
+      statement.setInt(4, RealtimeReceiptLimits.RowsPerShard)
+      statement.setInt(5, capacityRows)
+      statement.setLong(6, RealtimeReceiptLimits.BytesPerShard)
+      statement.setLong(7, capacityBytes)
+      statement.setString(8, snapshot.scope.datasetId.providerId.value)
+      statement.setString(9, snapshot.scope.datasetId.value)
+      statement.setString(10, snapshot.scope.feedId.value)
+      statement.setString(11, kind)
+      statement.setString(12, value)
+      statement.setString(13, snapshot.scope.region.map(_.value).orNull)
+      statement.setString(14, snapshot.scope.network.map(_.value).orNull)
+      statement.setString(15, mode.map(_._1).orNull)
+      statement.setString(16, mode.flatMap(_._2).orNull)
+      statement.setString(17, capabilityCode(snapshot.scope.capability))
+      statement.setString(18, eventFamilyCode(snapshot.scope.capability))
+      statement.setString(19, identity.eventId)
+      statement.setString(20, identity.logicalMeasurementId)
+      statement.setString(21, identity.canonicalFingerprint)
+      statement.setString(22, identity.topic)
+      statement.setInt(23, identity.partition)
+      statement.setLong(24, identity.offset)
+      statement.setTimestamp(25, Timestamp.from(identity.appendedAt))
+      statement.setString(26, outcome)
+      statement.setTimestamp(27, Timestamp.from(expiresAt))
+      statement.setInt(28, identity.capacityShard)
+    }
+    if inserted != 1 then throw new RealtimeReceiptCapacityExceeded
+
+  private def processingOutcome(value: String): RealtimeProcessingOutcome =
+    value match
+      case "applied" | "duplicate" | "stale" =>
+        RealtimeProcessingOutcome.Duplicate
+      case "conflict"             => RealtimeProcessingOutcome.Conflict
+      case "expired_replay"       => RealtimeProcessingOutcome.ExpiredReplay
+      case "permanently_rejected" =>
+        RealtimeProcessingOutcome.PermanentlyRejected
+      case _ =>
+        throw new IllegalStateException("stored realtime outcome is invalid")
+
+  private def lockReceiptShard(connection: Connection, shardId: Int): Unit =
+    val found = query(
+      connection,
+      """SELECT shard_id FROM toolycity.realtime_receipt_budget
+        |WHERE shard_id = ? FOR UPDATE""".stripMargin
+    )(_.setInt(1, shardId))(_.getInt(1)).nonEmpty
+    if !found then
+      throw new IllegalStateException("realtime receipt budget is unavailable")
+
+  private def receiptIdentityLockKeys(
+      snapshot: FeedSnapshot[?],
+      identity: ValidatedRealtimeEventIdentity
+  ): (String, String) =
+    val (namespaceKind, namespaceValue) =
+      namespace(snapshot.scope.identityNamespace)
+    val mode = snapshot.scope.mode.map(modeCode)
+    val scopeKey = Vector(
+      Some(snapshot.scope.datasetId.providerId.value),
+      Some(snapshot.scope.datasetId.value),
+      Some(snapshot.scope.feedId.value),
+      Some(namespaceKind),
+      Some(namespaceValue),
+      snapshot.scope.region.map(_.value),
+      snapshot.scope.network.map(_.value),
+      mode.map(_._1),
+      mode.flatMap(_._2),
+      Some(capabilityCode(snapshot.scope.capability))
+    ).map(_.fold("-")(value => s"${value.length}:$value")).mkString("|")
+    s"transport|$scopeKey|${identity.eventId.length}:${identity.eventId}" ->
+      s"logical|$scopeKey|${identity.logicalMeasurementId.length}:${identity.logicalMeasurementId}"
+
+  private def lockReceiptIdentities(
+      connection: Connection,
+      snapshot: FeedSnapshot[?],
+      identity: ValidatedRealtimeEventIdentity
+  ): Unit =
+    val (transportKey, logicalKey) = receiptIdentityLockKeys(snapshot, identity)
+    query(
+      connection,
+      """WITH lock_keys AS MATERIALIZED (
+        |  SELECT hashtextextended(lock_key, 0) AS lock_key
+        |  FROM (VALUES (?::text), (?::text)) AS input_keys(lock_key)
+        |), ordered_lock_keys AS MATERIALIZED (
+        |  SELECT lock_key FROM lock_keys ORDER BY lock_key
+        |)
+        |SELECT pg_advisory_xact_lock(lock_key)
+        |FROM ordered_lock_keys
+        |ORDER BY lock_key""".stripMargin
+    ) { statement =>
+      statement.setString(1, transportKey)
+      statement.setString(2, logicalKey)
+    }(_.getObject(1))
+    ()
+
+  private def addReceiptCapacity(
+      connection: Connection,
+      shardId: Int,
+      rows: Int,
+      bytes: Long
+  ): Unit =
+    val changed = executeUpdate(
+      connection,
+      """UPDATE toolycity.realtime_receipt_budget
+        |SET retained_rows = retained_rows + ?, retained_bytes = retained_bytes + ?
+        |WHERE shard_id = ? AND retained_rows <= ? - ?
+        |  AND retained_bytes <= ? - ?""".stripMargin
+    ) { statement =>
+      statement.setInt(1, rows)
+      statement.setLong(2, bytes)
+      statement.setInt(3, shardId)
+      statement.setInt(4, RealtimeReceiptLimits.RowsPerShard)
+      statement.setInt(5, rows)
+      statement.setLong(6, RealtimeReceiptLimits.BytesPerShard)
+      statement.setLong(7, bytes)
+    }
+    if changed != 1 then throw new RealtimeReceiptCapacityExceeded
+
+  private def adjustReceiptCapacity(
+      connection: Connection,
+      shardId: Int,
+      rows: Int,
+      bytes: Long
+  ): Unit =
+    val changed = executeUpdate(
+      connection,
+      """UPDATE toolycity.realtime_receipt_budget
+        |SET retained_rows = retained_rows + ?, retained_bytes = retained_bytes + ?
+        |WHERE shard_id = ?""".stripMargin
+    ) { statement =>
+      statement.setInt(1, rows)
+      statement.setLong(2, bytes)
+      statement.setInt(3, shardId)
+    }
+    if changed != 1 then
+      throw new IllegalStateException("realtime receipt budget is unavailable")
+
+  private def consumeReceiptGrowth(
+      connection: Connection,
+      reservation: RealtimeStorageReservation,
+      rows: Long,
+      bytes: Long
+  ): Unit =
+    StorageReservationGate.consume(
+      connection,
+      reservation.reservationId,
+      "realtime_history",
+      reservation.ownerId,
+      reservation.fenceEpoch,
+      rows,
+      bytes,
+      "realtime"
+    )
+
+  private def findTerminalRejection(
+      connection: Connection,
+      position: RealtimeBrokerPosition,
+      category: String,
+      payloadDigest: String
+  ): Option[Boolean] =
+    query(
+      connection,
+      """SELECT category, payload_digest
+        |FROM toolycity.realtime_terminal_rejection
+        |WHERE topic = ? AND partition_id = ? AND offset_value = ?""".stripMargin
+    ) { statement =>
+      statement.setString(1, position.topic)
+      statement.setInt(2, position.partition)
+      statement.setLong(3, position.offset)
+    } { result =>
+      result.getString(1) == category && result.getString(2) == payloadDigest
+    }.headOption
+
+  private def insertTerminalRejection(
+      connection: Connection,
+      position: RealtimeBrokerPosition,
+      category: String,
+      payloadDigest: String,
+      capacityShard: Int
+  ): Unit =
+    execute(
+      connection,
+      """INSERT INTO toolycity.realtime_terminal_rejection
+        |  (topic, partition_id, offset_value, category, payload_digest,
+        |   broker_timestamp, expires_at, capacity_shard)
+        |VALUES (?, ?, ?, ?, ?, ?, clock_timestamp() + interval '26 hours', ?)""".stripMargin
+    ) { statement =>
+      statement.setString(1, position.topic)
+      statement.setInt(2, position.partition)
+      statement.setLong(3, position.offset)
+      statement.setString(4, category)
+      statement.setString(5, payloadDigest)
+      position.appendedAt match
+        case Some(timestamp) =>
+          statement.setTimestamp(6, Timestamp.from(timestamp))
+        case None => statement.setNull(6, Types.TIMESTAMP_WITH_TIMEZONE)
+      statement.setInt(7, capacityShard)
+    }
+
+  private def deleteExpiredReceiptRows(
+      connection: Connection,
+      table: String,
+      shardId: Int,
+      maximumRows: Int
+  ): (Int, Long) =
+    val allowedTables = Set(
+      "realtime_terminal_rejection",
+      "realtime_event_receipt",
+      "realtime_measurement_identity"
+    )
+    if !allowedTables.contains(table) then
+      throw new IllegalArgumentException("realtime receipt table is invalid")
+    val deleted = query(
+      connection,
+      s"""WITH expired AS (
+         |  SELECT ctid FROM toolycity.$table
+         |  WHERE capacity_shard = ? AND expires_at <= clock_timestamp()
+         |  ORDER BY expires_at LIMIT ? FOR UPDATE SKIP LOCKED
+         |)
+         |DELETE FROM toolycity.$table AS receipt
+         |USING expired WHERE receipt.ctid = expired.ctid
+         |RETURNING receipt.estimated_bytes""".stripMargin
+    ) { statement =>
+      statement.setInt(1, shardId)
+      statement.setInt(2, maximumRows)
+    }(_.getLong(1))
+    deleted.size -> deleted.foldLeft(0L)(Math.addExact)
 
   def latestPositionsInViewport(
       scope: FeedSnapshotScope,
@@ -301,6 +3318,12 @@ final class RealtimeRepository private (
       scope: FeedSnapshotScope,
       updateMode: Option[SnapshotUpdateMode]
   ): Long =
+    val capability = capabilityCode(scope.capability)
+    val feedKind = scope.capability match
+      case TransitCapability.VehiclePositions => "vehicle_positions"
+      case TransitCapability.TripUpdates      => "trip_updates"
+      case TransitCapability.ServiceAlerts    => "service_alerts"
+      case _ => throw new RealtimePersistenceRejected(UnsupportedCapability)
     val updateSemanticsCondition = updateMode match
       case Some(SnapshotUpdateMode.Full) =>
         "AND feed.update_semantics IN ('full_only', 'full_and_delta')"
@@ -329,13 +3352,13 @@ final class RealtimeRepository private (
         |JOIN toolycity.catalog_feed_capability AS capability
         |  ON capability.provider_id = identity_scope.provider_id
         | AND capability.feed_id = identity_scope.feed_id
-        | AND capability.capability = 'vehicle_positions'
+        | AND capability.capability = '$capability'
         |WHERE identity_scope.provider_id = ? AND identity_scope.feed_id = ?
         |  AND identity_scope.namespace_kind = ? AND identity_scope.namespace_value = ?
         |  AND scope_dataset.dataset_id = ?
         |  AND provider.certification = 'verified'
         |  AND provider.operational_state NOT IN ('unavailable', 'disabled')
-        |  AND feed.feed_kind IN ('vehicle_positions', 'combined_realtime')
+        |  AND feed.feed_kind IN ('$feedKind', 'combined_realtime')
         |  AND feed.source_format IN ('gtfs_realtime', 'json')
         |  $updateSemanticsCondition
         |  AND capability.support = 'supported'
@@ -430,15 +3453,23 @@ final class RealtimeRepository private (
       updateMode: Option[SnapshotUpdateMode]
   ): Long =
     val (kind, namespaceValue) = namespace(scope.identityNamespace)
+    val typedCapability = scope.capability match
+      case TransitCapability.TripUpdates | TransitCapability.ServiceAlerts =>
+        Some(capabilityCode(scope.capability))
+      case _ => None
     val encodedUpdateMode = updateMode.map {
       case SnapshotUpdateMode.Full  => "full"
       case SnapshotUpdateMode.Delta => "delta"
     }
     val scopeId = query(
       connection,
-      """SELECT toolycity.lock_realtime_snapshot_scope(
-        |  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-        |)""".stripMargin
+      if typedCapability.nonEmpty then
+        """SELECT toolycity.lock_realtime_typed_snapshot_scope(
+          |  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          |)""".stripMargin
+      else """SELECT toolycity.lock_realtime_snapshot_scope(
+          |  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          |)""".stripMargin
     ) { statement =>
       statement.setString(1, scope.datasetId.providerId.value)
       statement.setString(2, scope.datasetId.value)
@@ -450,6 +3481,7 @@ final class RealtimeRepository private (
       setOptionalString(statement, 8, scope.mode.map(modeCode(_)._1))
       setOptionalString(statement, 9, scope.mode.flatMap(modeCode(_)._2))
       setOptionalString(statement, 10, encodedUpdateMode)
+      typedCapability.foreach(statement.setString(11, _))
     } { result =>
       Option.when(result.getObject(1) != null)(result.getLong(1))
     }.headOption.flatten
@@ -524,6 +3556,84 @@ final class RealtimeRepository private (
       }
       roles
     }
+
+  private def tripUpdateRequirements(
+      update: TripUpdate
+  ): Set[IdentityRequirement] =
+    val vehicle = update.vehicleId.toVector.map(id =>
+      IdentityRequirement(id.namespace, SourceReferenceRole.Vehicle)
+    )
+    val stops = update.stopUpdates
+      .flatMap(_.stop.stopId)
+      .map(id => IdentityRequirement(id.namespace, SourceReferenceRole.Stop))
+    val scheduledEvidence = update.stopUpdates.flatMap { stop =>
+      Vector(stop.arrival, stop.departure).flatten
+        .flatMap(_.prediction)
+        .collect { case TimePrediction.DelayFromSchedule(_, occurrence) =>
+          Set(
+            IdentityRequirement(
+              SourceNamespace.forDataset(
+                occurrence.tripInstance.trip.datasetId
+              ),
+              SourceReferenceRole.Trip
+            ),
+            IdentityRequirement(
+              occurrence.stopId.namespace,
+              SourceReferenceRole.Stop
+            )
+          )
+        }
+    }.flatten
+    vehicle.toSet ++ stops ++ scheduledEvidence ++
+      update.tripReference.toSet.flatMap(tripReferenceRequirements)
+
+  private def serviceAlertRequirements(
+      alert: ServiceAlert
+  ): Set[IdentityRequirement] =
+    val id = alert.id.toVector.map(value =>
+      IdentityRequirement(value.namespace, SourceReferenceRole.Alert)
+    )
+    val targets = alert.selectors.toVector.flatten.flatMap(_.targets).flatMap {
+      case AlertTarget.Network(_)    => Set.empty[IdentityRequirement]
+      case AlertTarget.Agency(value) =>
+        Set(IdentityRequirement(value.namespace, SourceReferenceRole.Agency))
+      case AlertTarget.Route(value) =>
+        Set(IdentityRequirement(value.namespace, SourceReferenceRole.Route))
+      case AlertTarget.Trip(reference) => tripReferenceRequirements(reference)
+      case AlertTarget.Stop(value)     =>
+        Set(IdentityRequirement(value.namespace, SourceReferenceRole.Stop))
+    }
+    id.toSet ++ targets
+
+  private def tripReferenceRequirements(
+      reference: TripReference
+  ): Set[IdentityRequirement] =
+    val source = reference.source
+    val hints = source.tripId.toVector.map(id =>
+      IdentityRequirement(id.namespace, SourceReferenceRole.Trip)
+    ) ++ source.routeId.toVector.map(id =>
+      IdentityRequirement(id.namespace, SourceReferenceRole.Route)
+    ) ++ source.directionId.toVector.map(id =>
+      IdentityRequirement(id.namespace, SourceReferenceRole.Direction)
+    ) ++ source.newOccurrenceTripId.toVector.map(id =>
+      IdentityRequirement(id.namespace, SourceReferenceRole.Trip)
+    )
+    val resolution = reference.status match
+      case TripReferenceStatus.Resolved(key) =>
+        Set(
+          IdentityRequirement(
+            SourceNamespace.forDataset(key.trip.datasetId),
+            SourceReferenceRole.Trip
+          )
+        )
+      case TripReferenceStatus.Unresolved(_) |
+          TripReferenceStatus.Ambiguous(_, _) =>
+        Set.empty[IdentityRequirement]
+    hints.toSet + IdentityRequirement(
+      source.namespace,
+      SourceReferenceRole.Trip
+    ) ++
+      resolution
 
   private def ensurePartition(
       connection: Connection,
@@ -837,15 +3947,16 @@ final class RealtimeRepository private (
       """INSERT INTO toolycity.realtime_latest_vehicle_state
         |  (provider_id, namespace_kind, namespace_value, vehicle_id, position,
         |   position_observed_at, position_evidence, position_received_at,
-        |   position_observation_id, position_dataset_id)
-        |VALUES (?, ?, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326), ?, ?, ?, ?, ?)
+        |   position_observation_id, position_dataset_id, projection_revision)
+        |VALUES (?, ?, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326), ?, ?, ?, ?, ?, 1)
         |ON CONFLICT (provider_id, namespace_kind, namespace_value, vehicle_id)
         |DO UPDATE SET position = EXCLUDED.position,
         |  position_observed_at = EXCLUDED.position_observed_at,
         |  position_evidence = EXCLUDED.position_evidence,
         |  position_received_at = EXCLUDED.position_received_at,
         |  position_observation_id = EXCLUDED.position_observation_id,
-        |  position_dataset_id = EXCLUDED.position_dataset_id
+        |  position_dataset_id = EXCLUDED.position_dataset_id,
+        |  projection_revision = toolycity.realtime_latest_vehicle_state.projection_revision + 1
         |WHERE EXCLUDED.position_observed_at > toolycity.realtime_latest_vehicle_state.position_observed_at
         |RETURNING true""".stripMargin
     query(connection, sql) { statement =>
@@ -886,7 +3997,8 @@ final class RealtimeRepository private (
         |  status_occupancy = CASE WHEN ? THEN ? ELSE status_occupancy END,
         |  status_occupancy_source_code = CASE WHEN ? THEN ? ELSE status_occupancy_source_code END,
         |  status_vehicle_stop_status = CASE WHEN ? THEN ? ELSE status_vehicle_stop_status END,
-        |  status_vehicle_stop_status_source_code = CASE WHEN ? THEN ? ELSE status_vehicle_stop_status_source_code END
+        |  status_vehicle_stop_status_source_code = CASE WHEN ? THEN ? ELSE status_vehicle_stop_status_source_code END,
+        |  projection_revision = projection_revision + 1
         |WHERE provider_id = ? AND namespace_kind = ? AND namespace_value = ? AND vehicle_id = ?
         |  AND (status_observed_at IS NULL OR status_observed_at < ?)
         |RETURNING true""".stripMargin
@@ -915,6 +4027,38 @@ final class RealtimeRepository private (
       bind.string(vehicle.value)
       bind.instant(observedAt)
     }(_.getBoolean(1)).nonEmpty
+
+  private def persistProjectionIntent(
+      connection: Connection,
+      vehicle: VehicleId
+  ): Unit =
+    val (kind, value) = namespace(vehicle.namespace)
+    val written = query(
+      connection,
+      """INSERT INTO toolycity.realtime_projection_intent
+        |  (provider_id, namespace_kind, namespace_value, vehicle_id,
+        |   projection_revision)
+        |SELECT state.provider_id, state.namespace_kind, state.namespace_value,
+        |       state.vehicle_id, state.projection_revision
+        |FROM toolycity.realtime_latest_vehicle_state AS state
+        |WHERE state.provider_id = ? AND state.namespace_kind = ?
+        |  AND state.namespace_value = ? AND state.vehicle_id = ?
+        |ON CONFLICT (provider_id, namespace_kind, namespace_value, vehicle_id)
+        |DO UPDATE SET projection_revision = EXCLUDED.projection_revision,
+        |  requested_at = clock_timestamp()
+        |WHERE toolycity.realtime_projection_intent.projection_revision <
+        |      EXCLUDED.projection_revision
+        |RETURNING true""".stripMargin
+    ) { statement =>
+      statement.setString(1, vehicle.namespace.providerId.value)
+      statement.setString(2, kind)
+      statement.setString(3, value)
+      statement.setString(4, vehicle.value)
+    }(_.getBoolean(1)).nonEmpty
+    if !written then
+      throw new IllegalStateException(
+        "realtime projection intent was not stored"
+      )
 
   private def payloadFields(value: VehicleObservation): PayloadFields =
     value match
@@ -1074,6 +4218,20 @@ final class RealtimeRepository private (
     case TransitCapability.StopDepartures   => "stop_departures"
     case TransitCapability.VehicleOccupancy => "vehicle_occupancy"
 
+  private def eventFamilyCode(value: TransitCapability): String = value match
+    case TransitCapability.VehiclePositions => "VehicleObserved"
+    case TransitCapability.TripUpdates      => "TripUpdated"
+    case TransitCapability.ServiceAlerts    => "ServiceAlertUpdated"
+    case _ => throw new RealtimePersistenceRejected(UnsupportedCapability)
+
+  private def eventRetentionSeconds(value: TransitCapability): Long =
+    value match
+      case TransitCapability.VehiclePositions =>
+        RealtimeReceiptLimits.vehicleRetentionSeconds
+      case TransitCapability.TripUpdates | TransitCapability.ServiceAlerts =>
+        RealtimeReceiptLimits.snapshotRetentionSeconds
+      case _ => throw new RealtimePersistenceRejected(UnsupportedCapability)
+
   private def modeCode(value: TransportMode): (String, Option[String]) =
     value match
       case TransportMode.Tram        => ("tram", None)
@@ -1169,6 +4327,14 @@ final class RealtimeRepository private (
       ()
     }
 
+  private def executeUpdate(connection: Connection, sql: String)(
+      bind: PreparedStatement => Unit
+  ): Int =
+    Using.resource(connection.prepareStatement(sql)) { statement =>
+      bind(statement)
+      statement.executeUpdate()
+    }
+
   private def query[A](connection: Connection, sql: String)(
       bind: PreparedStatement => Unit
   )(read: ResultSet => A): Vector[A] =
@@ -1198,6 +4364,16 @@ final class RealtimeRepository private (
     value match
       case Some(number) => statement.setLong(index, number)
       case None         => statement.setNull(index, Types.BIGINT)
+
+  private def setOptionalTimestamp(
+      statement: PreparedStatement,
+      index: Int,
+      value: Option[Instant]
+  ): Unit =
+    value match
+      case Some(instant) =>
+        statement.setTimestamp(index, Timestamp.from(instant))
+      case None => statement.setNull(index, Types.TIMESTAMP_WITH_TIMEZONE)
 
   private def valid[A](value: Either[DomainError, A]): A =
     value.fold(

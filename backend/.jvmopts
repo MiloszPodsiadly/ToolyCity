@@ -1,0 +1,3 @@
+-Xms512m
+-Xmx3g
+-XX:+UseG1GC

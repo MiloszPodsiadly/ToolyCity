@@ -201,6 +201,18 @@ final class CatalogRepository private (
       providerMetadata(connection, providerId)
     )
 
+  def reauthorizeRealtimeSnapshot(
+      snapshot: FeedSnapshot[?]
+  ): IO[Either[DomainError, FeedSnapshot[?]]] =
+    if snapshot == null || snapshot.scope == null then
+      IO.pure(Left(InvalidFeedSnapshot("snapshot must be present")))
+    else
+      providerMetadata(snapshot.scope.datasetId.providerId).map {
+        case Some(metadata) => FeedSnapshot.reauthorize(snapshot, metadata)
+        case None           =>
+          Left(RequestNotAdmitted(RequestAdmissionProblem.InvalidScope))
+      }
+
   def providerMetadata(
       connection: Connection,
       providerId: ProviderId

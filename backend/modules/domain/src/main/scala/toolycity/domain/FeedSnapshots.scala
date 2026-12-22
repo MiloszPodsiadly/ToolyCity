@@ -1,5 +1,6 @@
 package toolycity.domain
 
+import cats.syntax.all.*
 import java.time.Instant
 
 enum SnapshotUpdateMode:
@@ -283,6 +284,121 @@ final class FeedSnapshot[A <: RealtimeCandidate] private (
 )
 
 object FeedSnapshot:
+  /** Rebuilds an acquired snapshot against the current provider catalog. */
+  def reauthorize(
+      snapshot: FeedSnapshot[?],
+      metadata: ProviderMetadata
+  ): Either[DomainError, FeedSnapshot[?]] =
+    if snapshot == null || snapshot.scope == null || metadata == null then
+      Left(
+        InvalidFeedSnapshot("snapshot reauthorization fields must be present")
+      )
+    else
+      val previousScope = snapshot.scope
+      for
+        authorized <- metadata.admitSourceScope(
+          previousScope.feedId,
+          previousScope.datasetId,
+          previousScope.identityNamespace,
+          previousScope.capability,
+          previousScope.region,
+          previousScope.network,
+          previousScope.mode,
+          previousScope.purpose
+        )
+        currentScope <- FeedSnapshotScope.from(authorized)
+        result <- previousScope.capability match
+          case TransitCapability.VehiclePositions =>
+            reauthorizeTyped(
+              snapshot.asInstanceOf[FeedSnapshot[VehicleObservation]],
+              currentScope,
+              (scope, value, publishedAt, receivedAt, scheduleHint) =>
+                vehiclePositions(
+                  scope,
+                  value,
+                  publishedAt,
+                  receivedAt,
+                  scheduleHint
+                )
+            )
+          case TransitCapability.TripUpdates =>
+            reauthorizeTyped(
+              snapshot.asInstanceOf[FeedSnapshot[TripUpdate]],
+              currentScope,
+              (scope, value, publishedAt, receivedAt, scheduleHint) =>
+                tripUpdates(scope, value, publishedAt, receivedAt, scheduleHint)
+            )
+          case TransitCapability.ServiceAlerts =>
+            reauthorizeTyped(
+              snapshot.asInstanceOf[FeedSnapshot[ServiceAlert]],
+              currentScope,
+              (scope, value, publishedAt, receivedAt, scheduleHint) =>
+                serviceAlerts(
+                  scope,
+                  value,
+                  publishedAt,
+                  receivedAt,
+                  scheduleHint
+                )
+            )
+          case TransitCapability.StopDepartures =>
+            reauthorizeTyped(
+              snapshot.asInstanceOf[FeedSnapshot[DeparturePrediction]],
+              currentScope,
+              (scope, value, publishedAt, receivedAt, scheduleHint) =>
+                stopDepartures(
+                  scope,
+                  value,
+                  publishedAt,
+                  receivedAt,
+                  scheduleHint
+                )
+            )
+          case TransitCapability.StaticSchedule |
+              TransitCapability.RouteGeometry =>
+            Left(InconsistentReference("realtime snapshot capability"))
+          case TransitCapability.VehicleOccupancy =>
+            Left(InconsistentReference("realtime snapshot capability"))
+      yield result
+
+  private def reauthorizeTyped[A <: RealtimeCandidate](
+      snapshot: FeedSnapshot[A],
+      scope: FeedSnapshotScope,
+      create: (
+          FeedSnapshotScope,
+          FeedSnapshotResult[A],
+          Option[Instant],
+          Instant,
+          Option[SourceReferenceValue]
+      ) => Either[DomainError, FeedSnapshot[A]]
+  ): Either[DomainError, FeedSnapshot[A]] =
+    val result = snapshot.result match
+      case records: AdmittedFeedSnapshotResult.Records[A] @unchecked =>
+        for
+          upserts <- records.upserts.traverse(record =>
+            FeedRecord.from(record.entityKey, record.value)
+          )
+          removals = records.removals
+          rebuilt <- FeedSnapshotResult.records(
+            records.mode,
+            records.completeness,
+            upserts,
+            removals,
+            records.diagnostics
+          )
+        yield rebuilt
+      case AdmittedFeedSnapshotResult.Unchanged =>
+        Right(FeedSnapshotResult.Unchanged)
+    result.flatMap(value =>
+      create(
+        scope,
+        value,
+        snapshot.publishedAt,
+        snapshot.receivedAt,
+        snapshot.sourceScheduleVersionHint
+      )
+    )
+
   def vehiclePositions(
       scope: FeedSnapshotScope,
       result: FeedSnapshotResult[VehicleObservation],

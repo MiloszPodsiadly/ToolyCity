@@ -190,7 +190,9 @@ lazy val root = (project in file("."))
           "db/migration/V16__atomic_schedule_import_authorization.sql",
           "db/migration/V20__canonical_schedule_retention_age.sql",
           "db/migration/V21__backfill_canonical_schedule_retention_age.sql",
-          "db/migration/V22__schedule_import_geographic_scope.sql"
+          "db/migration/V22__schedule_import_geographic_scope.sql",
+          "db/migration/V23__bounded_realtime_receipts.sql",
+          "db/migration/V24__bounded_realtime_typed_current_state.sql"
         )
       )
       requireEntries(domainJar, Set("toolycity/domain/ProviderMetadata.class"))

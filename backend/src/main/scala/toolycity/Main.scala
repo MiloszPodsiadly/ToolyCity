@@ -13,6 +13,7 @@ import toolycity.provider.krakow.{
   KrakowValidationSessionConfig,
   KrakowValidationSessionReport
 }
+import toolycity.realtime.{RealtimeEventConsumer, RealtimeProjectionWorker}
 
 object Main extends IOApp:
   def server(
@@ -79,6 +80,17 @@ object Main extends IOApp:
             IO.println(describeStorageAssessment(assessment))
               .as(ExitCode.Success)
       }
+    case "kafka-init" :: Nil =>
+      for
+        topicConfig <- MessagingConfig.loadKafkaTopicInitialization
+        _ <- KafkaTopicLifecycle.initializeTopics(
+          topicConfig.broker.toString,
+          topicConfig.replicationFactor
+        )
+        _ <- Slf4jLogger
+          .getLoggerFromName[IO]("toolycity")
+          .info("Kafka realtime topics initialized and verified")
+      yield ExitCode.Success
     case "krakow-validate" :: validationArgs =>
       KrakowValidationSessionConfig.parse(validationArgs) match
         case Left(error) =>
@@ -118,6 +130,7 @@ object Main extends IOApp:
     case _ =>
       IO.println(
         "Usage: run | run migrate | run storage-status (JSON on stdin) | " +
+          "run kafka-init | " +
           KrakowValidationSessionConfig.usage.stripPrefix("Usage: run ")
       ).as(ExitCode.Error)
 
@@ -207,10 +220,42 @@ object Main extends IOApp:
       pool <- Database.resource(database, metrics, metrics)
       kafka <- Broker.admin(messaging.broker.toString)
       redis <- Cache.resource(messaging.cache)
+      _ <- Resource.eval(
+        if messaging.realtimeProcessingEnabled then
+          KafkaTopicLifecycle.initializeTopics(
+            messaging.broker.toString,
+            messaging.topicReplicationFactor
+          )
+        else IO.unit
+      )
+      projector <-
+        if messaging.realtimeProcessingEnabled then
+          RealtimeProjectionWorker
+            .resource(
+              pool,
+              redis,
+              Slf4jLogger.getLoggerFromName[IO]("toolycity.realtime-projector"),
+              Some(metrics)
+            )
+            .map(Some(_))
+        else Resource.pure[IO, Option[RealtimeProjectionWorker]](None)
+      realtime <-
+        if messaging.realtimeProcessingEnabled then
+          RealtimeEventConsumer
+            .resource(
+              messaging.broker.toString,
+              pool,
+              Slf4jLogger.getLoggerFromName[IO]("toolycity.realtime-consumer"),
+              Some(metrics)
+            )
+            .map(Some(_))
+        else Resource.pure[IO, Option[RealtimeEventConsumer]](None)
     yield Map(
       Dependency.Postgres -> pool.ready,
       Dependency.Kafka -> kafka.describeCluster.nodes.map(_.nonEmpty),
-      Dependency.Redis -> redis.ping.map(_ == "PONG")
+      Dependency.Redis -> redis.ping.map(_ == "PONG"),
+      Dependency.RealtimeConsumer -> realtime.fold(IO.pure(false))(_.healthy),
+      Dependency.RealtimeProjection -> projector.fold(IO.pure(false))(_.healthy)
     )
 
   private def validateRuntimeDeadlines(

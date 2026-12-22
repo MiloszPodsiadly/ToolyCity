@@ -1,5 +1,6 @@
 /.idea/
 /.tools/
+/backend/.tools/
 /.local/
 /docs/
 .bsp/

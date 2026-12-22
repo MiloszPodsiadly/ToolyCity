@@ -1997,6 +1997,163 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
   }
 
   test(
+    "realtime writers share admission for an existing observation partition"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val receivedAt = instantNow()
+      def ensurePartition(connection: Connection): Boolean =
+        Using.resource(
+          connection.prepareStatement(
+            "SELECT toolycity.ensure_realtime_vehicle_observation_partition(?)"
+          )
+        ) { statement =>
+          statement.setObject(1, receivedAt.atOffset(ZoneOffset.UTC))
+          Using.resource(statement.executeQuery()) { result =>
+            assert(result.next())
+            result.getBoolean(1)
+          }
+        }
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          db.transaction(ensurePartition).flatMap { admitted =>
+            assert(admitted)
+            val holdingConnection = Resource.make(
+              IO.blocking {
+                val connection = fixture.database.target
+                  .dataSource(
+                    fixture.database.credentials
+                  )
+                  .getConnection()
+                connection.setAutoCommit(false)
+                assert(ensurePartition(connection))
+                connection
+              }
+            )(connection =>
+              IO.blocking {
+                if !connection.isClosed then
+                  try connection.rollback()
+                  finally connection.close()
+              }
+            )
+            holdingConnection
+              .use { connection =>
+                db.transaction(ensurePartition).start.flatMap { secondWriter =>
+                  secondWriter.joinWithNever.timeout(2.seconds).attempt.map {
+                    result => (result, secondWriter)
+                  }
+                }
+              }
+              .flatMap { (completedWhileHeld, secondWriter) =>
+                secondWriter.joinWithNever.flatMap { completedAfterRelease =>
+                  assert(completedWhileHeld.toOption.contains(true))
+                  assert(completedAfterRelease)
+                  IO.unit
+                }
+              }
+          }
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "concurrent writers safely create a missing observation partition"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val receivedAt = LocalDate
+        .now(ZoneOffset.UTC)
+        .plusDays(20)
+        .atTime(12, 0)
+        .toInstant(ZoneOffset.UTC)
+      def ensurePartition(connection: Connection): Boolean =
+        Using.resource(
+          connection.prepareStatement(
+            "SELECT toolycity.ensure_realtime_vehicle_observation_partition(?)"
+          )
+        ) { statement =>
+          statement.setObject(1, receivedAt.atOffset(ZoneOffset.UTC))
+          Using.resource(statement.executeQuery()) { result =>
+            assert(result.next())
+            result.getBoolean(1)
+          }
+        }
+
+      def awaitAdvisoryLockWait(
+          database: toolycity.DatabaseConfig,
+          remaining: Int
+      ): IO[Unit] =
+        IO.blocking {
+          val dataSource = database.target.dataSource(database.credentials)
+          Using.resource(dataSource.getConnection()) { connection =>
+            Using.resource(
+              connection.prepareStatement(
+                """SELECT EXISTS (
+                  |  SELECT 1 FROM pg_stat_activity
+                  |  WHERE usename = current_user
+                  |    AND wait_event_type = 'Lock'
+                  |    AND query LIKE '%ensure_realtime_vehicle_observation_partition%'
+                  |)""".stripMargin
+              )
+            ) { statement =>
+              Using.resource(statement.executeQuery()) { result =>
+                assert(result.next())
+                result.getBoolean(1)
+              }
+            }
+          }
+        }.flatMap { waiting =>
+          if waiting then IO.unit
+          else if remaining <= 0 then
+            IO.raiseError(
+              new AssertionError(
+                "second writer did not wait for the missing partition lock"
+              )
+            )
+          else
+            IO.sleep(10.millis) *> awaitAdvisoryLockWait(
+              database,
+              remaining - 1
+            )
+        }
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database.copy(maxPoolSize = 4)).use {
+          db =>
+            val holdingConnection = Resource.make(
+              IO.blocking {
+                val connection = fixture.database.target
+                  .dataSource(fixture.database.credentials)
+                  .getConnection()
+                connection.setAutoCommit(false)
+                assert(ensurePartition(connection))
+                connection
+              }
+            )(connection =>
+              IO.blocking {
+                if !connection.isClosed then
+                  try connection.rollback()
+                  finally connection.close()
+              }
+            )
+
+            holdingConnection.use { connection =>
+              db.transaction(ensurePartition).start.flatMap { secondWriter =>
+                awaitAdvisoryLockWait(fixture.database, remaining = 300) *>
+                  IO.blocking(connection.commit()) *>
+                  secondWriter.joinWithNever.timeout(5.seconds).flatMap {
+                    admitted => IO(assert(admitted))
+                  }
+              }
+            }
+        }
+      yield ()
+    }
+  }
+
+  test(
     "retention drops only old empty partitions and serializes concurrent inserts"
   ) {
     IntegrationServices.postgres.use { fixture =>

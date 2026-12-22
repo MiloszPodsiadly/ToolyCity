@@ -51,7 +51,7 @@ class PostgresSuite extends CatsEffectSuite:
             _ <- executeAsAdmin(admin, "CREATE EXTENSION postgis")
             first <- IntegrationServices.migrate(fixture)
             second <- IntegrationServices.migrate(fixture)
-            _ = assertEquals((first, second), (22, 0))
+            _ = assertEquals((first, second), (24, 0))
             after <- database.ready
             _ = assertEquals(after, true)
             _ <- Database
@@ -94,7 +94,7 @@ class PostgresSuite extends CatsEffectSuite:
         )
         _ = assertEquals(throughV13, 13)
         afterV13 <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(afterV13, 9)
+        _ = assertEquals(afterV13, 11)
         ready <- Database.resource(fixture.database).use(_.ready)
         _ = assert(ready)
       yield ()

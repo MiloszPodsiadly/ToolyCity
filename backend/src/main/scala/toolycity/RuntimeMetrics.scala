@@ -9,6 +9,7 @@ import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.atomic.{
   AtomicInteger,
+  AtomicLong,
   AtomicReference,
   DoubleAdder,
   LongAdder
@@ -43,6 +44,27 @@ final class RuntimeMetrics private (
   private val importDuration = new DurationCounter
   private val importPhases = phaseCounters()
   private val importBatches = new LongAdder
+
+  private val realtimeProjectionCounts = Map.from(
+    List("projected", "reconciled", "superseded", "failed").map(outcome =>
+      outcome -> new LongAdder
+    )
+  )
+  private val realtimeProjectionPendingKeys = new AtomicLong(0L)
+  private val realtimeProjectionOldestAgeSeconds = new AtomicLong(-1L)
+  private val realtimeEvents = Map.from(
+    for
+      family <- RealtimeFamilies
+      outcome <- RealtimeEventOutcomes
+    yield (family -> outcome) -> new LongAdder
+  )
+  private val realtimeStageDurations = Map.from(
+    RealtimeStageNames.map(_ -> new FixedHistogram)
+  )
+  private val realtimeKafkaConsumerLagRecords = new AtomicLong(-1L)
+  private val realtimeKafkaAssignedPartitions = new AtomicInteger(0)
+  private val realtimeKafkaOffsetGap = new AtomicInteger(0)
+  private val realtimeKafkaOffsetGaps = new LongAdder
 
   private val admissionCounts = Map.from(
     for
@@ -139,6 +161,43 @@ final class RuntimeMetrics private (
     importPhases(phase).increment()
 
   def importBatchCompleted(): Unit = importBatches.increment()
+
+  def realtimeProjectionCompleted(outcome: String): Unit =
+    realtimeProjectionCounts.get(outcome).foreach(_.increment())
+
+  def realtimeProjectionBacklog(
+      pendingKeys: Long,
+      oldestAgeSeconds: Option[Long]
+  ): Unit =
+    realtimeProjectionPendingKeys.set(nonNegative(pendingKeys))
+    realtimeProjectionOldestAgeSeconds.set(
+      oldestAgeSeconds.fold(-1L)(nonNegative)
+    )
+
+  def realtimeEventCompleted(family: String, outcome: String): Unit =
+    for
+      safeFamily <- RealtimeFamilies.find(_ == family)
+      safeOutcome <- RealtimeEventOutcomes.find(_ == outcome)
+      counter <- realtimeEvents.get(safeFamily -> safeOutcome)
+    do counter.increment()
+
+  def realtimeStageCompleted(stage: String, elapsedNanos: Long): Unit =
+    realtimeStageDurations
+      .get(stage)
+      .foreach(_.record(elapsedNanos))
+
+  def realtimeKafkaConsumerSnapshot(
+      assignedPartitions: Int,
+      lagRecords: Option[Long]
+  ): Unit =
+    realtimeKafkaAssignedPartitions.set(nonNegative(assignedPartitions))
+    realtimeKafkaConsumerLagRecords.set(
+      lagRecords.fold(-1L)(nonNegative)
+    )
+
+  def realtimeKafkaOffsetGapDetected(): Unit =
+    realtimeKafkaOffsetGap.set(1)
+    realtimeKafkaOffsetGaps.increment()
 
   def recordKrakowValidation(report: KrakowValidationSessionReport): Unit =
     if report != null then
@@ -291,13 +350,14 @@ final class RuntimeMetrics private (
 
   val routes: HttpRoutes[IO] = HttpRoutes.of[IO] {
     case GET -> Root / "metrics" =>
-      for
-        (now, latest) <- snapshot.current
-        metrics <- state.get
-        body = render(metrics, latest, now, snapshot.maxAge)
-        response <- Ok(body)
-      yield response
+      renderedMetrics.flatMap(Ok(_))
   }
+
+  def renderedMetrics: IO[String] =
+    for
+      (now, latest) <- snapshot.current
+      metrics <- state.get
+    yield render(metrics, latest, now, snapshot.maxAge)
 
   private def render(
       metrics: State,
@@ -367,6 +427,34 @@ final class RuntimeMetrics private (
       val label = phase.toString.toLowerCase(Locale.ROOT)
       s"toolycity_schedule_import_phase_total{phase=\"$label\"} ${importPhases(phase).sum()}"
     } ++ List(s"toolycity_schedule_import_batches_total ${importBatches.sum()}")
+    val realtimeProjection = realtimeProjectionCounts.toList
+      .sortBy(_._1)
+      .map { case (outcome, count) =>
+        s"toolycity_realtime_projection_operations_total{outcome=\"$outcome\"} ${count.sum()}"
+      } ++ List(
+      s"toolycity_realtime_projection_pending_keys ${realtimeProjectionPendingKeys.get()}",
+      s"toolycity_realtime_projection_oldest_pending_age_seconds ${realtimeProjectionOldestAgeSeconds.get()}"
+    )
+    val realtimeEvents = RuntimeMetrics.RealtimeFamilies.flatMap { family =>
+      RuntimeMetrics.RealtimeEventOutcomes.map { outcome =>
+        val count = this.realtimeEvents(family -> outcome).sum()
+        s"toolycity_realtime_events_total{family=\"$family\",outcome=\"$outcome\"} $count"
+      }
+    }
+    val realtimeKafka = List(
+      s"toolycity_kafka_consumer_lag_records ${realtimeKafkaConsumerLagRecords.get()}",
+      s"toolycity_kafka_consumer_assigned_partitions ${realtimeKafkaAssignedPartitions.get()}",
+      s"toolycity_kafka_consumer_offset_gap ${realtimeKafkaOffsetGap.get()}",
+      s"toolycity_kafka_consumer_offset_gaps_total ${realtimeKafkaOffsetGaps.sum()}"
+    )
+    val realtimeStages = RuntimeMetrics.RealtimeStageNames.flatMap { stage =>
+      this
+        .realtimeStageDurations(stage)
+        .render(
+          "toolycity_realtime_stage_duration_seconds",
+          s"stage=\"$stage\""
+        )
+    }
     val admissions = StorageGrowthKind.values.toList.flatMap { growth =>
       val growthLabel = growthLabelName(growth)
       val outcomes = List("accepted", "denied").map { outcome =>
@@ -380,7 +468,7 @@ final class RuntimeMetrics private (
     }
     val storageMetrics = storage.get().render(Instant.now())
     val providerMetrics = renderKrakowProviderMetrics.linesIterator.toList
-    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ admissions ++ storageMetrics ++ providerMetrics)
+    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ realtimeProjection ++ realtimeEvents ++ realtimeKafka ++ realtimeStages ++ admissions ++ storageMetrics ++ providerMetrics)
       .mkString("", "\n", "\n")
 
   private def outcomeMetrics(
@@ -426,6 +514,7 @@ final class RuntimeMetrics private (
   private def growthLabelName(growth: StorageGrowthKind): String = growth match
     case StorageGrowthKind.ScheduleImport  => "schedule_import"
     case StorageGrowthKind.RealtimeHistory => "realtime_history"
+    case StorageGrowthKind.KafkaRetention  => "kafka_retention"
 
   private def denialLabelName(reason: StorageAdmissionDenial): String =
     reason match
@@ -445,6 +534,31 @@ final class RuntimeMetrics private (
   private def nonNegative(value: Int): Int = math.max(0, value)
 
 object RuntimeMetrics:
+  private val RealtimeFamilies =
+    List("vehicle", "trip_update", "service_alert", "unknown")
+  private val RealtimeEventOutcomes = List(
+    "accepted",
+    "published",
+    "publish_failed",
+    "publish_uncertain",
+    "consumed",
+    "applied",
+    "duplicate",
+    "stale",
+    "conflict",
+    "rejected",
+    "expired_replay",
+    "retried"
+  )
+  private val RealtimeStageNames = List(
+    "publisher_operation",
+    "producer_to_broker_ack",
+    "consumer_broker_queue",
+    "consumer_processing",
+    "consumer_offset_commit",
+    "redis_projection"
+  )
+
   private val KrakowOperationOutcomes = Vector(
     "normalized",
     "valid_empty",
@@ -519,6 +633,35 @@ object RuntimeMetrics:
     def record(nanos: Long): Unit =
       count.increment()
       seconds.add(math.max(0L, nanos).toDouble / 1e9)
+
+  private final class FixedHistogram:
+    private val finiteBounds =
+      Vector(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0,
+        10.0, 30.0)
+    private val boundCounters = finiteBounds.map(_ -> new LongAdder)
+    private val infinity = new LongAdder
+    private val count = new LongAdder
+    private val seconds = new DoubleAdder
+
+    def record(nanos: Long): Unit =
+      val value = math.max(0L, nanos).toDouble / 1e9
+      count.increment()
+      seconds.add(value)
+      boundCounters.foreach { case (bound, counter) =>
+        if value <= bound then counter.increment()
+      }
+      infinity.increment()
+
+    def render(name: String, labels: String): List[String] =
+      boundCounters.map { case (bound, counter) =>
+        val renderedBound =
+          BigDecimal(bound).bigDecimal.stripTrailingZeros.toPlainString
+        s"${name}_bucket{$labels,le=\"$renderedBound\"} ${counter.sum()}"
+      }.toList ++ List(
+        s"${name}_bucket{$labels,le=\"+Inf\"} ${infinity.sum()}",
+        s"${name}_count{$labels} ${count.sum()}",
+        s"${name}_sum{$labels} ${seconds.sum()}"
+      )
 
   private final case class StorageGauge(
       sampledAt: Option[Instant],

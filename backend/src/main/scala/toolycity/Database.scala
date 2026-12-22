@@ -16,15 +16,13 @@ import toolycity.persistence.PersistenceTelemetry
 final class Database private (
     transactions: JdbcTransactionRunner,
     timeoutSeconds: Int,
-    admissionTelemetry: StorageAdmissionTelemetry,
-    persistenceTelemetry: PersistenceTelemetry
+    persistenceTelemetry: PersistenceTelemetry,
+    val storageAdmission: StorageAdmissionController
 ):
   val catalog: CatalogRepository = CatalogRepository(transactions)
   val schedules: ScheduleRepository = ScheduleRepository(transactions, catalog)
   val scheduleImports: ScheduleImportRepository =
     ScheduleImportRepository(transactions, schedules)
-  val storageAdmission: StorageAdmissionController =
-    StorageAdmissionController(transactions, admissionTelemetry)
   val realtime: RealtimeRepository =
     RealtimeRepository(transactions, storageAdmission)
   val retention: RetentionRepository =
@@ -74,14 +72,18 @@ object Database:
         validationTimeoutMillis = 500L,
         telemetry = persistenceTelemetry
       )
-      .map(
-        new Database(
-          _,
-          target.timeoutSeconds,
-          admissionTelemetry,
-          persistenceTelemetry
-        )
-      )
+      .flatMap { transactions =>
+        StorageAdmissionController
+          .resource(transactions, admissionTelemetry)
+          .map { storageAdmission =>
+            new Database(
+              transactions,
+              target.timeoutSeconds,
+              persistenceTelemetry,
+              storageAdmission
+            )
+          }
+      }
 
   def migrate(
       target: DatabaseTarget,

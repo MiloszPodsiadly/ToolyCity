@@ -19,7 +19,7 @@ enum StorageAssessment:
   case Unavailable, Invalid
 
 enum StorageGrowthKind:
-  case ScheduleImport, RealtimeHistory
+  case ScheduleImport, RealtimeHistory, KafkaRetention
 
 final case class StorageGrowthRequest(
     kind: StorageGrowthKind,
@@ -32,6 +32,13 @@ final case class StorageGrowthRequest(
 final case class StorageGrowthProjection(
     totalBytes: Long,
     postgresBytes: Long,
+    availableAfterBytes: Long,
+    status: StorageStatus
+)
+
+final case class KafkaStorageGrowthProjection(
+    totalBytes: Long,
+    kafkaBytes: Long,
     availableAfterBytes: Long,
     status: StorageStatus
 )
@@ -155,6 +162,79 @@ final class StorageBudget private (
       yield StorageGrowthProjection(total, postgresTotal, freeAfter, status)
       projected
 
+  def projectKafkaRetention(
+      measurement: StorageMeasurement,
+      expectedProjectName: String,
+      maximumRetainedBytes: Long,
+      consumedSinceSample: Long,
+      outstandingReservations: Long
+  ): Either[String, KafkaStorageGrowthProjection] =
+    if measurement == null then Left("storage evidence is unavailable")
+    else if measurement.projectName != expectedProjectName then
+      Left("storage measurement belongs to a different Compose project")
+    else if measurement.completeness != MeasurementCompleteness.Complete ||
+      measurement.inventoryStatus != "complete"
+    then Left("complete storage evidence is required for Kafka growth")
+    else if measurement.coveredGrowthWatermark.isEmpty then
+      Left("storage growth coverage is unavailable")
+    else if measurement.spaceAvailability.status != "available" ||
+      measurement.spaceAvailability.availableBytes.isEmpty ||
+      measurement.spaceAvailability.coveredVolumes !=
+        measurement.spaceAvailability.expectedVolumes
+    then Left("filesystem free-space evidence is incomplete")
+    else if maximumRetainedBytes <= 0L || consumedSinceSample < 0L ||
+      outstandingReservations < 0L
+    then Left("Kafka storage growth estimate is invalid")
+    else
+      val projected = for
+        current <- measurement.observedAllocatedBytes.toRight(
+          "complete allocated storage total is unavailable"
+        )
+        kafka <- measurement.allocatedBytesByService
+          .get("kafka")
+          .toRight(
+            "Kafka storage allocation is unavailable"
+          )
+        available <- measurement.spaceAvailability.availableBytes.toRight(
+          "filesystem free-space evidence is unavailable"
+        )
+        total <- checkedSum(
+          current,
+          consumedSinceSample,
+          outstandingReservations,
+          maximumRetainedBytes
+        )
+        kafkaTotal <- checkedSum(kafka, maximumRetainedBytes)
+        pendingAndGrowth <- checkedSum(
+          consumedSinceSample,
+          outstandingReservations,
+          maximumRetainedBytes
+        )
+        freeAfter = available - pendingAndGrowth
+        projectedStatus = status(Some(total))
+        _ <- Either.cond(
+          freeAfter >= allocation.reserve,
+          (),
+          "filesystem free-space reserve would be breached"
+        )
+        _ <- Either.cond(
+          kafkaTotal <= allocation.kafka,
+          (),
+          "Kafka storage allocation would be exceeded"
+        )
+        _ <- Either.cond(
+          allowedStatus(StorageGrowthKind.KafkaRetention, projectedStatus),
+          (),
+          "projected storage pressure denies Kafka growth"
+        )
+      yield KafkaStorageGrowthProjection(
+        total,
+        kafkaTotal,
+        freeAfter,
+        projectedStatus
+      )
+      projected
+
   private def allowedStatus(
       kind: StorageGrowthKind,
       status: StorageStatus
@@ -163,6 +243,9 @@ final class StorageBudget private (
       case StorageGrowthKind.ScheduleImport =>
         status == StorageStatus.Normal || status == StorageStatus.Warning
       case StorageGrowthKind.RealtimeHistory =>
+        status == StorageStatus.Normal || status == StorageStatus.Warning ||
+        status == StorageStatus.Elevated
+      case StorageGrowthKind.KafkaRetention =>
         status == StorageStatus.Normal || status == StorageStatus.Warning ||
         status == StorageStatus.Elevated
 

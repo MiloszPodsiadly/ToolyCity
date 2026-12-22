@@ -138,3 +138,44 @@ final class RuntimeMetricsKrakowSuite extends CatsEffectSuite:
       assert(!rendered.contains("veh-001"))
       assert(!rendered.contains("gtfs.ztp.krakow.pl"))
   }
+
+  test("realtime metrics use fixed labels and bounded stage histograms") {
+    for
+      snapshot <- ProbeSnapshot.create(1.minute)
+      metrics <- RuntimeMetrics.create(
+        Slf4jLogger.getLoggerFromName[IO]("toolycity-realtime-metrics-test"),
+        snapshot
+      )
+      _ = metrics.realtimeEventCompleted("vehicle", "applied")
+      _ = metrics.realtimeEventCompleted("vehicle-opaque-id", "applied")
+      _ = metrics.realtimeStageCompleted(
+        "consumer_processing",
+        75.millis.toNanos
+      )
+      _ = metrics.realtimeKafkaConsumerSnapshot(5, Some(12L))
+      _ = metrics.realtimeKafkaOffsetGapDetected()
+      rendered <- metrics.renderedMetrics
+    yield
+      assert(
+        rendered.contains(
+          "toolycity_realtime_events_total{family=\"vehicle\",outcome=\"applied\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_stage_duration_seconds_bucket{stage=\"consumer_processing\",le=\"0.1\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_stage_duration_seconds_count{stage=\"consumer_processing\"} 1"
+        )
+      )
+      assert(rendered.contains("toolycity_kafka_consumer_lag_records 12"))
+      assert(
+        rendered.contains("toolycity_kafka_consumer_assigned_partitions 5")
+      )
+      assert(rendered.contains("toolycity_kafka_consumer_offset_gap 1"))
+      assert(rendered.contains("toolycity_kafka_consumer_offset_gaps_total 1"))
+      assert(!rendered.contains("vehicle-opaque-id"))
+  }

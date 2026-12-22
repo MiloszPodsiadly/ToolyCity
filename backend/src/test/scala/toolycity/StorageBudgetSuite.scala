@@ -304,6 +304,63 @@ class StorageBudgetSuite extends ScalaCheckSuite:
     )
   }
 
+  test("Kafka retention admission checks measured Kafka and shared headroom") {
+    val footprint = 432L * 1024L * 1024L
+    val good = admissionMeasurement(1_000_000L).copy(
+      allocatedBytesByService = Map(
+        "postgres" -> 1_000_000L,
+        "kafka" -> 1_000_000L
+      )
+    )
+    val admitted = StorageBudget.initial
+      .projectKafkaRetention(good, "toolycity", footprint, 0L, 0L)
+      .toOption
+      .get
+    val exhaustedKafka = good.copy(
+      allocatedBytesByService = Map("kafka" -> 8_000_000_000L)
+    )
+    val insufficientFreeSpace = good.copy(
+      spaceAvailability = good.spaceAvailability.copy(
+        availableBytes = Some(20_000_000_000L + footprint - 1L)
+      )
+    )
+
+    assertEquals(admitted.kafkaBytes, 1_000_000L + footprint)
+    assert(
+      StorageBudget.initial
+        .projectKafkaRetention(
+          exhaustedKafka,
+          "toolycity",
+          footprint,
+          0L,
+          0L
+        )
+        .isLeft
+    )
+    assert(
+      StorageBudget.initial
+        .projectKafkaRetention(
+          insufficientFreeSpace,
+          "toolycity",
+          footprint,
+          0L,
+          0L
+        )
+        .isLeft
+    )
+    assert(
+      StorageBudget.initial
+        .projectKafkaRetention(
+          good.copy(completeness = MeasurementCompleteness.Partial),
+          "toolycity",
+          footprint,
+          0L,
+          0L
+        )
+        .isLeft
+    )
+  }
+
   test("reduced budgets use proportional pressure boundaries") {
     val reduced = StorageBudget
       .configured(

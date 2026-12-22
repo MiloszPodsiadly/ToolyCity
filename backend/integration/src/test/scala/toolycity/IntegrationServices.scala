@@ -247,7 +247,8 @@ object IntegrationServices:
       path: Path,
       totalBytes: Long,
       postgresBytes: Long,
-      coveredGrowthWatermark: Long = 0L
+      coveredGrowthWatermark: Long = 0L,
+      availableBytes: Long = 100_000_000_000L
   ): IO[Unit] =
     IO.blocking {
       val content = Files.readString(path, StandardCharsets.UTF_8)
@@ -277,7 +278,8 @@ object IntegrationServices:
           postgresBytes,
           coveredGrowthWatermark,
           databaseIncarnation,
-          inventoryIdentity
+          inventoryIdentity,
+          availableBytes
         ),
         StandardCharsets.UTF_8
       )
@@ -289,7 +291,8 @@ object IntegrationServices:
       postgresBytes: Long,
       coveredGrowthWatermark: Long,
       databaseIncarnationId: String,
-      persistentInventoryIdentity: String
+      persistentInventoryIdentity: String,
+      availableBytes: Long = 100_000_000_000L
   ): String =
     val kafkaBytes = totalBytes - postgresBytes
     s"""{"schema":"toolycity.storage-usage.v2","schema_version":2,
@@ -306,7 +309,7 @@ object IntegrationServices:
        |"allocated_bytes":{"postgres_volume":$postgresBytes,"kafka_volume":$kafkaBytes,"postgres_logs":0,"kafka_logs":0,"redis_logs":0,"backend_logs":0,"migrate_logs":0},
        |"allocated_bytes_by_service":{"postgres":$postgresBytes,"kafka":$kafkaBytes,"redis":0,"logs":0},
        |"unavailable_sources":{},"invalid_sources":{},
-       |"available_space":{"status":"available","bytes":100000000000,"covered_volumes":1,"expected_volumes":1,"unavailable_sources":{}}}""".stripMargin
+       |"available_space":{"status":"available","bytes":$availableBytes,"covered_volumes":1,"expected_volumes":1,"unavailable_sources":{}}}""".stripMargin
   def kafka: Resource[IO, KafkaContainer] =
     Resource
       .fromAutoCloseable(IO.blocking {

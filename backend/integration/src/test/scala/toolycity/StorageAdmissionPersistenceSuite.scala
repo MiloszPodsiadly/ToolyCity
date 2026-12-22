@@ -6,7 +6,6 @@ import java.sql.Connection
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
 import org.postgresql.ds.PGSimpleDataSource
 import org.http4s.implicits.*
 import munit.CatsEffectSuite
@@ -22,6 +21,77 @@ import toolycity.persistence.{
 class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
   override val munitIOTimeout = 2.minutes
   override val munitTimeout = 3.minutes
+
+  test("concurrent Kafka retention admissions share only the in-flight check") {
+    IntegrationServices.postgres.use { fixture =>
+      val acceptedChecks = new java.util.concurrent.atomic.AtomicInteger(0)
+      val admissionStarted = new CountDownLatch(1)
+      val releaseAdmission = new CountDownLatch(1)
+      val callsStarted = new CountDownLatch(16)
+      val telemetry = new StorageAdmissionTelemetry:
+        def measurementAccepted(
+            growth: StorageGrowthKind,
+            measurement: StorageMeasurement,
+            reservations: StorageReservationMetrics
+        ): Unit =
+          if growth == StorageGrowthKind.KafkaRetention then
+            acceptedChecks.incrementAndGet()
+            admissionStarted.countDown()
+            if !releaseAdmission.await(10, TimeUnit.SECONDS) then
+              throw new IllegalStateException(
+                "test admission barrier timed out"
+              )
+        def measurementRefreshed(
+            measurement: StorageMeasurement,
+            reservations: StorageReservationMetrics
+        ): Unit = ()
+        def reservationSnapshot(reservations: StorageReservationMetrics): Unit =
+          ()
+        def admissionDenied(
+            growth: StorageGrowthKind,
+            reason: StorageAdmissionDenial
+        ): Unit = ()
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database
+          .resource(fixture.database, admissionTelemetry = telemetry)
+          .use { db =>
+            val retainedBytes = KafkaTopicLifecycle
+              .estimatedFootprintBytes(KafkaTopicLifecycle.specs)
+              .fold(
+                message => throw new IllegalStateException(message),
+                identity
+              )
+            val concurrentCalls = (1 to 16).toList.parTraverse_ { _ =>
+              IO.blocking(callsStarted.countDown()) *>
+                db.storageAdmission.admitKafkaRetention(retainedBytes)
+            }
+            concurrentCalls.start.flatMap { fiber =>
+              val coordinated = for
+                leaderReachedCheck <- IO.blocking(
+                  admissionStarted.await(5, TimeUnit.SECONDS)
+                )
+                allCallersStarted <- IO.blocking(
+                  callsStarted.await(5, TimeUnit.SECONDS)
+                )
+                _ = assert(leaderReachedCheck)
+                _ = assert(allCallersStarted)
+                _ <- IO.cede *> IO.blocking(releaseAdmission.countDown())
+                _ <- fiber.joinWithNever
+                _ = assertEquals(acceptedChecks.get(), 1)
+                _ <- db.storageAdmission.admitKafkaRetention(retainedBytes)
+                _ = assertEquals(acceptedChecks.get(), 2)
+              yield ()
+              coordinated.guarantee(
+                IO.blocking(releaseAdmission.countDown()).void *>
+                  fiber.join.void
+              )
+            }
+          }
+      yield ()
+    }
+  }
 
   test("advisory lock sessions stay within the local connection cap") {
     IntegrationServices.postgres.use { fixture =>
@@ -309,7 +379,7 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
               1_002_000L,
               2000L
             )
-            _ <- verifyBudgetBeforeReservationLock(db, dataset)
+            _ <- verifyReservationConsumptionAvoidsBudgetLock(db, dataset)
           yield ()
         }
         response <- metrics.routes.orNotFound
@@ -330,6 +400,73 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
             "toolycity_storage_observed_allocated_bytes_available 1"
           )
         )
+      yield ()
+    }
+  }
+
+  test("realtime storage admission shares bounded durable reservation pools") {
+    IntegrationServices.postgres.use { fixture =>
+      for
+        metrics <- IntegrationServices.runtimeMetrics
+        _ <- IntegrationServices.migrate(fixture)
+        reservationId <- Database
+          .resource(fixture.database, metrics, metrics)
+          .use { db =>
+            val pooled = Resource
+              .make(
+                db.storageAdmission.reservePooled(8L, 32768L).allocated
+              )(_._2)
+              .map(_._1)
+            List.fill(16)(pooled).sequence.use { reservations =>
+              val ids = reservations.map(_.reservationId)
+              val reused = ids.groupMapReduce(identity)(_ => 1)(_ + _)
+              for
+                activePools <- scalarLong(
+                  db,
+                  "SELECT count(*) FROM toolycity.storage_reservation WHERE operation_kind = 'realtime_history' AND state = 'active'"
+                )
+                reservedBytes <- scalarLong(
+                  db,
+                  "SELECT sum(reserved_bytes) FROM toolycity.storage_reservation WHERE operation_kind = 'realtime_history' AND state = 'active'"
+                )
+                _ = assertEquals(ids.distinct.size, 15)
+                _ = assertEquals(activePools, 15L)
+                _ = assertEquals(reservedBytes, 15L * 170_000L)
+                _ = assertEquals(reused.values.max, 2)
+                reservation = reservations.head
+                _ <- db.transaction(connection =>
+                  StorageReservationGate.consume(
+                    connection,
+                    reservation.reservationId,
+                    "realtime_history",
+                    reservation.ownerId,
+                    reservation.fenceEpoch,
+                    1L,
+                    1000L,
+                    phase = "realtime"
+                  )
+                )
+                (retained, consumed) <- reservationGrowth(
+                  db,
+                  reservation.reservationId
+                )
+                _ = assertEquals(retained, 170_000L)
+                _ = assertEquals(consumed, 1000L)
+              yield reservation.reservationId
+            }
+          }
+        finalized <- Database
+          .resource(fixture.database, metrics, metrics)
+          .use { db =>
+            for
+              state <- reservationState(db, reservationId)
+              watermark <- scalarLong(
+                db,
+                "SELECT committed_growth_watermark FROM toolycity.storage_budget_state WHERE singleton"
+              )
+            yield (state, watermark)
+          }
+        _ = assertEquals(finalized, ("released", 1000L))
       yield ()
     }
   }
@@ -355,7 +492,7 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
       }
     }
 
-  private def verifyBudgetBeforeReservationLock(
+  private def verifyReservationConsumptionAvoidsBudgetLock(
       db: Database,
       dataset: DatasetId
   ): IO[Unit] =
@@ -364,98 +501,43 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
       .reserve(reservationId, dataset, 10L, 10_000L)
       .flatMap { reservation =>
         val budgetLocked = new CountDownLatch(1)
-        val consumerStarted = new CountDownLatch(1)
-        val consumerBlocked = new CountDownLatch(1)
-        val reservationLocked = new CountDownLatch(1)
         val releaseBudget = new CountDownLatch(1)
-        val budgetPid = new AtomicInteger(0)
-        val consumerPid = new AtomicInteger(0)
 
         val holder = db.transaction { connection =>
           lockBudget(connection)
-          budgetPid.set(scalarInt(connection, "SELECT pg_backend_pid()"))
           budgetLocked.countDown()
-          awaitLatch(consumerBlocked, "consumer to wait on the budget lock")
-          lockReservation(connection, reservationId)
-          reservationLocked.countDown()
           awaitLatch(releaseBudget, "budget lock release")
         }
 
         val operation = for
           holderFiber <- holder.start
           _ <- awaitLatchIO(budgetLocked, "budget lock acquisition")
-          consumerFiber <- db.transaction { connection =>
-            consumerPid.set(scalarInt(connection, "SELECT pg_backend_pid()"))
-            consumerStarted.countDown()
-            StorageReservationGate.consume(
-              connection,
-              reservation.reservationId,
-              "schedule_import",
-              reservationId.toString,
-              reservation.fenceEpoch,
-              1L,
-              1L
-            )
-          }.start
-          _ <- awaitLatchIO(consumerStarted, "consumer start")
-          _ <- waitUntilBlockedBy(
-            db,
-            consumerPid,
-            budgetPid,
-            500
+          consumed <- db
+            .transaction { connection =>
+              StorageReservationGate.consume(
+                connection,
+                reservation.reservationId,
+                "schedule_import",
+                reservationId.toString,
+                reservation.fenceEpoch,
+                1L,
+                1L
+              )
+            }
+            .as(true)
+            .timeoutTo(2.seconds, IO.pure(false))
+          _ = assert(
+            consumed,
+            "reservation consumption waited for the global budget row"
           )
-          _ <- IO.blocking(consumerBlocked.countDown())
-          acquired <- awaitLatchResult(reservationLocked, 5.seconds)
           _ <- IO.blocking(releaseBudget.countDown())
           _ <- holderFiber.joinWithNever
-          _ <- consumerFiber.joinWithNever
-          _ = assert(
-            acquired,
-            "reservation was not acquired after the budget lock"
-          )
         yield ()
 
         operation
           .guarantee(IO.blocking(releaseBudget.countDown()))
           .guarantee(reservation.release)
       }
-
-  private def waitUntilBlockedBy(
-      db: Database,
-      blockedPid: AtomicInteger,
-      blockerPid: AtomicInteger,
-      attempts: Int
-  ): IO[Unit] =
-    def blocked: IO[Boolean] = db.transaction { connection =>
-      Using.resource(
-        connection.prepareStatement(
-          """SELECT EXISTS (
-            |SELECT 1 FROM pg_stat_activity
-            |WHERE pid = ? AND wait_event_type = 'Lock'
-            |  AND ? = ANY(pg_blocking_pids(pid)))""".stripMargin
-        )
-      ) { statement =>
-        statement.setInt(1, blockedPid.get())
-        statement.setInt(2, blockerPid.get())
-        Using.resource(statement.executeQuery()) { result =>
-          result.next() && result.getBoolean(1)
-        }
-      }
-    }
-    blocked.flatMap {
-      case true                  => IO.unit
-      case false if attempts > 0 =>
-        IO.sleep(10.millis) *> waitUntilBlockedBy(
-          db,
-          blockedPid,
-          blockerPid,
-          attempts - 1
-        )
-      case false =>
-        IO.raiseError(
-          new AssertionError("consumer did not block on budget lock")
-        )
-    }
 
   private def lockBudget(connection: Connection): Unit =
     Using.resource(
@@ -466,22 +548,6 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
       Using.resource(statement.executeQuery()) { result =>
         if !result.next() then
           throw new IllegalStateException("budget row missing")
-      }
-    }
-
-  private def lockReservation(
-      connection: Connection,
-      reservationId: UUID
-  ): Unit =
-    Using.resource(
-      connection.prepareStatement(
-        "SELECT reservation_id FROM toolycity.storage_reservation WHERE reservation_id = ? FOR UPDATE"
-      )
-    ) { statement =>
-      statement.setObject(1, reservationId)
-      Using.resource(statement.executeQuery()) { result =>
-        if !result.next() then
-          throw new IllegalStateException("storage reservation missing")
       }
     }
 
@@ -533,12 +599,6 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
       description: String
   ): IO[Unit] = IO.blocking(awaitLatch(latch, description))
 
-  private def awaitLatchResult(
-      latch: CountDownLatch,
-      timeout: FiniteDuration
-  ): IO[Boolean] =
-    IO.blocking(latch.await(timeout.toMillis, TimeUnit.MILLISECONDS))
-
   private def reservationState(db: Database, id: UUID): IO[String] =
     db.transaction { connection =>
       Using.resource(
@@ -550,6 +610,22 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
         Using.resource(statement.executeQuery()) { result =>
           if result.next() then result.getString(1)
           else throw new IllegalStateException("reservation disappeared")
+        }
+      }
+    }
+
+  private def reservationGrowth(db: Database, id: UUID): IO[(Long, Long)] =
+    db.transaction { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          "SELECT reserved_bytes, consumed_bytes FROM toolycity.storage_reservation WHERE reservation_id = ?"
+        )
+      ) { statement =>
+        statement.setObject(1, id)
+        Using.resource(statement.executeQuery()) { result =>
+          if result.next() then (result.getLong(1), result.getLong(2))
+          else
+            throw new IllegalStateException("storage reservation disappeared")
         }
       }
     }

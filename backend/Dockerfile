@@ -13,11 +13,12 @@ RUN echo "ad8d44e40964bffe16712cc46c9c05abbddf7b4f2603a59da2a90ecb8bf93f60  /tmp
 
 COPY backend/project ./project
 COPY backend/build.sbt ./build.sbt
-RUN java -Dsbt.supershell=false -jar /opt/sbt/sbt/bin/sbt-launch.jar "Runtime / dependencyClasspath"
+COPY backend/.jvmopts .jvmopts
+RUN java @.jvmopts -Dsbt.supershell=false -jar /opt/sbt/sbt/bin/sbt-launch.jar "Runtime / dependencyClasspath"
 
 COPY backend/src ./src
 COPY backend/modules ./modules
-RUN java -Dsbt.supershell=false -jar /opt/sbt/sbt/bin/sbt-launch.jar runtimeDistribution
+RUN java @.jvmopts -Dsbt.supershell=false -jar /opt/sbt/sbt/bin/sbt-launch.jar runtimeDistribution
 
 FROM ${JAVA_RUNTIME_IMAGE} AS runtime
 
