@@ -575,6 +575,10 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                                     )(_._1.cancel)
                                     .use { sampler =>
                                       for
+                                        _ <- awaitProjectionHealthy(
+                                          worker,
+                                          profile.timeout
+                                        )
                                         _ <- IO.println(
                                           profile.name + ": starting warmup offered=" +
                                             profile.warmupEvents
@@ -679,7 +683,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                                         measuredResult <- runMeasuredPhase(
                                           publisher,
                                           redis,
-                                          profile
+                                          profile,
+                                          worker.ownerGeneration
                                         )
                                         measuredPhase = measuredResult._1
                                         measured = measuredPhase.attempts
@@ -713,7 +718,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                                           checkFinalProjections(
                                             redis,
                                             profile,
-                                            measured
+                                            measured,
+                                            worker.ownerGeneration
                                           )
                                         offsetCheck <- authoritativeOffsetCheck(
                                           bootstrap
@@ -822,7 +828,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
   private def runMeasuredPhase(
       publisher: RealtimeEventPublisher,
       redis: dev.profunktor.redis4cats.RedisCommands[IO, String, String],
-      profile: Profile
+      profile: Profile,
+      ownerGeneration: Long
   ): IO[(PhaseResult, ProjectionResult)] =
     for
       tracking <- Ref.of[IO, ProjectionIndex](ProjectionIndex())
@@ -832,7 +839,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
           redis,
           profile,
           tracking,
-          phaseFinished
+          phaseFinished,
+          ownerGeneration
         )
       ) { observerFiber =>
         for
@@ -1218,6 +1226,28 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       loop
     }
 
+  private def awaitProjectionHealthy(
+      worker: RealtimeProjectionWorker,
+      timeout: FiniteDuration
+  ): IO[Unit] =
+    IO.monotonic.flatMap { started =>
+      def loop: IO[Unit] =
+        worker.healthy.flatMap {
+          case true  => IO.unit
+          case false =>
+            IO.monotonic.flatMap { now =>
+              if now - started >= timeout then
+                IO.raiseError(
+                  new java.util.concurrent.TimeoutException(
+                    "realtime projection worker did not acquire ownership"
+                  )
+                )
+              else IO.sleep(25.millis) *> loop
+            }
+        }
+      loop
+    }
+
   private def awaitProjectionDrain(
       database: Database,
       timeout: FiniteDuration
@@ -1257,7 +1287,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       redis: dev.profunktor.redis4cats.RedisCommands[IO, String, String],
       profile: Profile,
       tracking: Ref[IO, ProjectionIndex],
-      phaseFinished: Deferred[IO, Unit]
+      phaseFinished: Deferred[IO, Unit],
+      ownerGeneration: Long
   ): IO[ProjectionResult] =
     for
       started <- IO.monotonic
@@ -1290,7 +1321,7 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                   key.vehicleId
                 )
                 val (revisionKey, valueKey) =
-                  RealtimeProjectionWorker.redisKeys(target)
+                  RealtimeProjectionWorker.redisKeys(target, ownerGeneration)
                 redis.get(revisionKey).attempt.flatMap {
                   case Left(_)       => IO.unit
                   case Right(marker) =>
@@ -1567,7 +1598,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
   private def checkFinalProjections(
       redis: dev.profunktor.redis4cats.RedisCommands[IO, String, String],
       profile: Profile,
-      attempts: Vector[Attempt]
+      attempts: Vector[Attempt],
+      ownerGeneration: Long
   ): IO[FinalProjectionCheck] =
     val latest = attempts
       .filter(_.eventId.nonEmpty)
@@ -1590,7 +1622,7 @@ object RealtimePipelinePerformanceProfile extends IOApp:
               key.vehicleId
             )
             val (revisionKey, valueKey) =
-              RealtimeProjectionWorker.redisKeys(target)
+              RealtimeProjectionWorker.redisKeys(target, ownerGeneration)
             redis.get(revisionKey).flatMap { marker =>
               redis.get(valueKey).map {
                 case None          => vehicle -> "missing"

@@ -82,6 +82,8 @@ object RealtimeEventConsumer:
   private[realtime] enum WorkerFailureClass:
     case KafkaDependency
     case DatabaseDependency
+    case StorageDependency
+    case StorageCapacity
     case ReceiptCapacity
     case RealtimeCapacity
     case AdvisoryCapacity
@@ -133,7 +135,7 @@ object RealtimeEventConsumer:
       consumeFiber <- Resource.make(
         superviseWorker(
           "consumer",
-          markReady =>
+          (markReady, markConnected) =>
             consume(
               bootstrapServers,
               database,
@@ -141,7 +143,8 @@ object RealtimeEventConsumer:
               offsetGapDetected,
               metrics,
               consumerHealthy,
-              markReady
+              markReady,
+              markConnected
             ),
           consumerHealthy,
           logger,
@@ -154,7 +157,7 @@ object RealtimeEventConsumer:
       cleanupFiber <- Resource.make(
         superviseWorker(
           "receipt_cleanup",
-          markReady => cleanup(database, markReady),
+          (markReady, _) => cleanup(database, markReady),
           cleanupHealthy,
           logger,
           metrics,
@@ -202,7 +205,8 @@ object RealtimeEventConsumer:
       offsetGapDetected: Ref[IO, Boolean],
       metrics: Option[RuntimeMetrics],
       consumerHealthy: Ref[IO, Boolean],
-      markReady: IO[Unit]
+      markReady: IO[Unit],
+      markConnected: IO[Unit]
   ): IO[Unit] =
     KafkaConsumer
       .resource[IO, Array[Byte], Array[Byte]](
@@ -218,14 +222,14 @@ object RealtimeEventConsumer:
             )
             .parJoin(MaximumParallelPartitions)
             .groupWithin(MaximumCommitBatchSize, OffsetCommitInterval)
-            .evalMap(commitBatch(_, metrics))
+            .evalMap(batch => commitBatch(batch, metrics) *> markReady)
             .concurrently(
               monitorOffsets(
                 consumer,
                 offsetGapDetected,
                 metrics,
                 consumerHealthy,
-                markReady
+                markConnected
               )
             )
             .compile
@@ -237,7 +241,7 @@ object RealtimeEventConsumer:
       offsetGapDetected: Ref[IO, Boolean],
       metrics: Option[RuntimeMetrics],
       consumerHealthy: Ref[IO, Boolean],
-      markReady: IO[Unit]
+      markConnected: IO[Unit]
   ): Stream[IO, Unit] =
     def observe: IO[Unit] =
       consumer.assignment.flatMap { assigned =>
@@ -283,7 +287,7 @@ object RealtimeEventConsumer:
                 IO(metrics.foreach(_.realtimeKafkaOffsetGapDetected()))
               else IO.unit
             _ <-
-              if assigned.nonEmpty && !gap then markReady
+              if assigned.nonEmpty && !gap then markConnected
               else consumerHealthy.set(false)
           yield ()
       }
@@ -778,7 +782,7 @@ object RealtimeEventConsumer:
 
   private[realtime] def superviseWorker(
       name: String,
-      worker: IO[Unit] => IO[Unit],
+      worker: (IO[Unit], IO[Unit]) => IO[Unit],
       healthy: Ref[IO, Boolean],
       logger: Logger[IO],
       metrics: Option[RuntimeMetrics],
@@ -796,8 +800,13 @@ object RealtimeEventConsumer:
                  logger.info(s"Realtime $name recovered and ready"))
         }
 
+      val markConnected =
+        consecutiveFailures.get.flatMap { failures =>
+          if failures == 0 then healthy.set(true) else IO.unit
+        }
+
       def loop: IO[Unit] = IO.defer {
-        healthy.set(false) *> worker(markReady).attempt.flatMap {
+        healthy.set(false) *> worker(markReady, markConnected).attempt.flatMap {
           case Left(error) =>
             val failureClass = classifyWorkerFailure(error)
             val isRecoverable = failureClass != WorkerFailureClass.Fatal
@@ -856,6 +865,13 @@ object RealtimeEventConsumer:
       else
         current match
           case _: RetriableException => WorkerFailureClass.KafkaDependency
+          case storage: ScheduleImportFailure =>
+            storage.storageAdmissionFailure match
+              case Some(kind) if kind.recoverable =>
+                if kind == StorageAdmissionFailureKind.CapacityLimited then
+                  WorkerFailureClass.StorageCapacity
+                else WorkerFailureClass.StorageDependency
+              case _ => WorkerFailureClass.Fatal
           case _: RealtimeReceiptCapacityExceeded =>
             WorkerFailureClass.ReceiptCapacity
           case _: AdvisoryLockCapacityExceeded =>

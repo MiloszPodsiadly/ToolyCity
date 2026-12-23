@@ -12,6 +12,12 @@ import toolycity.persistence.ScheduleImportRepository
 import toolycity.persistence.RealtimeRepository
 import toolycity.persistence.RetentionRepository
 import toolycity.persistence.PersistenceTelemetry
+import toolycity.persistence.AdvisoryLockSession
+
+private[toolycity] final case class RealtimeProjectionOwnership(
+    generation: Long,
+    session: AdvisoryLockSession
+)
 
 final class Database private (
     transactions: JdbcTransactionRunner,
@@ -31,8 +37,34 @@ final class Database private (
   private[toolycity] def transaction[A](work: Connection => A): IO[A] =
     transactions.transaction(work)
 
-  private[toolycity] def realtimeProjectionLease: Resource[IO, Boolean] =
-    transactions.advisoryLock("toolycity:realtime-projection-worker")
+  private[toolycity] def realtimeProjectionOwnership
+      : Resource[IO, Option[RealtimeProjectionOwnership]] =
+    transactions
+      .advisoryLockSession(DatabaseContract.realtimeProjectionAdvisoryLock)
+      .evalMap {
+        case None          => IO.pure(None)
+        case Some(session) =>
+          session
+            .withConnection { connection =>
+              Using.resource(
+                connection.prepareStatement(
+                  "SELECT toolycity.acquire_realtime_projection_owner_generation()"
+                )
+              ) { statement =>
+                val result = statement.executeQuery()
+                try
+                  if !result.next() then
+                    throw new IllegalStateException(
+                      "realtime projection owner generation is unavailable"
+                    )
+                  result.getLong(1)
+                finally result.close()
+              }
+            }
+            .map(generation =>
+              Some(RealtimeProjectionOwnership(generation, session))
+            )
+      }
 
   def ready: IO[Boolean] = transaction { connection =>
     Using.Manager { use =>
@@ -93,16 +125,38 @@ object Database:
       credentials: DatabaseCredentials
   ): IO[Int] =
     (preflight(target, credentials) *> IO.blocking {
-      Flyway
-        .configure()
-        .dataSource(target.dataSource(credentials))
-        .defaultSchema(DatabaseContract.schemaName)
-        .createSchemas(false)
-        .cleanDisabled(true)
-        .validateOnMigrate(true)
-        .load()
-        .migrate()
-        .migrationsExecuted
+      Using.resource(target.dataSource(credentials).getConnection()) {
+        lockConnection =>
+          val lockStatement = lockConnection.prepareStatement(
+            "SELECT pg_try_advisory_lock(hashtextextended(?, 0))"
+          )
+          val acquired =
+            try
+              lockStatement.setString(
+                1,
+                DatabaseContract.realtimeProjectionAdvisoryLock
+              )
+              Using.resource(lockStatement.executeQuery()) { result =>
+                result.next() && result.getBoolean(1)
+              }
+            finally lockStatement.close()
+
+          if !acquired then
+            throw new IllegalStateException(
+              "database migration refused while a realtime projection worker owns the advisory lock"
+            )
+
+          Flyway
+            .configure()
+            .dataSource(target.dataSource(credentials))
+            .defaultSchema(DatabaseContract.schemaName)
+            .createSchemas(false)
+            .cleanDisabled(true)
+            .validateOnMigrate(true)
+            .load()
+            .migrate()
+            .migrationsExecuted
+      }
     }).adaptError {
       case rejected: MigrationPreflightRejected =>
         new IllegalStateException(

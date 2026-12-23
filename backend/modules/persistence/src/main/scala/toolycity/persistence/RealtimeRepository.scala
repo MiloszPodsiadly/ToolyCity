@@ -687,6 +687,327 @@ final class RealtimeRepository private (
         )
       }
 
+  def readRealtimeProjectionServicePage(
+      after: Option[RealtimeProjectionServiceCursor],
+      cutoff: Option[Instant],
+      maximumRows: Int = 64
+  ): IO[RealtimeProjectionServicePage] =
+    if maximumRows <= 0 || maximumRows > 256 || after == null || cutoff == null ||
+      cutoff.exists(_ == null)
+    then
+      IO.raiseError(
+        new IllegalArgumentException("projection service page is invalid")
+      )
+    else
+      transactions.transaction { connection =>
+        val fixedCutoff = cutoff.getOrElse {
+          Using.resource(connection.createStatement()) { statement =>
+            Using.resource(statement.executeQuery("SELECT clock_timestamp()")) {
+              result =>
+                if !result.next() then
+                  throw new IllegalStateException(
+                    "projection service cutoff is unavailable"
+                  )
+                result.getTimestamp(1).toInstant
+            }
+          }
+        }
+        val vehicles = readVehicleProjectionServicePage(
+          connection,
+          after,
+          fixedCutoff,
+          maximumRows
+        )
+        val trips = readTypedProjectionServicePage(
+          connection,
+          "trip_updates",
+          1,
+          after,
+          fixedCutoff,
+          maximumRows
+        )
+        val alerts = readTypedProjectionServicePage(
+          connection,
+          "service_alerts",
+          2,
+          after,
+          fixedCutoff,
+          maximumRows
+        )
+        RealtimeProjectionServicePage(
+          fixedCutoff,
+          mergeProjectionServiceWork(
+            Vector(vehicles, trips, alerts),
+            maximumRows
+          )
+        )
+      }
+
+  private final case class ProjectionServiceAfter(
+      sql: String,
+      bind: (PreparedStatement, Int) => Int
+  )
+
+  private def projectionFamilyRank(target: RealtimeProjectionTarget): Int =
+    target match
+      case RealtimeProjectionTarget.Vehicle(_, _, _, _) => 0
+      case RealtimeProjectionTarget.Typed(
+            _,
+            _,
+            _,
+            _,
+            "trip_updates",
+            _
+          ) =>
+        1
+      case RealtimeProjectionTarget.Typed(
+            _,
+            _,
+            _,
+            _,
+            "service_alerts",
+            _
+          ) =>
+        2
+      case _ =>
+        throw new IllegalArgumentException(
+          "projection cursor family is invalid"
+        )
+
+  private def projectionServiceAfter(
+      cursor: Option[RealtimeProjectionServiceCursor],
+      familyRank: Int
+  ): ProjectionServiceAfter =
+    cursor match
+      case None        => ProjectionServiceAfter("", (_, next) => next)
+      case Some(value) =>
+        val cursorRank = projectionFamilyRank(value.target)
+        if familyRank < cursorRank then
+          ProjectionServiceAfter(
+            "AND intent.requested_at > ?",
+            (statement, next) =>
+              statement.setTimestamp(next, Timestamp.from(value.requestedAt))
+              next + 1
+          )
+        else if familyRank > cursorRank then
+          ProjectionServiceAfter(
+            "AND intent.requested_at >= ?",
+            (statement, next) =>
+              statement.setTimestamp(next, Timestamp.from(value.requestedAt))
+              next + 1
+          )
+        else
+          value.target match
+            case RealtimeProjectionTarget.Vehicle(
+                  providerId,
+                  namespaceKind,
+                  namespaceValue,
+                  vehicleId
+                ) if familyRank == 0 =>
+              ProjectionServiceAfter(
+                "AND (intent.requested_at, intent.provider_id COLLATE \"C\", " +
+                  "intent.namespace_kind COLLATE \"C\", " +
+                  "intent.namespace_value COLLATE \"C\", " +
+                  "intent.vehicle_id COLLATE \"C\") > (?, ?, ?, ?, ?)",
+                (statement, next) =>
+                  statement.setTimestamp(
+                    next,
+                    Timestamp.from(value.requestedAt)
+                  )
+                  statement.setString(next + 1, providerId)
+                  statement.setString(next + 2, namespaceKind)
+                  statement.setString(next + 3, namespaceValue)
+                  statement.setString(next + 4, vehicleId)
+                  next + 5
+              )
+            case RealtimeProjectionTarget.Typed(
+                  providerId,
+                  datasetId,
+                  feedId,
+                  feedScopeId,
+                  capability,
+                  entityKey
+                ) if familyRank == 1 || familyRank == 2 =>
+              ProjectionServiceAfter(
+                "AND (intent.requested_at, intent.provider_id COLLATE \"C\", " +
+                  "intent.dataset_id COLLATE \"C\", " +
+                  "intent.feed_id COLLATE \"C\", intent.feed_scope_id, " +
+                  "intent.entity_key COLLATE \"C\") > (?, ?, ?, ?, ?, ?)",
+                (statement, next) =>
+                  statement.setTimestamp(
+                    next,
+                    Timestamp.from(value.requestedAt)
+                  )
+                  statement.setString(next + 1, providerId)
+                  statement.setString(next + 2, datasetId)
+                  statement.setString(next + 3, feedId)
+                  statement.setLong(next + 4, feedScopeId)
+                  statement.setString(next + 5, entityKey)
+                  next + 6
+              )
+            case _ =>
+              throw new IllegalArgumentException(
+                "projection cursor family does not match its service page"
+              )
+
+  private def readVehicleProjectionServicePage(
+      connection: Connection,
+      after: Option[RealtimeProjectionServiceCursor],
+      cutoff: Instant,
+      maximumRows: Int
+  ): Vector[RealtimeProjectionWork] =
+    val cursor = projectionServiceAfter(after, 0)
+    query(
+      connection,
+      s"""SELECT intent.provider_id, intent.namespace_kind,
+         |       intent.namespace_value, intent.vehicle_id,
+         |       state.projection_revision, intent.projection_revision,
+         |       jsonb_build_object(
+         |         'providerId', state.provider_id,
+         |         'datasetId', state.position_dataset_id,
+         |         'namespaceKind', state.namespace_kind,
+         |         'namespace', state.namespace_value,
+         |         'vehicleId', state.vehicle_id,
+         |         'position', jsonb_build_object(
+         |           'longitude', ST_X(state.position),
+         |           'latitude', ST_Y(state.position)
+         |         ),
+         |         'positionObservedAt', state.position_observed_at,
+         |         'positionReceivedAt', state.position_received_at,
+         |         'positionEvidence', state.position_evidence,
+         |         'status', CASE WHEN state.status_observation_id IS NULL THEN NULL
+         |           ELSE jsonb_strip_nulls(jsonb_build_object(
+         |             'observedAt', state.status_observed_at,
+         |             'receivedAt', state.status_received_at,
+         |             'tripInstanceId', state.status_trip_instance_id,
+         |             'stopNamespaceKind', state.status_stop_namespace_kind,
+         |             'stopNamespace', state.status_stop_namespace_value,
+         |             'stopId', state.status_stop_id,
+         |             'stopSequence', state.status_stop_sequence,
+         |             'occupancy', state.status_occupancy,
+         |             'vehicleStopStatus', state.status_vehicle_stop_status
+         |           )) END,
+         |         'revision', state.projection_revision
+         |       )::text,
+         |       CASE WHEN GREATEST(state.position_received_at,
+         |           COALESCE(state.status_received_at, state.position_received_at))
+         |           + interval '300 seconds' > clock_timestamp()
+         |         THEN GREATEST(0, LEAST(300000, FLOOR(EXTRACT(EPOCH FROM
+         |           GREATEST(state.position_received_at,
+         |             COALESCE(state.status_received_at, state.position_received_at))
+         |           + interval '300 seconds' - clock_timestamp()) * 1000)::bigint))
+         |         ELSE 0 END,
+         |       intent.requested_at
+         |FROM toolycity.realtime_projection_intent AS intent
+         |JOIN toolycity.realtime_latest_vehicle_state AS state
+         |  USING (provider_id, namespace_kind, namespace_value, vehicle_id)
+         |WHERE intent.requested_at <= ?
+         |  ${cursor.sql}
+         |ORDER BY intent.requested_at, intent.provider_id COLLATE "C",
+         |         intent.namespace_kind COLLATE "C",
+         |         intent.namespace_value COLLATE "C",
+         |         intent.vehicle_id COLLATE "C"
+         |LIMIT ?""".stripMargin
+    ) { statement =>
+      statement.setTimestamp(1, Timestamp.from(cutoff))
+      statement.setInt(cursor.bind(statement, 2), maximumRows)
+    } { result =>
+      RealtimeProjectionWork(
+        RealtimeProjectionTarget.Vehicle(
+          result.getString(1),
+          result.getString(2),
+          result.getString(3),
+          result.getString(4)
+        ),
+        result.getLong(5),
+        result.getLong(6),
+        Some(result.getString(7)),
+        result.getLong(8),
+        result.getTimestamp(9).toInstant
+      )
+    }
+
+  private def readTypedProjectionServicePage(
+      connection: Connection,
+      capability: String,
+      familyRank: Int,
+      after: Option[RealtimeProjectionServiceCursor],
+      cutoff: Instant,
+      maximumRows: Int
+  ): Vector[RealtimeProjectionWork] =
+    val cursor = projectionServiceAfter(after, familyRank)
+    query(
+      connection,
+      s"""SELECT intent.provider_id, intent.dataset_id, intent.feed_id,
+         |       intent.feed_scope_id, intent.capability, intent.entity_key,
+         |       state.current_revision, intent.projection_revision,
+         |       CASE WHEN state.is_active
+         |          AND state.expires_at > clock_timestamp()
+         |         THEN jsonb_build_object(
+         |           'providerId', state.provider_id,
+         |           'datasetId', state.dataset_id,
+         |           'feedId', state.feed_id,
+         |           'capability', state.capability,
+         |           'entityKey', state.entity_key,
+         |           'payload', state.payload,
+         |           'sourceObservedAt', state.source_observed_at,
+         |           'sourcePublishedAt', state.source_published_at,
+         |           'sourceReceivedAt', state.source_received_at,
+         |           'sourceQuality', state.source_quality,
+         |           'expiresAt', state.expires_at,
+         |           'revision', state.current_revision
+         |         )::text
+         |         ELSE NULL END,
+         |       CASE WHEN state.is_active
+         |          AND state.expires_at > clock_timestamp()
+         |         THEN GREATEST(0, LEAST(86400000,
+         |           FLOOR(EXTRACT(EPOCH FROM state.expires_at - clock_timestamp()) * 1000)::bigint
+         |         )) ELSE 0 END,
+         |       intent.requested_at
+         |FROM toolycity.realtime_typed_projection_intent AS intent
+         |JOIN toolycity.realtime_typed_entity_state AS state
+         |  USING (provider_id, dataset_id, feed_id, feed_scope_id, capability, entity_key)
+         |WHERE intent.capability = ? AND intent.requested_at <= ?
+         |  ${cursor.sql}
+         |ORDER BY intent.requested_at, intent.provider_id COLLATE "C",
+         |         intent.dataset_id COLLATE "C", intent.feed_id COLLATE "C",
+         |         intent.feed_scope_id, intent.entity_key COLLATE "C"
+         |LIMIT ?""".stripMargin
+    ) { statement =>
+      statement.setString(1, capability)
+      statement.setTimestamp(2, Timestamp.from(cutoff))
+      statement.setInt(cursor.bind(statement, 3), maximumRows)
+    } { result =>
+      RealtimeProjectionWork(
+        RealtimeProjectionTarget.Typed(
+          result.getString(1),
+          result.getString(2),
+          result.getString(3),
+          result.getLong(4),
+          result.getString(5),
+          result.getString(6)
+        ),
+        result.getLong(7),
+        result.getLong(8),
+        Option(result.getString(9)),
+        result.getLong(10),
+        result.getTimestamp(11).toInstant
+      )
+    }
+
+  private def mergeProjectionServiceWork(
+      families: Vector[Vector[RealtimeProjectionWork]],
+      maximumRows: Int
+  ): Vector[RealtimeProjectionWork] =
+    families.flatten
+      .sortWith { (left, right) =>
+        val requestedAt = left.requestedAt.compareTo(right.requestedAt)
+        if requestedAt != 0 then requestedAt < 0
+        else
+          projectionFamilyRank(left.target) < projectionFamilyRank(right.target)
+      }
+      .take(maximumRows)
+
   private def readTypedProjectionWork(
       connection: Connection,
       capability: String,
@@ -953,14 +1274,17 @@ final class RealtimeRepository private (
       }
 
   def acknowledgeRealtimeProjection(
-      work: RealtimeProjectionWork
+      work: RealtimeProjectionWork,
+      ownerGeneration: Long
   ): IO[Boolean] =
-    acknowledgeRealtimeProjections(Vector(work)).map(_.head)
+    acknowledgeRealtimeProjections(Vector(work), ownerGeneration).map(_.head)
 
   def acknowledgeRealtimeProjections(
-      works: Vector[RealtimeProjectionWork]
+      works: Vector[RealtimeProjectionWork],
+      ownerGeneration: Long
   ): IO[Vector[Boolean]] =
-    if works == null || works.size > MaxProjectionAcknowledgements ||
+    if ownerGeneration <= 0L || works == null ||
+      works.size > MaxProjectionAcknowledgements ||
       works.exists(work =>
         work == null || work.target == null || work.revision <= 0L ||
           work.intentRevision <= 0L
@@ -972,20 +1296,21 @@ final class RealtimeRepository private (
     else if works.isEmpty then IO.pure(Vector.empty)
     else
       transactions.transaction(connection =>
-        acknowledgeRealtimeProjections(connection, works)
+        acknowledgeRealtimeProjections(connection, works, ownerGeneration)
       )
 
   private val MaxProjectionAcknowledgements = 64
 
   private def acknowledgeRealtimeProjections(
       connection: Connection,
-      works: Vector[RealtimeProjectionWork]
+      works: Vector[RealtimeProjectionWork],
+      ownerGeneration: Long
   ): Vector[Boolean] =
     works.map { work =>
       query(
         connection,
-        """SELECT toolycity.acknowledge_realtime_projection(
-          |  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        """SELECT toolycity.acknowledge_realtime_projection_owned(
+          |  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
           |)""".stripMargin
       ) { statement =>
         work.target match
@@ -1025,6 +1350,7 @@ final class RealtimeRepository private (
             statement.setString(10, entityKey)
         statement.setLong(11, work.revision)
         statement.setLong(12, work.intentRevision)
+        statement.setLong(13, ownerGeneration)
       }(_.getBoolean(1)).headOption.getOrElse(false)
     }
 

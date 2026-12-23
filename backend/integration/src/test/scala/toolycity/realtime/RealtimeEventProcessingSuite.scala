@@ -285,6 +285,19 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
         )
     }
 
+  private def withProjectionOwner[A](database: Database)(
+      use: Long => IO[A]
+  ): IO[A] =
+    database.realtimeProjectionOwnership.use {
+      case None =>
+        IO.raiseError(
+          new IllegalStateException(
+            "test projection owner was not acquired"
+          )
+        )
+      case Some(owner) => use(owner.generation)
+    }
+
   private def awaitCommittedOffset(
       bootstrapServers: String,
       partition: TopicPartition,
@@ -305,6 +318,21 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
         committed = Option(offsets.get(partition)).map(_.offset())
         if committed.forall(_ < expectedNextOffset) then Thread.sleep(25L)
       committed.getOrElse(-1L)
+    }
+  }
+
+  private def committedOffsetNow(
+      bootstrapServers: String,
+      partition: TopicPartition
+  ): IO[Option[Long]] = IO.blocking {
+    val properties = new Properties()
+    properties.put("bootstrap.servers", bootstrapServers)
+    Using.resource(AdminClient.create(properties)) { admin =>
+      val offsets = admin
+        .listConsumerGroupOffsets("toolycity-realtime-consumer-v1")
+        .partitionsToOffsetAndMetadata()
+        .get(5L, TimeUnit.SECONDS)
+      Option(offsets.get(partition)).map(_.offset())
     }
   }
 
@@ -372,6 +400,27 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
         }
       }
     }
+
+  private def terminateBackend(
+      fixture: IntegrationServices.Postgres,
+      backendPid: Int
+  ): IO[Boolean] = IO.blocking {
+    val source = fixture.database.target.dataSource(fixture.admin)
+    Using.resource(source.getConnection()) { connection =>
+      Using.resource(
+        connection.prepareStatement("SELECT pg_terminate_backend(?)")
+      ) { statement =>
+        statement.setInt(1, backendPid)
+        Using.resource(statement.executeQuery()) { result =>
+          if !result.next() then
+            throw new IllegalStateException(
+              "PostgreSQL did not return the session termination result"
+            )
+          result.getBoolean(1)
+        }
+      }
+    }
+  }
 
   private def withDatabase[A](
       use: Database => IO[A]
@@ -650,22 +699,25 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
         }
         expiredWork <- database.realtime.readRealtimeProjectionBatch(10)
         blockedByIntent <- database.realtime.cleanupExpiredTypedCurrentState(10)
-        _ <- database.realtime.acknowledgeRealtimeProjections(
-          expiredWork.filter {
-            _.target match
-              case RealtimeProjectionTarget.Typed(
-                    providerId,
-                    _,
-                    _,
-                    _,
-                    capability,
-                    _
-                  ) =>
-                providerId == "publisher-fixture" &&
-                capability == "trip_updates"
-              case _ => false
-          }
-        )
+        _ <- withProjectionOwner(database) { ownerGeneration =>
+          database.realtime.acknowledgeRealtimeProjections(
+            expiredWork.filter {
+              _.target match
+                case RealtimeProjectionTarget.Typed(
+                      providerId,
+                      _,
+                      _,
+                      _,
+                      capability,
+                      _
+                    ) =>
+                  providerId == "publisher-fixture" &&
+                  capability == "trip_updates"
+                case _ => false
+            },
+            ownerGeneration
+          )
+        }
         cleaned <- database.realtime.cleanupExpiredTypedCurrentState(10)
         remaining <- database.transaction { connection =>
           scalar(
@@ -808,7 +860,8 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
               )
             )
             oldAck <- database.realtime.acknowledgeRealtimeProjection(
-              staleTripWork
+              staleTripWork,
+              1L
             )
             latestPending <- database.realtime.readRealtimeProjectionBatch(10)
             latestTripWork = latestPending
@@ -824,7 +877,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
             }
             _ <- latestPending.traverse_ { work =>
               val (revisionKey, valueKey) =
-                RealtimeProjectionWorker.redisKeys(work.target)
+                RealtimeProjectionWorker.redisKeys(work.target, 1L)
               val legacyRevisionKey = revisionKey.replace(":v2:", ":v1:")
               val legacyValueKey = valueKey.replace(":v2:", ":v1:")
               redis.set(legacyRevisionKey, f"${Long.MaxValue}%019d") *>
@@ -853,7 +906,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                   latestPending
                     .traverse { work =>
                       val (revisionKey, valueKey) =
-                        RealtimeProjectionWorker.redisKeys(work.target)
+                        RealtimeProjectionWorker.redisKeys(work.target, 1L)
                       val legacyRevisionKey =
                         revisionKey.replace(":v2:", ":v1:")
                       val legacyValueKey = valueKey.replace(":v2:", ":v1:")
@@ -893,8 +946,27 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                       IO.sleep(25.millis) *> awaitHealthy(remaining - 1)
                     case false => IO.pure(false)
                   }
+                def awaitUnavailable(
+                    candidate: RealtimeProjectionWorker,
+                    remaining: Int
+                ): IO[Boolean] =
+                  candidate.failures.flatMap {
+                    case failures if failures > 0L =>
+                      candidate.healthy.map(healthy => !healthy)
+                    case _ if remaining > 0 =>
+                      IO.sleep(25.millis) *>
+                        awaitUnavailable(candidate, remaining - 1)
+                    case _ => IO.pure(false)
+                  }
                 for
-                  overlappingWorker <- RealtimeProjectionWorker
+                  primaryHealthy <- awaitHealthy(100)
+                  _ <- IO(
+                    assert(
+                      primaryHealthy,
+                      "primary projection worker is not healthy"
+                    )
+                  )
+                  overlappingUnavailable <- RealtimeProjectionWorker
                     .resource(
                       database,
                       redis,
@@ -902,20 +974,17 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                         "toolycity.overlapping-test-projector"
                       )
                     )
-                    .use(_ => IO.unit)
-                    .attempt
+                    .use(candidate => awaitUnavailable(candidate, 100))
                   _ <- IO(
                     assert(
-                      overlappingWorker.left.toOption.exists(
-                        _.getMessage
-                          .contains("another realtime projection worker")
-                      )
+                      overlappingUnavailable,
+                      "a second projection worker became healthy while the lease was owned"
                     )
                   )
                   _ <- legacyValuesPreserved
                   values <- latestPending.traverse { work =>
                     val (revisionKey, payloadKey) =
-                      RealtimeProjectionWorker.redisKeys(work.target)
+                      RealtimeProjectionWorker.redisKeys(work.target, 1L)
                     val payload =
                       work.payload.traverse(_ => awaitValue(payloadKey, 100))
                     val revision = awaitRevision(
@@ -998,7 +1067,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
           "vehicle-noop"
         )
         val (revisionKey, payloadKey) =
-          RealtimeProjectionWorker.redisKeys(target)
+          RealtimeProjectionWorker.redisKeys(target, 1L)
         val markerTtlSeconds = 3600L
         val payloadTtlMillis = 5000L
 
@@ -1178,15 +1247,18 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
           .void
 
       def acknowledgeBatch(batch: Vector[RealtimeProjectionWork]): IO[Unit] =
-        database.realtime.acknowledgeRealtimeProjections(batch).flatMap {
-          acknowledgements =>
-            if acknowledgements.forall(_ == true) then IO.unit
-            else
-              IO.raiseError(
-                new IllegalStateException(
-                  "fairness test failed to acknowledge current work"
+        withProjectionOwner(database) { ownerGeneration =>
+          database.realtime
+            .acknowledgeRealtimeProjections(batch, ownerGeneration)
+            .flatMap { acknowledgements =>
+              if acknowledgements.forall(_ == true) then IO.unit
+              else
+                IO.raiseError(
+                  new IllegalStateException(
+                    "fairness test failed to acknowledge current work"
+                  )
                 )
-              )
+            }
         }
 
       def isHotVehicle(work: RealtimeProjectionWork): Boolean =
@@ -1400,6 +1472,499 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
   }
 
   test(
+    "projection service cursor survives deletion and defers post-cutoff inserts to the next sweep"
+  ) {
+    val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val oldAt = now.minusSeconds(20L)
+    val tiedAt = now.minusSeconds(10L)
+    val vehicleA = RealtimePublisherFixtures.vehicleSnapshotAt(
+      oldAt.minusSeconds(1L),
+      oldAt,
+      vehicleValue = "cursor-vehicle-a"
+    )
+    val vehicleB = RealtimePublisherFixtures.vehicleSnapshotAt(
+      oldAt.minusSeconds(1L),
+      oldAt,
+      vehicleValue = "cursor-vehicle-b"
+    )
+    val trip = RealtimePublisherFixtures.tripSnapshotAt(oldAt, oldAt)
+    val alert = RealtimePublisherFixtures.alertSnapshotAt(oldAt, oldAt)
+
+    withDatabase { database =>
+      for
+        _ <- database.realtime.processVehicleEvent(
+          vehicleA,
+          identity(eventFor(vehicleA), oldAt, 301L)
+        )
+        _ <- database.realtime.processVehicleEvent(
+          vehicleB,
+          identity(eventFor(vehicleB), oldAt, 302L)
+        )
+        _ <- database.realtime.processTripUpdateEvent(
+          trip,
+          identity(
+            eventFor(trip),
+            oldAt,
+            303L,
+            RealtimeEventConsumer.TripUpdateTopic
+          )
+        )
+        _ <- database.realtime.processServiceAlertEvent(
+          alert,
+          identity(
+            eventFor(alert),
+            oldAt,
+            304L,
+            RealtimeEventConsumer.ServiceAlertTopic
+          )
+        )
+        _ <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              "UPDATE toolycity.realtime_projection_intent SET requested_at = ? " +
+                "WHERE provider_id = 'publisher-fixture'"
+            )
+          ) { statement =>
+            statement.setTimestamp(1, java.sql.Timestamp.from(tiedAt))
+            statement.executeUpdate()
+          }
+          Using.resource(
+            connection.prepareStatement(
+              "UPDATE toolycity.realtime_typed_projection_intent SET requested_at = ? " +
+                "WHERE provider_id = 'publisher-fixture'"
+            )
+          ) { statement =>
+            statement.setTimestamp(1, java.sql.Timestamp.from(tiedAt))
+            statement.executeUpdate()
+          }
+        }
+        result <- database.realtimeProjectionOwnership.use {
+          case None =>
+            IO.raiseError(
+              new IllegalStateException(
+                "test projection owner was not acquired"
+              )
+            )
+          case Some(owner) =>
+            for
+              first <- database.realtime
+                .readRealtimeProjectionServicePage(None, None, 2)
+              _ <- IO {
+                assertEquals(first.works.size, 2)
+                assert(first.works.forall {
+                  _.target match
+                    case RealtimeProjectionTarget.Vehicle(_, _, _, _) => true
+                    case _                                            => false
+                })
+              }
+              cursor = RealtimeProjectionServiceCursor(
+                first.works.last.requestedAt,
+                first.works.last.target
+              )
+              removed <- database.realtime.acknowledgeRealtimeProjections(
+                first.works,
+                owner.generation
+              )
+              lateVehicle = RealtimePublisherFixtures.vehicleSnapshotAt(
+                now.minusSeconds(1L),
+                now,
+                vehicleValue = "cursor-late-insert"
+              )
+              _ <- database.realtime.processVehicleEvent(
+                lateVehicle,
+                identity(eventFor(lateVehicle), now, 305L)
+              )
+              second <- database.realtime
+                .readRealtimeProjectionServicePage(
+                  Some(cursor),
+                  Some(first.cutoff),
+                  2
+                )
+              secondAck <- database.realtime.acknowledgeRealtimeProjections(
+                second.works,
+                owner.generation
+              )
+              exhausted <- database.realtime
+                .readRealtimeProjectionServicePage(
+                  Some(
+                    RealtimeProjectionServiceCursor(
+                      second.works.last.requestedAt,
+                      second.works.last.target
+                    )
+                  ),
+                  Some(first.cutoff),
+                  2
+                )
+              nextSweep <- database.realtime
+                .readRealtimeProjectionServicePage(None, None, 64)
+              _ <- IO {
+                assert(removed.forall(_ == true))
+                assertEquals(second.works.size, 2)
+                assertEquals(
+                  second.works
+                    .flatMap(_.target match
+                      case RealtimeProjectionTarget.Typed(
+                            _,
+                            _,
+                            _,
+                            _,
+                            capability,
+                            _
+                          ) =>
+                        Some(capability)
+                      case _ => None)
+                    .toSet,
+                  Set("trip_updates", "service_alerts")
+                )
+                assert(second.works.forall(_.requestedAt == tiedAt))
+                assert(secondAck.forall(_ == true))
+                assert(exhausted.works.isEmpty)
+                assertEquals(nextSweep.works.size, 1)
+                assert(nextSweep.works.exists {
+                  case RealtimeProjectionWork(
+                        RealtimeProjectionTarget.Vehicle(
+                          _,
+                          _,
+                          _,
+                          "cursor-late-insert"
+                        ),
+                        _,
+                        _,
+                        _,
+                        _,
+                        _
+                      ) =>
+                    true
+                  case _ => false
+                })
+              }
+            yield ()
+        }
+      yield result
+    }
+  }
+
+  test(
+    "projection worker serves cold typed intents after repeated hot full-batch conflicts"
+  ) {
+    val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val firstPendingAt = now.minusSeconds(30L)
+    val coldPendingAt = now.minusSeconds(20L)
+    val hotCount = 128
+    val hotVehicles = Vector.tabulate(hotCount) { index =>
+      val suffix = f"$index%03d"
+      RealtimePublisherFixtures.vehicleSnapshotAt(
+        now.minusSeconds(31L),
+        now.minusSeconds(30L),
+        vehicleValue = s"hot-sweep-$suffix",
+        entityValue = s"hot-sweep-entity-$suffix"
+      )
+    }
+    val coldTrip = RealtimePublisherFixtures.tripSnapshotAt(
+      now.minusSeconds(19L),
+      now.minusSeconds(19L),
+      entityValue = "cold-sweep-trip"
+    )
+    val coldAlert = RealtimePublisherFixtures.alertSnapshotAt(
+      now.minusSeconds(19L),
+      now.minusSeconds(19L),
+      entityValue = "cold-sweep-alert"
+    )
+    val lateVehicle = RealtimePublisherFixtures.vehicleSnapshotAt(
+      now.plusSeconds(1L).minusSeconds(1L),
+      now.plusSeconds(1L),
+      vehicleValue = "late-sweep-insert",
+      entityValue = "late-sweep-insert-entity"
+    )
+    val logger =
+      Slf4jLogger.getLoggerFromName[IO]("toolycity.projection-fairness-test")
+
+    IntegrationServices.postgres.use { fixture =>
+      for
+        metrics <- IntegrationServices.runtimeMetrics
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { database =>
+          database.catalog
+            .registerProviderMetadata(RealtimePublisherFixtures.metadata) *>
+            IntegrationServices.redis.use { (_, cacheConfig) =>
+              Cache.resource(cacheConfig).use { redis =>
+                for
+                  _ <- hotVehicles.zipWithIndex.traverse_ {
+                    case (snapshot, index) =>
+                      database.realtime
+                        .processVehicleEvent(
+                          snapshot,
+                          identity(eventFor(snapshot), now, index.toLong)
+                        )
+                        .void
+                  }
+                  _ <- database.realtime
+                    .processTripUpdateEvent(
+                      coldTrip,
+                      identity(
+                        eventFor(coldTrip),
+                        now,
+                        1000L,
+                        RealtimeEventConsumer.TripUpdateTopic
+                      )
+                    )
+                    .void
+                  _ <- database.realtime
+                    .processServiceAlertEvent(
+                      coldAlert,
+                      identity(
+                        eventFor(coldAlert),
+                        now,
+                        1001L,
+                        RealtimeEventConsumer.ServiceAlertTopic
+                      )
+                    )
+                    .void
+                  seeded <- database.transaction { connection =>
+                    val vehicleRows = Using.resource(
+                      connection.prepareStatement(
+                        "UPDATE toolycity.realtime_projection_intent " +
+                          "SET requested_at = ? WHERE provider_id = 'publisher-fixture' " +
+                          "AND vehicle_id LIKE 'hot-sweep-%'"
+                      )
+                    ) { statement =>
+                      statement.setTimestamp(
+                        1,
+                        java.sql.Timestamp.from(firstPendingAt)
+                      )
+                      statement.executeUpdate()
+                    }
+                    val typedRows = Using.resource(
+                      connection.prepareStatement(
+                        "UPDATE toolycity.realtime_typed_projection_intent " +
+                          "SET requested_at = ? WHERE provider_id = 'publisher-fixture' " +
+                          "AND capability IN ('trip_updates', 'service_alerts')"
+                      )
+                    ) { statement =>
+                      statement.setTimestamp(
+                        1,
+                        java.sql.Timestamp.from(coldPendingAt)
+                      )
+                      statement.executeUpdate()
+                    }
+                    vehicleRows -> typedRows
+                  }
+                  _ <- IO(assertEquals(seeded, (hotCount, 2)))
+                  batches <- Ref.of[IO, Vector[Vector[String]]](Vector.empty)
+                  updatedTargets <- Ref.of[IO, Set[String]](Set.empty)
+                  agePreserved <- Ref.of[IO, Option[Long]](None)
+                  lateInserted <- Ref.of[IO, Boolean](false)
+                  coldServed <- Deferred[IO, Unit]
+                  describe = (work: RealtimeProjectionWork) =>
+                    work.target match
+                      case RealtimeProjectionTarget.Vehicle(
+                            _,
+                            _,
+                            _,
+                            vehicleId
+                          ) =>
+                        s"vehicle:$vehicleId"
+                      case RealtimeProjectionTarget.Typed(
+                            _,
+                            _,
+                            _,
+                            _,
+                            capability,
+                            entityKey
+                          ) =>
+                        s"$capability:$entityKey"
+                  updateHot = (work: RealtimeProjectionWork) =>
+                    work.target match
+                      case RealtimeProjectionTarget.Vehicle(
+                            _,
+                            _,
+                            _,
+                            vehicleId
+                          ) if vehicleId.startsWith("hot-sweep-") =>
+                        updatedTargets
+                          .modify { current =>
+                            if current.contains(vehicleId) then current -> false
+                            else current + vehicleId -> true
+                          }
+                          .flatMap {
+                            case false => IO.unit
+                            case true  =>
+                              val suffix = vehicleId.stripPrefix("hot-sweep-")
+                              val index = suffix.toInt
+                              val receivedAt = now
+                                .plusSeconds(2L)
+                                .plusNanos(index.toLong * 1000L)
+                              val snapshot =
+                                RealtimePublisherFixtures.vehicleSnapshotAt(
+                                  receivedAt.minusSeconds(5L),
+                                  receivedAt,
+                                  vehicleValue = vehicleId,
+                                  entityValue = s"hot-sweep-entity-$suffix"
+                                )
+                              database.realtime
+                                .processVehicleEvent(
+                                  snapshot,
+                                  identity(
+                                    eventFor(snapshot),
+                                    receivedAt,
+                                    10_000L + index
+                                  )
+                                )
+                                .flatMap { outcome =>
+                                  IO(
+                                    assert(
+                                      outcome.isInstanceOf[
+                                        RealtimeProcessingOutcome.Applied
+                                      ]
+                                    )
+                                  )
+                                }
+                          }
+                      case _ => IO.unit
+                  beforeAcknowledge = (works: Vector[RealtimeProjectionWork]) =>
+                    for
+                      pageNumber <- batches
+                        .updateAndGet(_ :+ works.map(describe))
+                        .map(_.size)
+                      _ <- works.traverse_(updateHot)
+                      _ <-
+                        if pageNumber == 1 then
+                          database
+                            .transaction { connection =>
+                              Using.resource(
+                                connection.prepareStatement(
+                                  "SELECT count(*) FROM toolycity.realtime_projection_intent " +
+                                    "WHERE provider_id = 'publisher-fixture' " +
+                                    "AND vehicle_id LIKE 'hot-sweep-%' AND requested_at = ?"
+                                )
+                              ) { statement =>
+                                statement.setTimestamp(
+                                  1,
+                                  java.sql.Timestamp.from(firstPendingAt)
+                                )
+                                Using.resource(statement.executeQuery()) {
+                                  result =>
+                                    if !result.next() then
+                                      throw new IllegalStateException(
+                                        "first pending age query returned no result"
+                                      )
+                                    result.getLong(1)
+                                }
+                              }
+                            }
+                            .flatMap(count => agePreserved.set(Some(count)))
+                        else IO.unit
+                      insertLate <- lateInserted.getAndSet(true)
+                      _ <-
+                        if !insertLate then
+                          database.realtime
+                            .processVehicleEvent(
+                              lateVehicle,
+                              identity(
+                                eventFor(lateVehicle),
+                                now.plusSeconds(1L),
+                                20_000L
+                              )
+                            )
+                            .void
+                        else IO.unit
+                      _ <-
+                        if works.exists(_.target match
+                            case RealtimeProjectionTarget
+                                  .Typed(_, _, _, _, _, _) =>
+                              true
+                            case _ => false)
+                        then coldServed.complete(()).void
+                        else IO.unit
+                    yield ()
+                  _ <- RealtimeProjectionWorker
+                    .resourceWithProjectionBatchHook(
+                      database,
+                      redis,
+                      logger,
+                      beforeAcknowledge,
+                      Some(metrics)
+                    )
+                    .use { worker =>
+                      for
+                        _ <- coldServed.get.timeout(60.seconds)
+                        _ <- awaitProjectionBacklog(database, 2400)
+                        vehicleRepairs <- database.realtime
+                          .readRealtimeVehicleProjectionRepairPage(None, 256)
+                        typedRepairs <- database.realtime
+                          .readRealtimeTypedProjectionRepairPage(None, 256)
+                        projected = vehicleRepairs ++ typedRepairs
+                        finalValues <- projected.traverse { work =>
+                          val (revisionKey, valueKey) =
+                            RealtimeProjectionWorker.redisKeys(
+                              work.target,
+                              worker.ownerGeneration
+                            )
+                          (redis.get(revisionKey), redis.get(valueKey)).tupled
+                        }
+                        backlog <- database.realtime.realtimeProjectionBacklog
+                        history <- batches.get
+                        updated <- updatedTargets.get
+                        preservedAge <- agePreserved.get
+                        rendered <- metrics.renderedMetrics
+                        _ <- IO {
+                          assertEquals(
+                            history.take(3).map(_.size),
+                            Vector(64, 64, 2)
+                          )
+                          assert(
+                            history
+                              .take(2)
+                              .flatten
+                              .forall(
+                                _.startsWith("vehicle:hot-sweep-")
+                              )
+                          )
+                          assert(
+                            history(2).exists(_.startsWith("trip_updates:"))
+                          )
+                          assert(
+                            history(2).exists(_.startsWith("service_alerts:"))
+                          )
+                          assert(
+                            history
+                              .drop(3)
+                              .flatten
+                              .contains(
+                                "vehicle:late-sweep-insert"
+                              )
+                          )
+                          assertEquals(updated.size, hotCount)
+                          assertEquals(preservedAge, Some(hotCount.toLong))
+                          val deferredPrefix =
+                            "toolycity_realtime_projection_operations_total{outcome=\"deferred\"} "
+                          val deferred = rendered.linesIterator
+                            .find(_.startsWith(deferredPrefix))
+                            .flatMap(_.drop(deferredPrefix.length).toLongOption)
+                            .getOrElse(0L)
+                          assert(deferred >= hotCount)
+                          assertEquals(backlog.pendingKeys, 0L)
+                          assertEquals(projected.size, hotCount + 3)
+                          projected.zip(finalValues).foreach {
+                            case (work, (marker, payload)) =>
+                              assertEquals(
+                                marker,
+                                Some(f"${work.revision}%019d")
+                              )
+                              assertEquals(payload, work.payload)
+                          }
+                        }
+                      yield ()
+                    }
+                yield ()
+              }
+            }
+        }
+      yield ()
+    }
+  }
+
+  test(
     "typed revisions survive purge and reappearance with V1 and lost V2 markers"
   ) {
     val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
@@ -1422,7 +1987,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
               remaining: Int
           ): IO[Option[String]] =
             val (revisionKey, valueKey) =
-              RealtimeProjectionWorker.redisKeys(target)
+              RealtimeProjectionWorker.redisKeys(target, 1L)
             (redis.get(revisionKey), redis.get(valueKey)).tupled.flatMap {
               case (Some(actual), payload)
                   if actual == f"$revision%019d" &&
@@ -1506,7 +2071,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
             }
             _ <- Vector(tripWork, alertWork).traverse_ { work =>
               val (revisionKey, valueKey) =
-                RealtimeProjectionWorker.redisKeys(work.target)
+                RealtimeProjectionWorker.redisKeys(work.target, 1L)
               val legacyRevisionKey = revisionKey.replace(":v2:", ":v1:")
               val legacyValueKey = valueKey.replace(":v2:", ":v1:")
               redis.set(legacyRevisionKey, f"${Long.MaxValue}%019d") *>
@@ -1585,7 +2150,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                   )
                   _ <- IO(assertEquals(purged.deletedTombstones, 2))
                   (tripRevisionKey, tripValueKey) =
-                    RealtimeProjectionWorker.redisKeys(tripWork.target)
+                    RealtimeProjectionWorker.redisKeys(tripWork.target, 1L)
                   _ <- redis.del(tripRevisionKey).void *>
                     redis.del(tripValueKey).void
                   reappearedTrip = RealtimePublisherFixtures.tripSnapshotAt(
@@ -1619,13 +2184,13 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                   _ <- awaitEmptyBacklog(200)
                   legacyTrip <- redis.get(
                     RealtimeProjectionWorker
-                      .redisKeys(tripWork.target)
+                      .redisKeys(tripWork.target, 1L)
                       ._1
                       .replace(":v2:", ":v1:")
                   )
                   legacyAlert <- redis.get(
                     RealtimeProjectionWorker
-                      .redisKeys(alertWork.target)
+                      .redisKeys(alertWork.target, 1L)
                       ._1
                       .replace(":v2:", ":v1:")
                   )
@@ -1640,6 +2205,381 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
           yield ()
         }
       }
+    }
+  }
+
+  test(
+    "a former projection owner cannot publish stale vehicle or typed state after takeover"
+  ) {
+    val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val vehicle = RealtimePublisherFixtures.vehicleSnapshotAt(
+      now.minusSeconds(1L),
+      now,
+      vehicleValue = "owner-a-vehicle"
+    )
+    val trip = RealtimePublisherFixtures.tripSnapshotAt(
+      now.minusSeconds(1L),
+      now
+    )
+    val alert = RealtimePublisherFixtures.alertSnapshotAt(
+      now.minusSeconds(1L),
+      now
+    )
+    val logger =
+      Slf4jLogger.getLoggerFromName[IO]("toolycity.projection-owner-fence-test")
+
+    withDatabaseFixture { (database, fixture) =>
+      IntegrationServices.redis.use { (_, cacheConfig) =>
+        Cache.resource(cacheConfig).use { redis =>
+          def awaitHealthy(
+              worker: RealtimeProjectionWorker,
+              remaining: Int = 200
+          ): IO[Unit] =
+            worker.healthy.flatMap {
+              case true                   => IO.unit
+              case false if remaining > 0 =>
+                IO.sleep(25.millis) *> awaitHealthy(worker, remaining - 1)
+              case false =>
+                IO.raiseError(
+                  new java.util.concurrent.TimeoutException(
+                    "projection worker did not become healthy"
+                  )
+                )
+            }
+
+          def awaitOwnershipLoss(
+              worker: RealtimeProjectionWorker,
+              remaining: Int = 200
+          ): IO[Unit] =
+            (worker.healthy, worker.failures).tupled.flatMap {
+              case (false, failures) if failures > 0L => IO.unit
+              case _ if remaining > 0                 =>
+                IO.sleep(25.millis) *> awaitOwnershipLoss(
+                  worker,
+                  remaining - 1
+                )
+              case (healthy, failures) =>
+                IO.raiseError(
+                  new java.util.concurrent.TimeoutException(
+                    s"former projection owner remained active: healthy=$healthy failures=$failures"
+                  )
+                )
+            }
+
+          def delayedWrites(
+              works: Vector[RealtimeProjectionWork],
+              generation: Long,
+              gate: Deferred[IO, Unit],
+              allStaged: Deferred[IO, Unit]
+          ): Resource[IO, Vector[cats.effect.FiberIO[Long]]] =
+            Resource.eval(Ref.of[IO, Int](0)).flatMap { staged =>
+              works.traverse { work =>
+                Resource.make(
+                  (staged.updateAndGet(_ + 1).flatMap { count =>
+                    if count == works.size then allStaged.complete(()).void
+                    else IO.unit
+                  } *> gate.get *> IO.monotonic.flatMap(startedAt =>
+                    RealtimeProjectionWorker.writeProjection(
+                      redis,
+                      work,
+                      generation,
+                      startedAt
+                    )
+                  )).start
+                )(_.cancel)
+              }
+            }
+
+          for
+            vehicleApplied <- database.realtime.processVehicleEvent(
+              vehicle,
+              identity(eventFor(vehicle), now, 91L)
+            )
+            tripApplied <- database.realtime.processTripUpdateEvent(
+              trip,
+              identity(
+                eventFor(trip),
+                now,
+                92L,
+                RealtimeEventConsumer.TripUpdateTopic
+              )
+            )
+            alertApplied <- database.realtime.processServiceAlertEvent(
+              alert,
+              identity(
+                eventFor(alert),
+                now,
+                93L,
+                RealtimeEventConsumer.ServiceAlertTopic
+              )
+            )
+            oldWorks <- database.realtime.readRealtimeProjectionBatch(10)
+            _ <- IO {
+              assert(
+                vehicleApplied.isInstanceOf[RealtimeProcessingOutcome.Applied]
+              )
+              assert(
+                tripApplied.isInstanceOf[
+                  RealtimeProcessingOutcome.AppliedSnapshot
+                ]
+              )
+              assert(
+                alertApplied.isInstanceOf[
+                  RealtimeProcessingOutcome.AppliedSnapshot
+                ]
+              )
+              assertEquals(oldWorks.size, 3)
+              assert(oldWorks.forall(_.payload.nonEmpty))
+            }
+            gate <- Deferred[IO, Unit]
+            allStaged <- Deferred[IO, Unit]
+            _ <- RealtimeProjectionWorker
+              .resource(
+                database,
+                redis,
+                logger
+              )
+              .use { ownerA =>
+                def verifyTakeover(
+                    latestWorks: Vector[RealtimeProjectionWork],
+                    delayed: Vector[cats.effect.FiberIO[Long]],
+                    gate: Deferred[IO, Unit]
+                ): IO[Unit] =
+                  database.realtimeProjectionOwnership.use {
+                    case None =>
+                      IO.raiseError(
+                        new IllegalStateException(
+                          "new projection owner could not take over after session loss"
+                        )
+                      )
+                    case Some(ownerB) =>
+                      for
+                        _ <- IO {
+                          assert(ownerB.generation > ownerA.ownerGeneration)
+                        }
+                        ownerBHealthy <- ownerB.session.isHealthy
+                        _ <- IO(assert(ownerBHealthy))
+                        beforeDelayed <- latestWorks.traverse { work =>
+                          IO.monotonic.flatMap(startedAt =>
+                            RealtimeProjectionWorker.writeProjection(
+                              redis,
+                              work,
+                              ownerB.generation,
+                              startedAt
+                            )
+                          )
+                        }
+                        ownerBKeys = latestWorks.map(work =>
+                          RealtimeProjectionWorker.redisKeys(
+                            work.target,
+                            ownerB.generation
+                          )
+                        )
+                        _ <- ownerBKeys.traverse_ {
+                          case (revisionKey, valueKey) =>
+                            redis
+                              .del(revisionKey)
+                              .void *> redis.del(valueKey).void
+                        }
+                        _ <- gate.complete(()).void
+                        delayedResults <- delayed.traverse(_.joinWithNever)
+                        ownerAKeys = oldWorks.map(work =>
+                          RealtimeProjectionWorker.redisKeys(
+                            work.target,
+                            ownerA.ownerGeneration
+                          )
+                        )
+                        ownerAValues <- ownerAKeys.traverse {
+                          case (_, valueKey) => redis.get(valueKey)
+                        }
+                        ownerBValues <- ownerBKeys.traverse {
+                          case (_, valueKey) => redis.get(valueKey)
+                        }
+                        staleAcks <- database.realtime
+                          .acknowledgeRealtimeProjections(
+                            oldWorks,
+                            ownerA.ownerGeneration
+                          )
+                        pendingAfterOldAck <- database.realtime
+                          .readRealtimeProjectionBatch(10)
+                        _ <- IO {
+                          assert(beforeDelayed.forall(_ > 0L))
+                          assert(delayedResults.forall(_ > 0L))
+                          assert(ownerAValues.forall(_.nonEmpty))
+                          assertEquals(ownerBValues, Vector.fill(3)(None))
+                          assert(staleAcks.forall(_ == false))
+                          assertEquals(pendingAfterOldAck.size, 3)
+                        }
+                        latestWrites <- latestWorks.traverse { work =>
+                          IO.monotonic.flatMap(startedAt =>
+                            RealtimeProjectionWorker.writeProjection(
+                              redis,
+                              work,
+                              ownerB.generation,
+                              startedAt
+                            )
+                          )
+                        }
+                        latestAcks <- database.realtime
+                          .acknowledgeRealtimeProjections(
+                            latestWorks,
+                            ownerB.generation
+                          )
+                        finalMarkers <- latestWorks.traverse { work =>
+                          val (revisionKey, valueKey) =
+                            RealtimeProjectionWorker.redisKeys(
+                              work.target,
+                              ownerB.generation
+                            )
+                          (redis.get(revisionKey), redis.get(valueKey)).tupled
+                        }
+                        backlog <- database.realtime.realtimeProjectionBacklog
+                        _ <- IO {
+                          assert(latestWrites.forall(_ > 0L))
+                          assert(latestAcks.forall(_ == true))
+                          assertEquals(backlog.pendingKeys, 0L)
+                          latestWorks.zip(finalMarkers).foreach {
+                            case (work, (marker, payload)) =>
+                              assertEquals(
+                                marker,
+                                Some(f"${work.revision}%019d")
+                              )
+                              assertEquals(
+                                payload.nonEmpty,
+                                work.payload.nonEmpty
+                              )
+                          }
+                        }
+                      yield ()
+                  }
+
+                for
+                  _ <- awaitProjectionBacklog(database)
+                  _ <- awaitHealthy(ownerA)
+                  migrationWhileOwned <- Database
+                    .migrate(fixture.database.target, fixture.migrator)
+                    .attempt
+                  _ <- IO(assert(migrationWhileOwned.isLeft))
+                  _ <- delayedWrites(
+                    oldWorks,
+                    ownerA.ownerGeneration,
+                    gate,
+                    allStaged
+                  ).use { delayed =>
+                    for
+                      _ <- allStaged.get
+                      ownerBackendPid <- ownerA.ownerBackendPid
+                      terminated <- terminateBackend(fixture, ownerBackendPid)
+                      _ <- IO(
+                        assert(
+                          terminated,
+                          "test did not terminate the projection owner's lock session"
+                        )
+                      )
+                      _ <- awaitOwnershipLoss(ownerA)
+                      latestAt = Instant
+                        .now()
+                        .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+                        .plusNanos(1000L)
+                      latestVehicle = RealtimePublisherFixtures
+                        .vehicleSnapshotAt(
+                          latestAt.minusSeconds(1L),
+                          latestAt,
+                          vehicleValue = "owner-a-vehicle",
+                          entityValue = "owner-b-vehicle-entity"
+                        )
+                      latestTrip = RealtimePublisherFixtures.tripSnapshotAt(
+                        latestAt.minusSeconds(1L),
+                        latestAt
+                      )
+                      latestAlert = RealtimePublisherFixtures.alertSnapshotAt(
+                        latestAt.minusSeconds(1L),
+                        latestAt
+                      )
+                      _ <- database.realtime.processVehicleEvent(
+                        latestVehicle,
+                        identity(eventFor(latestVehicle), latestAt, 94L)
+                      )
+                      _ <- database.realtime.processTripUpdateEvent(
+                        latestTrip,
+                        identity(
+                          eventFor(latestTrip),
+                          latestAt,
+                          95L,
+                          RealtimeEventConsumer.TripUpdateTopic
+                        )
+                      )
+                      _ <- database.realtime.processServiceAlertEvent(
+                        latestAlert,
+                        identity(
+                          eventFor(latestAlert),
+                          latestAt,
+                          96L,
+                          RealtimeEventConsumer.ServiceAlertTopic
+                        )
+                      )
+                      latestWorks <- database.realtime
+                        .readRealtimeProjectionBatch(
+                          10
+                        )
+                      _ <- IO {
+                        assertEquals(latestWorks.size, 3)
+                        assertEquals(
+                          latestWorks.map(_.target).toSet,
+                          oldWorks.map(_.target).toSet
+                        )
+                      }
+                      _ <- verifyTakeover(latestWorks, delayed, gate)
+                    yield ()
+                  }
+                yield ()
+              }
+          yield ()
+        }
+      }
+    }
+  }
+
+  test(
+    "a lost projection owner session cannot acknowledge its pending intent"
+  ) {
+    val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val snapshot = RealtimePublisherFixtures.vehicleSnapshotAt(
+      now.minusSeconds(1L),
+      now,
+      vehicleValue = "owner-session-loss-vehicle"
+    )
+
+    withDatabaseFixture { (database, fixture) =>
+      for
+        _ <- database.realtime.processVehicleEvent(
+          snapshot,
+          identity(eventFor(snapshot), now, 97L)
+        )
+        works <- database.realtime.readRealtimeProjectionBatch(1)
+        _ <- IO(assertEquals(works.size, 1))
+        _ <- database.realtimeProjectionOwnership.use {
+          case None =>
+            IO.raiseError(
+              new IllegalStateException(
+                "projection owner session was unavailable for the regression test"
+              )
+            )
+          case Some(owner) =>
+            for
+              backendPid <- owner.session.backendPid
+              terminated <- terminateBackend(fixture, backendPid)
+              _ <- IO(assert(terminated))
+              acknowledged <- database.realtime
+                .acknowledgeRealtimeProjections(works, owner.generation)
+              backlog <- database.realtime.realtimeProjectionBacklog
+              _ <- IO {
+                assertEquals(acknowledged, Vector(false))
+                assertEquals(backlog.pendingKeys, 1L)
+              }
+            yield ()
+        }
+      yield ()
     }
   }
 
@@ -2645,6 +3585,24 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
     val permanentFailure = new RealtimePersistenceRejected(
       RealtimePersistenceRejectionKind.InvalidStoredData
     )
+    val storageFailureClasses = Vector(
+      StorageAdmissionFailureKind.MeasurementUnavailable ->
+        RealtimeEventConsumer.WorkerFailureClass.StorageDependency,
+      StorageAdmissionFailureKind.MeasurementStale ->
+        RealtimeEventConsumer.WorkerFailureClass.StorageDependency,
+      StorageAdmissionFailureKind.MeasurementIncomplete ->
+        RealtimeEventConsumer.WorkerFailureClass.StorageDependency,
+      StorageAdmissionFailureKind.MeasurementInvalid ->
+        RealtimeEventConsumer.WorkerFailureClass.Fatal,
+      StorageAdmissionFailureKind.CapacityLimited ->
+        RealtimeEventConsumer.WorkerFailureClass.StorageCapacity,
+      StorageAdmissionFailureKind.InvalidRequest ->
+        RealtimeEventConsumer.WorkerFailureClass.Fatal,
+      StorageAdmissionFailureKind.IdentityMismatch ->
+        RealtimeEventConsumer.WorkerFailureClass.Fatal,
+      StorageAdmissionFailureKind.IntegrityViolation ->
+        RealtimeEventConsumer.WorkerFailureClass.Fatal
+    )
 
     IO {
       assertEquals(policy.delayAfter(0, 0.5), 1.second)
@@ -2686,6 +3644,36 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
         RealtimeEventConsumer.classifyWorkerFailure(permanentFailure),
         RealtimeEventConsumer.WorkerFailureClass.Fatal
       )
+      storageFailureClasses.foreach { (kind, expected) =>
+        assertEquals(
+          RealtimeEventConsumer.classifyWorkerFailure(
+            new ScheduleImportFailure(
+              "storage_rejected",
+              "classified storage failure",
+              Some(kind)
+            )
+          ),
+          expected
+        )
+      }
+      assertEquals(
+        RealtimeEventConsumer.classifyWorkerFailure(
+          new RuntimeException(
+            new ScheduleImportFailure(
+              "storage_rejected",
+              "wrapped temporary storage denial",
+              Some(StorageAdmissionFailureKind.MeasurementStale)
+            )
+          )
+        ),
+        RealtimeEventConsumer.WorkerFailureClass.StorageDependency
+      )
+      assertEquals(
+        RealtimeEventConsumer.classifyWorkerFailure(
+          new ScheduleImportFailure("storage_rejected", "untyped failure")
+        ),
+        RealtimeEventConsumer.WorkerFailureClass.Fatal
+      )
       assertEquals(
         RealtimeEventConsumer.classifyWorkerFailure(
           new IllegalArgumentException("invalid configuration")
@@ -2713,7 +3701,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
       fiber <- RealtimeEventConsumer
         .superviseWorker(
           "consumer",
-          markReady =>
+          (markReady, _) =>
             attempts.updateAndGet(_ + 1).flatMap {
               case 1 => IO.raiseError(new RealtimeReceiptCapacityExceeded)
               case 2 =>
@@ -2756,7 +3744,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
       backoffFiber <- RealtimeEventConsumer
         .superviseWorker(
           "consumer",
-          _ =>
+          (_, _) =>
             backoffAttempts.update(_ + 1) *>
               IO.raiseError(new RealtimeReceiptCapacityExceeded),
           backoffHealth,
@@ -2788,7 +3776,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
       attempts <- Ref.of[IO, Int](0)
       _ <- RealtimeEventConsumer.superviseWorker(
         "consumer",
-        _ =>
+        (_, _) =>
           attempts.update(_ + 1) *>
             IO.raiseError(
               new IllegalArgumentException("invalid configuration")
@@ -2940,6 +3928,218 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                     }
                 }
             yield result
+          }
+        }
+      }
+    }
+  }
+
+  test(
+    "consumer resumes the same Kafka offset after temporary storage denial on pool refill"
+  ) {
+    IntegrationServices.kafka.use { kafka =>
+      IntegrationServices.redis.use { (_, cacheConfig) =>
+        withDatabaseFixture { (database, fixture) =>
+          Cache.resource(cacheConfig).use { redis =>
+            val bootstrap = kafka.getBootstrapServers
+            val now = Instant
+              .now()
+              .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+            val snapshot = RealtimePublisherFixtures.vehicleSnapshotAt(
+              now.minusSeconds(30L),
+              now
+            )
+            val logger = Slf4jLogger.getLoggerFromName[IO](
+              "toolycity-realtime-storage-admission-test"
+            )
+            val projectionLogger = Slf4jLogger.getLoggerFromName[IO](
+              "toolycity-realtime-storage-projection-test"
+            )
+            val retryPolicy = RealtimeEventConsumer.SupervisorRetryPolicy(
+              10.millis,
+              40.millis,
+              0.0
+            )
+
+            for
+              metrics <- IntegrationServices.runtimeMetrics
+              _ <- toolycity.KafkaTopicLifecycle.initializeTopics(bootstrap)
+              published <- RealtimeEventPublisher
+                .resource(
+                  bootstrap,
+                  RealtimeSnapshotAdmission.fromCatalog(database.catalog),
+                  RealtimeKafkaStorageAdmission.fixedTopicBudget
+                )
+                .use(_.publish(snapshot))
+              acknowledgement = published.events.head.acknowledgement
+              partition = new TopicPartition(
+                acknowledgement.topic,
+                acknowledgement.partition
+              )
+              lane = s"${acknowledgement.topic}:${acknowledgement.partition}"
+              _ <- (1 to (1000 / 8)).toVector.traverse_(_ =>
+                database.storageAdmission
+                  .reservePooled(8L, 32768L, lane)
+                  .use(_ => IO.unit)
+              )
+              oldPool <- database.transaction { connection =>
+                Using.resource(
+                  connection.prepareStatement(
+                    """SELECT reservation_id
+                      |FROM toolycity.storage_reservation
+                      |WHERE operation_kind = 'realtime_history'
+                      |  AND state = 'active'""".stripMargin
+                  )
+                ) { statement =>
+                  Using.resource(statement.executeQuery()) { result =>
+                    if !result.next() then
+                      throw new AssertionError(
+                        "shared storage pool was not allocated"
+                      )
+                    result.getObject(1, classOf[java.util.UUID])
+                  }
+                }
+              }
+              _ <- IO.blocking(
+                java.nio.file.Files.deleteIfExists(
+                  fixture.storageMeasurementPath
+                )
+              )
+              _ <- RealtimeEventConsumer
+                .resourceWithRetry(
+                  bootstrap,
+                  database,
+                  logger,
+                  Some(metrics),
+                  retryPolicy,
+                  IO.sleep,
+                  IO.pure(0.5)
+                )
+                .use { consumer =>
+                  for
+                    failures <- awaitWorkerEvent(
+                      metrics,
+                      "consumer",
+                      "temporary_failure",
+                      8L
+                    )
+                    retries <- awaitEventOutcome(
+                      metrics,
+                      "vehicle",
+                      "retried",
+                      8L
+                    )
+                    beforeRecovery <- counts(database)
+                    offsetBeforeRecovery <- committedOffsetNow(
+                      bootstrap,
+                      partition
+                    )
+                    oldState <- database.transaction { connection =>
+                      Using.resource(
+                        connection.prepareStatement(
+                          """SELECT state
+                                |FROM toolycity.storage_reservation
+                                |WHERE reservation_id = ?""".stripMargin
+                        )
+                      ) { statement =>
+                        statement.setObject(1, oldPool)
+                        Using.resource(statement.executeQuery()) { result =>
+                          if !result.next() then
+                            throw new AssertionError(
+                              "retired storage pool disappeared"
+                            )
+                          result.getString(1)
+                        }
+                      }
+                    }
+                    activePoolsBeforeRecovery <- database.transaction {
+                      connection =>
+                        Using.resource(
+                          connection.prepareStatement(
+                            """SELECT count(*)
+                                  |FROM toolycity.storage_reservation
+                                  |WHERE operation_kind = 'realtime_history'
+                                  |  AND state = 'active'""".stripMargin
+                          )
+                        ) { statement =>
+                          Using.resource(statement.executeQuery()) { result =>
+                            if !result.next() then
+                              throw new AssertionError(
+                                "active pool count query returned no row"
+                              )
+                            result.getLong(1)
+                          }
+                        }
+                    }
+                    healthBeforeRecovery <- consumer.healthy
+                    _ <- IO {
+                      assert(failures >= 8L)
+                      assert(retries >= 8L)
+                      assertEquals(beforeRecovery, (0L, 0L, 0L))
+                      assertEquals(offsetBeforeRecovery, None)
+                      assertEquals(oldState, "released")
+                      assertEquals(activePoolsBeforeRecovery, 0L)
+                      assertEquals(healthBeforeRecovery, false)
+                    }
+                    _ <- IntegrationServices.restoreStorageMeasurementIdentity(
+                      fixture
+                    )
+                    afterRecovery <- awaitCounts(database, 1L)
+                    _ <- awaitConsumerHealthy(consumer)
+                    committed <- awaitCommittedOffset(
+                      bootstrap,
+                      partition,
+                      acknowledgement.offset + 1L
+                    )
+                    currentPool <- database.transaction { connection =>
+                      Using.resource(
+                        connection.prepareStatement(
+                          """SELECT reservation_id
+                                |FROM toolycity.storage_reservation
+                                |WHERE operation_kind = 'realtime_history'
+                                |  AND state = 'active'""".stripMargin
+                        )
+                      ) { statement =>
+                        Using.resource(statement.executeQuery()) { result =>
+                          if !result.next() then
+                            throw new AssertionError(
+                              "recovered consumer did not allocate a pool"
+                            )
+                          result.getObject(1, classOf[java.util.UUID])
+                        }
+                      }
+                    }
+                    pending <- database.realtime.readRealtimeProjectionBatch(10)
+                    _ <- IO {
+                      assertEquals(afterRecovery, (1L, 1L, 1L))
+                      assertEquals(committed, acknowledgement.offset + 1L)
+                      assertNotEquals(currentPool, oldPool)
+                      assertEquals(pending.size, 1)
+                    }
+                    _ <- pending.head.payload.traverse_ { payload =>
+                      val (_, valueKey) = RealtimeProjectionWorker.redisKeys(
+                        pending.head.target,
+                        1L
+                      )
+                      RealtimeProjectionWorker
+                        .resource(
+                          database,
+                          redis,
+                          projectionLogger,
+                          Some(metrics)
+                        )
+                        .use(_ =>
+                          awaitProjectionBacklog(database) *>
+                            redis
+                              .get(valueKey)
+                              .flatMap(value =>
+                                IO(assertEquals(value, Some(payload)))
+                              )
+                        )
+                    }
+                  yield ()
+                }
+            yield ()
           }
         }
       }
@@ -3111,7 +4311,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
               }
               simulatedCrash = pending.find(_.payload.nonEmpty).get
               (revisionKey, valueKey) =
-                RealtimeProjectionWorker.redisKeys(simulatedCrash.target)
+                RealtimeProjectionWorker.redisKeys(simulatedCrash.target, 1L)
               _ <- redis.set(revisionKey, f"${simulatedCrash.revision}%019d")
               _ <- simulatedCrash.payload.traverse_(redis.set(valueKey, _))
               projector = RealtimeProjectionWorker
@@ -3163,7 +4363,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                   pending
                     .traverse { work =>
                       val (_, valueKey) =
-                        RealtimeProjectionWorker.redisKeys(work.target)
+                        RealtimeProjectionWorker.redisKeys(work.target, 2L)
                       redis.get(valueKey)
                     }
                     .flatMap { values =>
@@ -3180,12 +4380,13 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                 awaitRecovery(400) *>
                   pending.traverse_ { work =>
                     val (revisionKey, valueKey) =
-                      RealtimeProjectionWorker.redisKeys(work.target)
+                      RealtimeProjectionWorker.redisKeys(work.target, 2L)
                     redis.del(revisionKey).void *> redis.del(valueKey).void
                   } *> valuesPresent(400)
               }
               projected <- pending.traverse { work =>
-                val (_, key) = RealtimeProjectionWorker.redisKeys(work.target)
+                val (_, key) =
+                  RealtimeProjectionWorker.redisKeys(work.target, 2L)
                 redis.get(key)
               }
               after <- database.realtime.realtimeProjectionBacklog

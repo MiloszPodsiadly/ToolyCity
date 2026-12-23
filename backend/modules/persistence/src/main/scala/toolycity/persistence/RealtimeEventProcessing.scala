@@ -103,6 +103,16 @@ final case class RealtimeProjectionWork(
     requestedAt: Instant
 )
 
+final case class RealtimeProjectionServiceCursor(
+    requestedAt: Instant,
+    target: RealtimeProjectionTarget
+)
+
+final case class RealtimeProjectionServicePage(
+    cutoff: Instant,
+    works: Vector[RealtimeProjectionWork]
+)
+
 final case class RealtimeProjectionBacklog(
     pendingKeys: Long,
     oldestRequestedAt: Option[Instant]

@@ -20,7 +20,13 @@ private final case class StorageRealtimeSharedPool(
     activeLeases: Int,
     changed: Deferred[IO, Unit],
     renewedAt: FiniteDuration,
-    lane: Option[String]
+    lane: Option[String],
+    valid: Boolean = true,
+    renewal: Option[StorageRealtimePoolRenewal] = None
+)
+
+private final case class StorageRealtimePoolRenewal(
+    result: Deferred[IO, Either[Throwable, Boolean]]
 )
 
 private final case class StorageRealtimePoolCreation(
@@ -35,6 +41,11 @@ private final case class StorageRealtimePoolCreation(
 private enum StorageRealtimePoolDecision:
   case Acquired(reservation: RealtimeStorageReservation)
   case Wait(changed: Deferred[IO, Unit])
+  case AwaitRenewal(renewal: StorageRealtimePoolRenewal)
+  case Renew(
+      reservation: RealtimeStorageReservation,
+      renewal: StorageRealtimePoolRenewal
+  )
   case Create(request: StorageRealtimePoolCreation)
 
 private final case class StorageKafkaAdmissionFlight(
@@ -89,6 +100,23 @@ final class StorageAdmissionController private (
             telemetry.stageCompleted(stage, (acquired - started).toNanos)
           ).handleError(_ => ()) *> operation
         }
+      }
+    }
+
+  private[toolycity] def markSharedPoolRenewalDueForTest(
+      lane: String
+  ): IO[Unit] =
+    withTimedMutex(sharedPoolMutex, "storage_shared_pool_mutex_wait") {
+      sharedPools.get.flatMap { pools =>
+        pools.indexWhere(_.lane.contains(lane)) match
+          case -1 =>
+            IO.raiseError(
+              new IllegalStateException("test shared storage pool is missing")
+            )
+          case index =>
+            sharedPools.update(
+              _.updated(index, pools(index).copy(renewedAt = 0.nanos))
+            )
       }
     }
 
@@ -194,7 +222,8 @@ final class StorageAdmissionController private (
             val lanePools =
               lane.fold(pools)(value => pools.filter(_.lane.contains(value)))
             val eligible = lanePools.filter(pool =>
-              pool.remainingRows >= rows && pool.remainingBytes >= bytes
+              pool.valid && pool.remainingRows >= rows &&
+                pool.remainingBytes >= bytes
             )
             val idleEligible = eligible.filter(_.activeLeases == 0)
             def create(replaceIndex: Option[Int]) =
@@ -206,53 +235,103 @@ final class StorageAdmissionController private (
                   rows,
                   bytes,
                   now,
-                  lane
+                  lane,
+                  releaseReplaced = replaceIndex.forall(pools(_).valid)
                 )
               )
             if lane.nonEmpty && eligible.nonEmpty then
               val pool = eligible.minBy(_.activeLeases)
-              allocateFromSharedPool(pools, pools.indexOf(pool), rows, bytes, now)
+              allocateFromSharedPool(
+                pools,
+                pools.indexOf(pool),
+                rows,
+                bytes,
+                now
+              )
             else if lane.nonEmpty && lanePools.nonEmpty then
               val index = pools.indexOf(lanePools.head)
-              if lanePools.head.activeLeases == 0 then IO.pure(create(Some(index)))
-              else IO.pure(StorageRealtimePoolDecision.Wait(lanePools.head.changed))
+              if lanePools.head.activeLeases == 0 then
+                IO.pure(create(Some(index)))
+              else
+                IO.pure(
+                  StorageRealtimePoolDecision.Wait(lanePools.head.changed)
+                )
             else if lane.nonEmpty && pools.size < sharedPoolCount then
               IO.pure(create(None))
             else if lane.nonEmpty then
               val idleIndex = pools.indexWhere(_.activeLeases == 0)
               if idleIndex >= 0 then IO.pure(create(Some(idleIndex)))
-              else IO.pure(StorageRealtimePoolDecision.Wait(pools.minBy(_.activeLeases).changed))
+              else
+                IO.pure(
+                  StorageRealtimePoolDecision.Wait(
+                    pools.minBy(_.activeLeases).changed
+                  )
+                )
             else if idleEligible.nonEmpty then
-              allocateFromSharedPool(pools, pools.indexOf(idleEligible.head), rows, bytes, now)
+              allocateFromSharedPool(
+                pools,
+                pools.indexOf(idleEligible.head),
+                rows,
+                bytes,
+                now
+              )
             else if pools.size < sharedPoolCount then IO.pure(create(None))
             else if eligible.nonEmpty then
               val pool = eligible.minBy(_.activeLeases)
-              allocateFromSharedPool(pools, pools.indexOf(pool), rows, bytes, now)
+              allocateFromSharedPool(
+                pools,
+                pools.indexOf(pool),
+                rows,
+                bytes,
+                now
+              )
             else
-              val idleIndex = pools.indexWhere(_.activeLeases == 0)
+              val idleInvalidIndex =
+                pools.indexWhere(pool => !pool.valid && pool.activeLeases == 0)
+              val idleIndex =
+                if idleInvalidIndex >= 0 then idleInvalidIndex
+                else pools.indexWhere(_.activeLeases == 0)
               if idleIndex >= 0 then IO.pure(create(Some(idleIndex)))
-              else IO.pure(StorageRealtimePoolDecision.Wait(pools.minBy(_.activeLeases).changed))
+              else
+                IO.pure(
+                  StorageRealtimePoolDecision.Wait(
+                    pools.minBy(_.activeLeases).changed
+                  )
+                )
           }
         }
       }
 
     def loop: IO[RealtimeStorageReservation] =
       inspect.flatMap {
-        case StorageRealtimePoolDecision.Acquired(reservation) => IO.pure(reservation)
+        case StorageRealtimePoolDecision.Acquired(reservation) =>
+          IO.pure(reservation)
         case StorageRealtimePoolDecision.Wait(changed) => changed.get *> loop
+        case StorageRealtimePoolDecision.AwaitRenewal(renewal) =>
+          renewal.result.get.flatMap(_.liftTo[IO]) *> loop
+        case StorageRealtimePoolDecision.Renew(reservation, renewal) =>
+          runSharedPoolRenewal(reservation, renewal) *> loop
         case StorageRealtimePoolDecision.Create(_) =>
-          sharedPoolCreationMutex.lock.use { _ =>
-            inspect.flatMap {
-              case StorageRealtimePoolDecision.Create(request) => createSharedPool(request)
-              case StorageRealtimePoolDecision.Acquired(reservation) =>
-                IO.pure(Right(Some(reservation)))
-              case StorageRealtimePoolDecision.Wait(changed) => IO.pure(Left(changed))
+          sharedPoolCreationMutex.lock
+            .use { _ =>
+              inspect.flatMap {
+                case StorageRealtimePoolDecision.Create(request) =>
+                  createSharedPool(request)
+                case StorageRealtimePoolDecision.Acquired(reservation) =>
+                  IO.pure(Right(Some(reservation)))
+                case StorageRealtimePoolDecision.Wait(changed) =>
+                  IO.pure(Left(changed))
+                case StorageRealtimePoolDecision.AwaitRenewal(renewal) =>
+                  renewal.result.get.flatMap(_.liftTo[IO]).as(Right(None))
+                case StorageRealtimePoolDecision.Renew(reservation, renewal) =>
+                  runSharedPoolRenewal(reservation, renewal).as(Right(None))
+              }
             }
-          }.flatMap {
-            case Left(changed) => changed.get *> loop
-            case Right(Some(reservation)) => IO.pure(reservation)
-            case Right(None) => loop
-          }
+            .flatMap {
+              case Left(changed)            => changed.get *> loop
+              case Right(Some(reservation)) => IO.pure(reservation)
+              case Right(None)              => loop
+            }
       }
     loop
 
@@ -265,33 +344,8 @@ final class StorageAdmissionController private (
   ): IO[StorageRealtimePoolDecision] =
     val pool = pools(index)
     val renewed = now - pool.renewedAt >= sharedPoolRenewalInterval
-    val refreshed =
-      if renewed then
-        renewSharedReservation(pool.reservation).map { active =>
-          if active then Some(pool.copy(renewedAt = now)) else None
-        }
-      else IO.pure(Some(pool))
-
-    refreshed.flatMap {
-      case Some(current) =>
-        val nextChanged =
-          if current.activeLeases == 0 then Deferred[IO, Unit]
-          else IO.pure(current.changed)
-        nextChanged.flatMap { changed =>
-          val allocated = current.copy(
-            remainingRows = current.remainingRows - rows,
-            remainingBytes = current.remainingBytes - bytes,
-            activeLeases = current.activeLeases + 1,
-            changed = changed
-          )
-          sharedPools.update(_.updated(index, allocated)) *>
-            IO.pure(
-              StorageRealtimePoolDecision.Acquired(
-                new PooledReservation(current.reservation, rows, bytes)
-              )
-            )
-        }
-      case None =>
+    if !pool.valid then
+      if pool.activeLeases == 0 then
         IO.pure(
           StorageRealtimePoolDecision.Create(
             StorageRealtimePoolCreation(
@@ -304,6 +358,83 @@ final class StorageAdmissionController private (
             )
           )
         )
+      else IO.pure(StorageRealtimePoolDecision.Wait(pool.changed))
+    else if renewed then
+      pool.renewal match
+        case Some(inFlight) =>
+          IO.pure(StorageRealtimePoolDecision.AwaitRenewal(inFlight))
+        case None =>
+          Deferred[IO, Either[Throwable, Boolean]].flatMap { result =>
+            val inFlight = StorageRealtimePoolRenewal(result)
+            val claimed = pool.copy(renewal = Some(inFlight))
+            sharedPools
+              .update(_.updated(index, claimed))
+              .as(
+                StorageRealtimePoolDecision.Renew(pool.reservation, inFlight)
+              )
+          }
+    else
+      val current = pool
+      val nextChanged =
+        if current.activeLeases == 0 then Deferred[IO, Unit]
+        else IO.pure(current.changed)
+      nextChanged.flatMap { changed =>
+        val allocated = current.copy(
+          remainingRows = current.remainingRows - rows,
+          remainingBytes = current.remainingBytes - bytes,
+          activeLeases = current.activeLeases + 1,
+          changed = changed
+        )
+        sharedPools.update(_.updated(index, allocated)) *>
+          IO.pure(
+            StorageRealtimePoolDecision.Acquired(
+              new PooledReservation(current.reservation, rows, bytes)
+            )
+          )
+      }
+
+  private def runSharedPoolRenewal(
+      reservation: RealtimeStorageReservation,
+      renewal: StorageRealtimePoolRenewal
+  ): IO[Unit] =
+    def finish(
+        result: Either[Throwable, Boolean]
+    ): IO[Unit] =
+      IO.monotonic.flatMap { finishedAt =>
+        withTimedMutex(sharedPoolMutex, "storage_shared_pool_mutex_wait") {
+          sharedPools.get.flatMap { pools =>
+            pools.indexWhere(
+              _.reservation.reservationId == reservation.reservationId
+            ) match
+              case -1    => IO.unit
+              case index =>
+                val pool = pools(index)
+                if !pool.renewal.contains(renewal) then IO.unit
+                else
+                  val updated = result match
+                    case Right(true) =>
+                      pool.copy(renewedAt = finishedAt, renewal = None)
+                    case Right(false) =>
+                      pool.copy(valid = false, renewal = None)
+                    case Left(_) => pool.copy(renewal = None)
+                  sharedPools.update(_.updated(index, updated))
+          }
+        } *> renewal.result.complete(result).void
+      }
+
+    val canceled = new java.util.concurrent.CancellationException(
+      "shared realtime pool renewal was canceled"
+    )
+    IO.uncancelable { poll =>
+      poll(
+        measuredAdmissionStage("storage_shared_pool_renewal") {
+          renewSharedReservation(reservation)
+        }
+      ).attempt
+        .flatMap { result =>
+          finish(result) *> result.liftTo[IO].void
+        }
+        .onCancel(finish(Left(canceled)).handleError(_ => ()))
     }
 
   private def createSharedPool(
@@ -320,75 +451,73 @@ final class StorageAdmissionController private (
           sharedPools.get.flatMap { pools =>
             request.replaceReservationId match
               case Some(reservationId) =>
-                pools.indexWhere(_.reservation.reservationId == reservationId) match
+                pools.indexWhere(
+                  _.reservation.reservationId == reservationId
+                ) match
                   case -1 => IO.pure(Right(None))
                   case index if pools(index).activeLeases > 0 =>
                     IO.pure(Left(pools(index).changed))
                   case index =>
                     val replaced = pools(index)
-                    sharedPools.set(pools.patch(index, Nil, 1)).as(
-                      Right(Some(Some(replaced)))
-                    )
+                    sharedPools
+                      .set(pools.patch(index, Nil, 1))
+                      .as(
+                        Right(Some(Some(replaced)))
+                      )
               case None if pools.size < sharedPoolCount =>
                 IO.pure(Right(Some(None)))
               case None => IO.pure(Right(None))
           }
         }
         claim.flatMap {
-          case Left(changed) => IO.pure(Left(changed))
-          case Right(None) => IO.pure(Right(None))
+          case Left(changed)         => IO.pure(Left(changed))
+          case Right(None)           => IO.pure(Right(None))
           case Right(Some(replaced)) =>
-            val restoreReplaced = replaced.traverse_ { previous =>
-              withTimedMutex(sharedPoolMutex, "storage_shared_pool_mutex_wait") {
-                sharedPools.update { current =>
-                  if current.exists(_.reservation.reservationId == previous.reservation.reservationId)
-                  then current
-                  else current :+ previous
-                }
-              }
-            }
             replaced
               .filter(_ => request.releaseReplaced)
               .traverse_(_.reservation.release)
-              .onError { case _ => restoreReplaced } *>
-              IO(UUID.randomUUID()).flatMap { reservationId =>
-                reserveDurably(
-                  reservationId,
-                  "realtime_history",
-                  reservationId.toString,
-                  StorageGrowthKind.RealtimeHistory,
-                  sharedPoolRows,
-                  sharedPoolBytes,
-                  realtimeMaxRows,
-                  realtimeMaxBytes
-                ).flatMap { durable =>
-                  Deferred[IO, Unit].flatMap { changed =>
-                    val pool = StorageRealtimeSharedPool(
-                      durable,
-                      sharedPoolRows - request.rows,
-                      sharedPoolBytes - request.bytes,
-                      1,
-                      changed,
-                      request.now,
-                      request.lane
-                    )
-                    withTimedMutex(sharedPoolMutex, "storage_shared_pool_mutex_wait") {
-                      sharedPools.update(_ :+ pool)
-                    } *> IO.pure(
-                      Right(
-                        Some(
-                          new PooledReservation(
-                            durable,
-                            request.rows,
-                            request.bytes
+              *>
+                IO(UUID.randomUUID()).flatMap { reservationId =>
+                  reserveDurably(
+                    reservationId,
+                    "realtime_history",
+                    reservationId.toString,
+                    StorageGrowthKind.RealtimeHistory,
+                    sharedPoolRows,
+                    sharedPoolBytes,
+                    realtimeMaxRows,
+                    realtimeMaxBytes
+                  ).flatMap { durable =>
+                    Deferred[IO, Unit].flatMap { changed =>
+                      val pool = StorageRealtimeSharedPool(
+                        durable,
+                        sharedPoolRows - request.rows,
+                        sharedPoolBytes - request.bytes,
+                        1,
+                        changed,
+                        request.now,
+                        request.lane
+                      )
+                      withTimedMutex(
+                        sharedPoolMutex,
+                        "storage_shared_pool_mutex_wait"
+                      ) {
+                        sharedPools.update(_ :+ pool)
+                      } *> IO.pure(
+                        Right(
+                          Some(
+                            new PooledReservation(
+                              durable,
+                              request.rows,
+                              request.bytes
+                            )
                           )
                         )
                       )
-                    )
+                    }
                   }
                 }
-              }
-          }
+        }
       }
     }
 
@@ -418,6 +547,10 @@ final class StorageAdmissionController private (
       reservation: RealtimeStorageReservation
   ): IO[Boolean] =
     transactions.transaction { connection =>
+      Using.resource(connection.createStatement()) { statement =>
+        statement.execute("SET LOCAL lock_timeout = '2s'")
+        statement.execute("SET LOCAL statement_timeout = '5s'")
+      }
       execute(
         connection,
         """UPDATE toolycity.storage_reservation
@@ -438,17 +571,25 @@ final class StorageAdmissionController private (
       withTimedMutex(sharedPoolMutex, "storage_shared_pool_mutex_wait") {
         sharedPools.get.flatMap { pools =>
           pools.find(_.activeLeases > 0) match
-            case Some(pool) => IO.pure(Left(pool.changed))
+            case Some(pool) => IO.pure(Left(pool.changed.get))
             case None       =>
-              sharedPools
-                .set(Vector.empty)
-                .as(
-                  Right(pools.map(_.reservation))
-                )
+              pools.find(_.renewal.nonEmpty) match
+                case Some(pool) =>
+                  IO.pure(
+                    Left(pool.renewal.get.result.get.void)
+                  )
+                case None =>
+                  sharedPools
+                    .set(Vector.empty)
+                    .as(
+                      Right(
+                        pools.filter(_.valid).map(_.reservation)
+                      )
+                    )
         }
       }
         .flatMap {
-          case Left(changed)       => changed.get *> loop
+          case Left(waiting)       => waiting *> loop
           case Right(reservations) =>
             reservations.traverse(_.release.attempt).flatMap { results =>
               results.collectFirst { case Left(error) => error } match
@@ -753,28 +894,23 @@ final class StorageAdmissionController private (
           if persistence.kind == PersistenceFailureKind.ConnectionUnavailable =>
         StorageAdmissionDenial.DatabaseUnavailable
       case rejected: ScheduleImportFailure =>
-        val reason = Option(rejected.getMessage)
-          .getOrElse("")
-          .toLowerCase(
-            java.util.Locale.ROOT
-          )
-        if reason.contains("evidence is unavailable") then
-          StorageAdmissionDenial.MeasurementUnavailable
-        else if reason.contains("stale") || reason.contains("future") then
-          StorageAdmissionDenial.MeasurementStale
-        else if reason.contains("complete storage evidence") ||
-          reason.contains("filesystem free-space evidence is incomplete") ||
-          reason.contains("allocation is unavailable")
-        then StorageAdmissionDenial.MeasurementIncomplete
-        else if reason.contains("invalid") then
-          StorageAdmissionDenial.MeasurementInvalid
-        else if reason.contains("different") || reason.contains("identity") then
-          StorageAdmissionDenial.IdentityMismatch
-        else if reason.contains("finite storage limit") then
-          StorageAdmissionDenial.InvalidRequest
-        else if rejected.code == "storage_rejected" then
-          StorageAdmissionDenial.CapacityLimit
-        else StorageAdmissionDenial.Other
+        rejected.storageAdmissionFailure match
+          case Some(StorageAdmissionFailureKind.MeasurementUnavailable) =>
+            StorageAdmissionDenial.MeasurementUnavailable
+          case Some(StorageAdmissionFailureKind.MeasurementStale) =>
+            StorageAdmissionDenial.MeasurementStale
+          case Some(StorageAdmissionFailureKind.MeasurementIncomplete) =>
+            StorageAdmissionDenial.MeasurementIncomplete
+          case Some(StorageAdmissionFailureKind.MeasurementInvalid) =>
+            StorageAdmissionDenial.MeasurementInvalid
+          case Some(StorageAdmissionFailureKind.CapacityLimited) =>
+            StorageAdmissionDenial.CapacityLimit
+          case Some(StorageAdmissionFailureKind.InvalidRequest) =>
+            StorageAdmissionDenial.InvalidRequest
+          case Some(StorageAdmissionFailureKind.IdentityMismatch) =>
+            StorageAdmissionDenial.IdentityMismatch
+          case Some(StorageAdmissionFailureKind.IntegrityViolation) | None =>
+            StorageAdmissionDenial.Other
       case _ => StorageAdmissionDenial.Other
 
   private def assess(
@@ -807,22 +943,49 @@ final class StorageAdmissionController private (
         consumed,
         outstanding
       )
-      .fold(message => throw rejected(message), _ => ())
+      .fold(denial => throw rejected(denial), _ => ())
+
+  private def rejected(denial: StorageGrowthRejection): ScheduleImportFailure =
+    val kind =
+      denial.kind match
+        case StorageGrowthRejectionKind.EvidenceUnavailable =>
+          StorageAdmissionFailureKind.MeasurementUnavailable
+        case StorageGrowthRejectionKind.EvidenceStale =>
+          StorageAdmissionFailureKind.MeasurementStale
+        case StorageGrowthRejectionKind.EvidenceIncomplete =>
+          StorageAdmissionFailureKind.MeasurementIncomplete
+        case StorageGrowthRejectionKind.CapacityLimited =>
+          StorageAdmissionFailureKind.CapacityLimited
+        case StorageGrowthRejectionKind.InvalidRequest =>
+          StorageAdmissionFailureKind.InvalidRequest
+        case StorageGrowthRejectionKind.IdentityMismatch =>
+          StorageAdmissionFailureKind.IdentityMismatch
+        case StorageGrowthRejectionKind.IntegrityViolation =>
+          StorageAdmissionFailureKind.IntegrityViolation
+    rejected(denial.message, kind)
 
   private def readMeasurement: IO[StorageMeasurement] =
     IO.blocking(Files.readString(measurementPath, StandardCharsets.UTF_8))
       .handleErrorWith(_ =>
-        IO.raiseError(rejected("fresh storage evidence is unavailable"))
+        IO.raiseError(
+          rejected(
+            "fresh storage evidence is unavailable",
+            StorageAdmissionFailureKind.MeasurementUnavailable
+          )
+        )
       )
       .flatMap { content =>
-        StorageMeasurement.parse(content) match
+        StorageMeasurement.parseDetailed(content) match
           case Right(measurement) => IO.pure(measurement)
-          case Left(reason)       =>
-            val safeMessage =
-              if reason.contains("stale") || reason.contains("future") then
-                "storage measurement is stale"
-              else "fresh storage evidence is invalid"
-            IO.raiseError(rejected(safeMessage))
+          case Left(failure)      =>
+            val kind =
+              failure.kind match
+                case StorageMeasurementParseKind.Stale |
+                    StorageMeasurementParseKind.Future =>
+                  StorageAdmissionFailureKind.MeasurementStale
+                case StorageMeasurementParseKind.Invalid =>
+                  StorageAdmissionFailureKind.MeasurementInvalid
+            IO.raiseError(rejected(failure.message, kind))
       }
 
   private def lockState(connection: Connection): Unit =
@@ -951,7 +1114,10 @@ final class StorageAdmissionController private (
 
     val sample = current._1
     if sample.exists(_.isAfter(measurement.sampledAt)) then
-      throw rejected("storage measurement is older than the accepted sample")
+      throw rejected(
+        "storage measurement is older than the accepted sample",
+        StorageAdmissionFailureKind.MeasurementStale
+      )
     val databaseIncarnation = measurement.databaseIncarnationId.getOrElse(
       throw rejected("storage measurement database identity is unavailable")
     )
@@ -961,7 +1127,11 @@ final class StorageAdmissionController private (
     if measurement.completeness != MeasurementCompleteness.Complete ||
       measurement.inventoryStatus != "complete" ||
       measurement.coveredGrowthWatermark.isEmpty
-    then throw rejected("complete storage evidence is required for growth")
+    then
+      throw rejected(
+        "complete storage evidence is required for growth",
+        StorageAdmissionFailureKind.MeasurementIncomplete
+      )
     if current._2.exists(_ != measurement.projectName) ||
       current._4.exists(_ != databaseIncarnation) ||
       current._5.exists(_ != persistentInventory)
@@ -982,7 +1152,12 @@ final class StorageAdmissionController private (
       )
     then throw rejected("storage measurement identity is inconsistent")
     val covered = measurement.coveredGrowthWatermark.get
-    if covered < current._10 || covered > current._9 then
+    if covered < current._10 then
+      throw rejected(
+        "storage measurement growth coverage is stale",
+        StorageAdmissionFailureKind.MeasurementStale
+      )
+    if covered > current._9 then
       throw rejected("storage measurement growth coverage is inconsistent")
     if sample.contains(measurement.sampledAt) &&
       (current._2 != Some(measurement.projectName) ||
@@ -1378,8 +1553,12 @@ final class StorageAdmissionController private (
       finally result.close()
     }
 
-  private def rejected(reason: String): ScheduleImportFailure =
-    new ScheduleImportFailure("storage_rejected", reason)
+  private def rejected(
+      reason: String,
+      kind: StorageAdmissionFailureKind =
+        StorageAdmissionFailureKind.IntegrityViolation
+  ): ScheduleImportFailure =
+    new ScheduleImportFailure("storage_rejected", reason, Some(kind))
 
   private final case class ReservationRow(
       operationKind: String,

@@ -601,7 +601,10 @@ final class RealtimePipelinePerformanceProfileSuite
           RealtimePublisherFixtures.namespace.value,
           s"revision-${java.util.UUID.randomUUID()}"
         )
-        val (revisionKey, valueKey) = RealtimeProjectionWorker.redisKeys(target)
+        val (revisionKey, valueKey) = RealtimeProjectionWorker.redisKeys(
+          target,
+          1L
+        )
         val newest = "9223372036854775807"
         val older = "9223372036854775806"
         val script = RealtimeProjectionWorker.revisionSafeWrite
@@ -663,7 +666,7 @@ final class RealtimePipelinePerformanceProfileSuite
               vehicleId
             )
             val (revisionKey, valueKey) =
-              RealtimeProjectionWorker.redisKeys(target)
+              RealtimeProjectionWorker.redisKeys(target, 1L)
             redis.set(revisionKey, f"${1L}%019d") *> redis.set(
               valueKey,
               projectionPayload(vehicleId, event.receivedAt.toString)
@@ -682,7 +685,8 @@ final class RealtimePipelinePerformanceProfileSuite
               redis,
               profile,
               tracking,
-              phaseFinished
+              phaseFinished,
+              1L
             )
           index <- tracking.get
           _ <- IO {
@@ -701,7 +705,8 @@ final class RealtimePipelinePerformanceProfileSuite
             f"perf-vehicle-${expected.head.vehicle + 1}%05d"
           )
           (missingRevisionKey, _) = RealtimeProjectionWorker.redisKeys(
-            missingTarget
+            missingTarget,
+            1L
           )
           _ <- redis.del(missingRevisionKey).void
           missingTracking <- Ref.of[
@@ -723,7 +728,8 @@ final class RealtimePipelinePerformanceProfileSuite
               timeout = 250.millis
             ),
             missingTracking,
-            missingFinished
+            missingFinished,
+            1L
           )
           _ <- IO {
             assertEquals(missing.visible, 0)

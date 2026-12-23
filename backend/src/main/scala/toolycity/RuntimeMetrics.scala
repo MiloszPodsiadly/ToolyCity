@@ -639,6 +639,7 @@ object RuntimeMetrics:
     "storage_shared_pool_mutex_wait",
     "storage_kafka_admission_mutex_wait",
     "storage_shared_pool_replenishment",
+    "storage_shared_pool_renewal",
     "storage_reservation_admission",
     "database_connection_acquire",
     "database_transaction_execution",

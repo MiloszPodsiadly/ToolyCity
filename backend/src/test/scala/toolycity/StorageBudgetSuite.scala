@@ -130,6 +130,22 @@ class StorageBudgetSuite extends ScalaCheckSuite:
     assert(StorageMeasurement.parse(malformed, now).isLeft)
     assert(StorageMeasurement.parse(wrongIdentity, now).isLeft)
     assert(StorageMeasurement.parse(oldSchema, now).isLeft)
+    assertEquals(
+      StorageMeasurement.parseDetailed(stale, now).left.toOption.map(_.kind),
+      Some(StorageMeasurementParseKind.Stale)
+    )
+    assertEquals(
+      StorageMeasurement.parseDetailed(future, now).left.toOption.map(_.kind),
+      Some(StorageMeasurementParseKind.Future)
+    )
+    assertEquals(
+      StorageMeasurement
+        .parseDetailed(malformed, now)
+        .left
+        .toOption
+        .map(_.kind),
+      Some(StorageMeasurementParseKind.Invalid)
+    )
   }
 
   test("measurement timestamps match PostgreSQL microsecond precision") {
@@ -276,20 +292,58 @@ class StorageBudgetSuite extends ScalaCheckSuite:
         .projectGrowth(partial, "toolycity", request, 0L, 0L)
         .isLeft
     )
+    assertEquals(
+      StorageBudget.initial
+        .projectGrowth(partial, "toolycity", request, 0L, 0L)
+        .left
+        .toOption
+        .map(_.kind),
+      Some(StorageGrowthRejectionKind.EvidenceIncomplete)
+    )
     assert(
       StorageBudget.initial
         .projectGrowth(good, "wrong-project", request, 0L, 0L)
         .isLeft
+    )
+    assertEquals(
+      StorageBudget.initial
+        .projectGrowth(good, "wrong-project", request, 0L, 0L)
+        .left
+        .toOption
+        .map(_.kind),
+      Some(StorageGrowthRejectionKind.IdentityMismatch)
     )
     assert(
       StorageBudget.initial
         .projectGrowth(noSpace, "toolycity", request, 0L, 0L)
         .isLeft
     )
+    assertEquals(
+      StorageBudget.initial
+        .projectGrowth(noSpace, "toolycity", request, 0L, 0L)
+        .left
+        .toOption
+        .map(_.kind),
+      Some(StorageGrowthRejectionKind.CapacityLimited)
+    )
     assert(
       StorageBudget.initial
         .projectGrowth(good, "toolycity", request, Long.MaxValue, 1L)
         .isLeft
+    )
+    assertEquals(
+      StorageBudget.initial
+        .projectGrowth(
+          good,
+          "toolycity",
+          request.copy(estimatedBytes = -1L),
+          0L,
+          0L
+        )
+        .left
+        .toOption
+        .map(_.kind),
+      Some(StorageGrowthRejectionKind.InvalidRequest)
     )
     assert(
       StorageBudget.initial

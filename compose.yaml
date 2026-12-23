@@ -139,8 +139,8 @@ services:
     logging: *logs
     networks: [local]
 
-  # V27/V28 projection ordering and queue indexes need a controlled app upgrade.
-  # Use .tools/upgrade-compose.ps1; rolling mixed-version restarts are unsafe.
+  # V27/V28/V29 projection changes need a controlled app upgrade.
+  # Use scripts/upgrade-compose.ps1; rolling mixed-version restarts are unsafe.
   backend:
     <<: *application
     restart: unless-stopped
