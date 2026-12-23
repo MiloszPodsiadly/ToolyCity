@@ -51,7 +51,7 @@ class PostgresSuite extends CatsEffectSuite:
             _ <- executeAsAdmin(admin, "CREATE EXTENSION postgis")
             first <- IntegrationServices.migrate(fixture)
             second <- IntegrationServices.migrate(fixture)
-            _ = assertEquals((first, second), (24, 0))
+            _ = assertEquals((first, second), (26, 0))
             after <- database.ready
             _ = assertEquals(after, true)
             _ <- Database
@@ -94,9 +94,48 @@ class PostgresSuite extends CatsEffectSuite:
         )
         _ = assertEquals(throughV13, 13)
         afterV13 <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(afterV13, 11)
+        _ = assertEquals(afterV13, 13)
         ready <- Database.resource(fixture.database).use(_.ready)
         _ = assert(ready)
+      yield ()
+    }
+  }
+
+  test("receipt capacity migration upgrades an existing V25 database") {
+    IntegrationServices.postgres.use { fixture =>
+      for
+        throughV25 <- IO.blocking(
+          migrateToVersion(fixture.database.target, fixture.migrator, "25")
+        )
+        _ = assertEquals(throughV25, 25)
+        afterV25 <- IntegrationServices.migrate(fixture)
+        _ = assertEquals(afterV25, 1)
+        ready <- Database.resource(fixture.database).use(_.ready)
+        budget <- Database.resource(fixture.database).use(_.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """SELECT retained_vehicle_rows, retained_trip_update_rows,
+                |       retained_service_alert_rows,
+                |       retained_terminal_rejection_rows
+                |FROM toolycity.realtime_receipt_budget
+                |WHERE shard_id = 0""".stripMargin
+            )
+          ) { statement =>
+            val result = statement.executeQuery()
+            try
+              if !result.next() then
+                throw new IllegalStateException("receipt budget row is missing")
+              (
+                result.getInt(1),
+                result.getInt(2),
+                result.getInt(3),
+                result.getInt(4)
+              )
+            finally result.close()
+          }
+        })
+        _ = assert(ready)
+        _ = assertEquals(budget, (0, 0, 0, 0))
       yield ()
     }
   }
@@ -104,6 +143,12 @@ class PostgresSuite extends CatsEffectSuite:
   private def migrateToV13(
       target: DatabaseTarget,
       credentials: DatabaseCredentials
+  ): Int = migrateToVersion(target, credentials, "13")
+
+  private def migrateToVersion(
+      target: DatabaseTarget,
+      credentials: DatabaseCredentials,
+      version: String
   ): Int =
     val configuration = Flyway
       .configure()
@@ -112,7 +157,7 @@ class PostgresSuite extends CatsEffectSuite:
       .createSchemas(false)
       .cleanDisabled(true)
       .validateOnMigrate(true)
-    configuration.target(MigrationVersion.fromVersion("13"))
+    configuration.target(MigrationVersion.fromVersion(version))
     configuration.load().migrate().migrationsExecuted
 
   private def transactionFixture(admin: DataSource): Resource[IO, Unit] =

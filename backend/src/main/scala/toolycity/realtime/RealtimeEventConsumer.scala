@@ -48,7 +48,8 @@ object RealtimeEventConsumer:
   private val MaximumCommitBatchSize = 128
   private val OffsetCommitInterval = 500.millis
   private val MaximumRawMessageBytes = RealtimeEventV1.MaxSerializedMessageBytes
-  private val CleanupInterval = 5.minutes
+  private val CleanupInterval = 5.seconds
+  private val CleanupBacklogDelay = 250.millis
   private val LagMonitoringInterval = 5.seconds
   private val MaximumRestartDelay = 30.seconds
   private val MaximumRestarts = 5
@@ -340,14 +341,14 @@ object RealtimeEventConsumer:
           }) *> IO.raiseError(error)
         }
 
-  private def processEvent(
+  private[realtime] def processEvent(
       database: Database,
       providerMetadataCache: BoundedTtlCache[ProviderId, ProviderMetadata],
       event: RealtimeEventV1,
       position: RealtimeBrokerPosition,
       rawDigest: => String
   ): IO[String] =
-    event.payload match
+    val processing = event.payload match
       case vehicle: RealtimeEventPayload.VehicleObserved =>
         withProviderMetadata(
           database,
@@ -408,6 +409,39 @@ object RealtimeEventConsumer:
             )
             .map(processingOutcomeLabel)
         }
+    processing.handleErrorWith {
+      case rejected: RealtimePersistenceRejected =>
+        terminalCategory(rejected.kind) match
+          case Some(category) => reject(database, position, category, rawDigest)
+          case None           => IO.raiseError(rejected)
+      case error => IO.raiseError(error)
+    }
+
+  private[realtime] def terminalCategory(
+      kind: RealtimePersistenceRejectionKind
+  ): Option[String] =
+    kind match
+      case RealtimePersistenceRejectionKind.ControlledValidation =>
+        Some("controlled_validation")
+      case RealtimePersistenceRejectionKind.UnsupportedCapability =>
+        Some("unsupported_capability")
+      case RealtimePersistenceRejectionKind.UnsupportedSnapshotMutation =>
+        Some("unsupported_snapshot_mutation")
+      case RealtimePersistenceRejectionKind.SnapshotTooLarge =>
+        Some("snapshot_too_large")
+      case RealtimePersistenceRejectionKind.IncompleteSnapshot =>
+        Some("incomplete_snapshot")
+      case RealtimePersistenceRejectionKind.MissingAdmittedScope =>
+        Some("catalog_rejected")
+      case RealtimePersistenceRejectionKind.TimestampPrecision =>
+        Some("timestamp_precision")
+      case RealtimePersistenceRejectionKind.MissingStableEntityKey =>
+        Some("missing_stable_entity_key")
+      case RealtimePersistenceRejectionKind.PartitionOutOfRange |
+          RealtimePersistenceRejectionKind.TripEvidenceUnavailable |
+          RealtimePersistenceRejectionKind.TypedStateCapacityExceeded |
+          RealtimePersistenceRejectionKind.InvalidStoredData =>
+        None
 
   private def withProviderMetadata[A](
       database: Database,
@@ -633,19 +667,34 @@ object RealtimeEventConsumer:
       case RealtimeEventRejection.TimestampPrecision => "timestamp_precision"
 
   private def cleanup(database: Database): IO[Unit] =
-    def cleanAll: IO[Unit] =
-      (0 until RealtimeReceiptLimits.Shards).toVector.traverse_(shard =>
-        database.realtime
-          .cleanupReceiptShard(
-            shard,
-            RealtimeReceiptLimits.CleanupBatchRows
+    Ref.of[IO, Option[RealtimeTypedCleanupCursor]](None).flatMap {
+      typedCursor =>
+        def cleanAll: IO[Boolean] =
+          for
+            receipts <- (0 until RealtimeReceiptLimits.Shards).toVector
+              .traverse(shard =>
+                database.realtime.cleanupReceiptShard(
+                  shard,
+                  RealtimeReceiptLimits.CleanupBatchRows
+                )
+              )
+            cursor <- typedCursor.get
+            typed <- database.realtime.cleanupExpiredTypedCurrentState(
+              RealtimeReceiptLimits.CleanupBatchRows,
+              cursor
+            )
+            _ <- typedCursor.set(typed.nextCursor)
+          yield receipts.exists(_.workRemains) || typed.workRemains
+
+        def loop: IO[Unit] =
+          cleanAll.flatMap(workRemains =>
+            IO.sleep(
+              if workRemains then CleanupBacklogDelay else CleanupInterval
+            ) *> IO.cede *> loop
           )
-          .void
-      ) *> database.realtime.cleanupExpiredTypedCurrentState(256).void
-    (
-      Stream.eval(cleanAll).drain ++
-        Stream.awakeEvery[IO](CleanupInterval).evalMap(_ => cleanAll).drain
-    ).compile.drain
+
+        loop
+    }
 
   private def superviseWorker(
       name: String,

@@ -32,7 +32,11 @@ enum RealtimeTerminalRejectionOutcome:
 
 final case class RealtimeReceiptCleanupResult(
     deletedRows: Int,
-    deletedBytes: Long
+    deletedBytes: Long,
+    workRemains: Boolean = false,
+    retainedRows: Int = 0,
+    retainedBytes: Long = 0L,
+    oldestExpiredAt: Option[Instant] = None
 )
 
 final case class RealtimeTypedCurrentState(
@@ -57,8 +61,22 @@ final case class RealtimeSnapshotWriteResult(
 final case class RealtimeTypedCleanupResult(
     expiredEntities: Int,
     deletedTombstones: Int,
-    deletedBytes: Long
+    deletedBytes: Long,
+    workRemains: Boolean = false,
+    oldestExpiredAt: Option[Instant] = None,
+    nextCursor: Option[RealtimeTypedCleanupCursor] = None
 )
+
+final case class RealtimeTypedCleanupCursor(
+    providerId: String,
+    datasetId: String,
+    feedId: String,
+    feedScopeId: Long,
+    capability: String
+)
+
+enum RealtimeReceiptCapacityLane:
+  case Vehicle, TripUpdate, ServiceAlert, TerminalRejection
 
 enum RealtimeProjectionTarget:
   case Vehicle(
@@ -90,6 +108,22 @@ final case class RealtimeProjectionBacklog(
     oldestRequestedAt: Option[Instant]
 )
 
+final case class RealtimeVehicleProjectionCursor(
+    providerId: String,
+    namespaceKind: String,
+    namespaceValue: String,
+    vehicleId: String
+)
+
+final case class RealtimeTypedProjectionCursor(
+    providerId: String,
+    datasetId: String,
+    feedId: String,
+    feedScopeId: Long,
+    capability: String,
+    entityKey: String
+)
+
 final class RealtimeReceiptCapacityExceeded
     extends RuntimeException("Realtime receipt retention capacity is full")
 
@@ -111,10 +145,54 @@ private[persistence] enum ExistingRealtimeReceipt:
 
 object RealtimeReceiptLimits:
   val Shards = 16
-  val RowsPerShard = 8192
-  val BytesPerShard = 16L * 1024L * 1024L
+  val VehicleRowsPerShard = 220000
+  val TripUpdateRowsPerShard = 12000
+  val ServiceAlertRowsPerShard = 12000
+  val TerminalRejectionRowsPerShard = 16384
+  val RowsPerShard =
+    VehicleRowsPerShard + TripUpdateRowsPerShard + ServiceAlertRowsPerShard +
+      TerminalRejectionRowsPerShard
+  val BytesPerShard = RowsPerShard.toLong * 1024L
   val RowBytes = 1024L
-  val CleanupBatchRows = 256
+  val CleanupBatchRows = 512
+
+  def lane(capability: TransitCapability): RealtimeReceiptCapacityLane =
+    capability match
+      case TransitCapability.VehiclePositions =>
+        RealtimeReceiptCapacityLane.Vehicle
+      case TransitCapability.TripUpdates =>
+        RealtimeReceiptCapacityLane.TripUpdate
+      case TransitCapability.ServiceAlerts =>
+        RealtimeReceiptCapacityLane.ServiceAlert
+      case _ =>
+        throw new IllegalArgumentException("realtime capability is invalid")
+
+  def laneLimit(lane: RealtimeReceiptCapacityLane): Int =
+    lane match
+      case RealtimeReceiptCapacityLane.Vehicle      => VehicleRowsPerShard
+      case RealtimeReceiptCapacityLane.TripUpdate   => TripUpdateRowsPerShard
+      case RealtimeReceiptCapacityLane.ServiceAlert => ServiceAlertRowsPerShard
+      case RealtimeReceiptCapacityLane.TerminalRejection =>
+        TerminalRejectionRowsPerShard
+
+  def laneColumn(lane: RealtimeReceiptCapacityLane): String =
+    lane match
+      case RealtimeReceiptCapacityLane.Vehicle    => "retained_vehicle_rows"
+      case RealtimeReceiptCapacityLane.TripUpdate => "retained_trip_update_rows"
+      case RealtimeReceiptCapacityLane.ServiceAlert =>
+        "retained_service_alert_rows"
+      case RealtimeReceiptCapacityLane.TerminalRejection =>
+        "retained_terminal_rejection_rows"
+
+  def laneFromCode(value: String): RealtimeReceiptCapacityLane =
+    value match
+      case "vehicle_positions"  => RealtimeReceiptCapacityLane.Vehicle
+      case "trip_updates"       => RealtimeReceiptCapacityLane.TripUpdate
+      case "service_alerts"     => RealtimeReceiptCapacityLane.ServiceAlert
+      case "terminal_rejection" =>
+        RealtimeReceiptCapacityLane.TerminalRejection
+      case _ =>
+        throw new IllegalStateException("receipt capacity lane is invalid")
 
   def shard(eventId: String): Int =
     Integer.parseInt(eventId.substring(0, 2), 16) % Shards

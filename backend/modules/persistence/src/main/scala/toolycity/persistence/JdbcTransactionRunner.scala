@@ -193,7 +193,9 @@ final class JdbcTransactionRunner private (
       val operation = IO.uncancelable { _ =>
         Resource
           .make(
-            IO.blocking(pool.getConnection())
+            measuredStage("database_connection_acquire")(
+              IO.blocking(pool.getConnection())
+            )
               .flatTap(_ => IO.delay(recordPoolSnapshot()))
           )(connection =>
             IO.blocking(connection.close())
@@ -239,7 +241,9 @@ final class JdbcTransactionRunner private (
           )
         val operation = Resource
           .makeFull[IO, Connection](poll =>
-            poll(checkout).flatTap(_ => IO.delay(recordPoolSnapshot()))
+            poll(
+              measuredStage("database_connection_acquire")(checkout)
+            ).flatTap(_ => IO.delay(recordPoolSnapshot()))
           )(connection =>
             IO.blocking(connection.close())
               .guarantee(IO.delay(recordPoolSnapshot()))
@@ -293,6 +297,36 @@ final class JdbcTransactionRunner private (
     try record
     catch case NonFatal(_) => ()
 
+  private[persistence] def recordStage(
+      stage: String,
+      elapsedNanos: Long
+  ): Unit =
+    recordTelemetry(telemetry.stageCompleted(stage, math.max(0L, elapsedNanos)))
+
+  private def measuredStage[A](stage: String)(operation: IO[A]): IO[A] =
+    IO.monotonic.flatMap { started =>
+      operation.guarantee(
+        IO.monotonic.flatMap { finished =>
+          IO.delay(
+            recordTelemetry(
+              telemetry.stageCompleted(stage, (finished - started).toNanos)
+            )
+          )
+        }
+      )
+    }
+
+  private def measuredBlockingStage[A](stage: String)(operation: => A): A =
+    val started = System.nanoTime()
+    try operation
+    finally
+      recordTelemetry(
+        telemetry.stageCompleted(
+          stage,
+          math.max(0L, System.nanoTime() - started)
+        )
+      )
+
   private def runTransaction[A](
       connection: Connection,
       work: Connection => A
@@ -310,8 +344,10 @@ final class JdbcTransactionRunner private (
       originalState = Some(state)
       connection.setAutoCommit(false)
       transactionStarted = true
-      val result = work(connection)
-      connection.commit()
+      val result = measuredBlockingStage("database_transaction_execution") {
+        work(connection)
+      }
+      measuredBlockingStage("database_transaction_commit")(connection.commit())
       result
     catch
       case error =>
@@ -361,9 +397,13 @@ final class JdbcTransactionRunner private (
       deadlineNanos = System.nanoTime() + timeout.toNanos
       JdbcTransactionRunner.withReadDeadline(deadlineNanos, context) {
         JdbcTransactionRunner.applyReadDeadline(connection)
-        val result = work(connection)
+        val result = measuredBlockingStage("database_transaction_execution") {
+          work(connection)
+        }
         JdbcTransactionRunner.ensureReadDeadline()
-        connection.commit()
+        measuredBlockingStage("database_transaction_commit")(
+          connection.commit()
+        )
         result
       }
     catch

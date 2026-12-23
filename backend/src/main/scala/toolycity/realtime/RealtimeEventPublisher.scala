@@ -313,6 +313,23 @@ final class RealtimeEventPublisher private[realtime] (
       }
     }
 
+  private def measuredStage[A](stage: String)(operation: IO[A]): IO[A] =
+    metrics match
+      case None        => operation
+      case Some(value) =>
+        IO.monotonic.flatMap { started =>
+          operation.guarantee(
+            IO.monotonic.flatMap { finished =>
+              IO(
+                value.realtimeStageCompleted(
+                  stage,
+                  (finished - started).toNanos
+                )
+              )
+            }
+          )
+        }
+
   private def publishWithinDeadline(
       snapshot: FeedSnapshot[?]
   ): IO[RealtimePublicationOutcome] =
@@ -380,7 +397,12 @@ final class RealtimeEventPublisher private[realtime] (
       else
         for
           current <- typedStage(
-            withinDeadline(admission.reauthorize(snapshot), Vector.empty),
+            withinDeadline(
+              measuredStage("publisher_catalog_admission")(
+                admission.reauthorize(snapshot)
+              ),
+              Vector.empty
+            ),
             RealtimePublicationFailureKind.CatalogUnavailable,
             Vector.empty
           )
@@ -410,13 +432,15 @@ final class RealtimeEventPublisher private[realtime] (
             case Right(value) => IO.pure(value)
           prepared <- typedStage(
             withinDeadline(
-              IO.delay {
-                RealtimeEventV1.fromSnapshot(authorized).flatMap { events =>
-                  events.traverse(event =>
-                    RealtimeEventV1.encode(event).map(event -> _)
-                  )
+              measuredStage("publisher_encode")(
+                IO.delay {
+                  RealtimeEventV1.fromSnapshot(authorized).flatMap { events =>
+                    events.traverse(event =>
+                      RealtimeEventV1.encode(event).map(event -> _)
+                    )
+                  }
                 }
-              },
+              ),
               Vector.empty
             ),
             RealtimePublicationFailureKind.InvalidEvent,
@@ -435,7 +459,9 @@ final class RealtimeEventPublisher private[realtime] (
           generationId = events.headOption.map(_.snapshot.generationId)
           _ <- typedStage(
             withinDeadline(
-              storageAdmission.admit(events, records),
+              measuredStage("publisher_storage_admission")(
+                storageAdmission.admit(events, records)
+              ),
               Vector.empty
             ),
             RealtimePublicationFailureKind.StorageDenied,

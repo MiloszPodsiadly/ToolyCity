@@ -192,7 +192,9 @@ lazy val root = (project in file("."))
           "db/migration/V21__backfill_canonical_schedule_retention_age.sql",
           "db/migration/V22__schedule_import_geographic_scope.sql",
           "db/migration/V23__bounded_realtime_receipts.sql",
-          "db/migration/V24__bounded_realtime_typed_current_state.sql"
+          "db/migration/V24__bounded_realtime_typed_current_state.sql",
+          "db/migration/V25__storage_watermark_transfer.sql",
+          "db/migration/V26__family_scoped_realtime_receipt_capacity.sql"
         )
       )
       requireEntries(domainJar, Set("toolycity/domain/ProviderMetadata.class"))
@@ -274,6 +276,11 @@ lazy val integration = (project in file("integration"))
     name := "toolycity-integration",
     publish / skip := true,
     Test / run / fork := true,
+    Test / run / javaOptions ++= Seq(
+      "-Xms256m",
+      "-Xmx1g",
+      "-XX:+UseG1GC"
+    ),
     Test / parallelExecution := false,
     libraryDependencies ++= effectTestLibraries ++ Seq(
       "org.testcontainers" % "testcontainers-postgresql" % testcontainersVersion % Test,

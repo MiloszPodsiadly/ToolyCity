@@ -412,12 +412,22 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
         reservationId <- Database
           .resource(fixture.database, metrics, metrics)
           .use { db =>
-            val pooled = Resource
-              .make(
-                db.storageAdmission.reservePooled(8L, 32768L).allocated
-              )(_._2)
-              .map(_._1)
-            List.fill(16)(pooled).sequence.use { reservations =>
+            val pooled = (0 until 15).toVector.flatMap { partition =>
+              List.fill(9) {
+                Resource
+                  .make(
+                    db.storageAdmission
+                      .reservePooled(
+                        8L,
+                        32768L,
+                        s"toolycity.vehicle.observed.v1:$partition"
+                      )
+                      .allocated
+                  )(_._2)
+                  .map(_._1)
+              }
+            }
+            pooled.sequence.use { reservations =>
               val ids = reservations.map(_.reservationId)
               val reused = ids.groupMapReduce(identity)(_ => 1)(_ + _)
               for
@@ -431,8 +441,8 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
                 )
                 _ = assertEquals(ids.distinct.size, 15)
                 _ = assertEquals(activePools, 15L)
-                _ = assertEquals(reservedBytes, 15L * 170_000L)
-                _ = assertEquals(reused.values.max, 2)
+                _ = assertEquals(reservedBytes, 15L * 300_000L)
+                _ = assertEquals(reused.values.max, 9)
                 reservation = reservations.head
                 _ <- db.transaction(connection =>
                   StorageReservationGate.consume(
@@ -450,7 +460,7 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
                   db,
                   reservation.reservationId
                 )
-                _ = assertEquals(retained, 170_000L)
+                _ = assertEquals(retained, 300_000L)
                 _ = assertEquals(consumed, 1000L)
               yield reservation.reservationId
             }

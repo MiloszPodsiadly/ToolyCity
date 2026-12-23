@@ -152,6 +152,16 @@ final class RuntimeMetricsKrakowSuite extends CatsEffectSuite:
         "consumer_processing",
         75.millis.toNanos
       )
+      _ = metrics.stageCompleted(
+        "database_transaction_commit",
+        20.millis.toNanos
+      )
+      _ = metrics.stageCompleted("unbounded-provider-label", 1.second.toNanos)
+      _ = metrics.realtimeProjectionBacklog(9L, Some(4.seconds.toNanos))
+      _ = metrics.realtimeProjectionReconciliationCompleted(7)
+      _ = metrics.realtimeProjectionWriteStarted()
+      _ = metrics.realtimeProjectionWriteStarted()
+      _ = metrics.realtimeProjectionWriteFinished()
       _ = metrics.realtimeKafkaConsumerSnapshot(5, Some(12L))
       _ = metrics.realtimeKafkaOffsetGapDetected()
       rendered <- metrics.renderedMetrics
@@ -171,6 +181,45 @@ final class RuntimeMetricsKrakowSuite extends CatsEffectSuite:
           "toolycity_realtime_stage_duration_seconds_count{stage=\"consumer_processing\"} 1"
         )
       )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_stage_duration_seconds_count{stage=\"database_transaction_commit\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_stage_duration_seconds_count{stage=\"projection_pending_age\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_projection_pending_keys_high_water 9"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_projection_reconciliation_pages_total 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_projection_reconciliation_items_total 7"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_projection_oldest_pending_age_high_water_seconds 4.0"
+        )
+      )
+      assert(
+        rendered.contains("toolycity_realtime_projection_active_redis_writes 1")
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_projection_redis_writes_high_water 2"
+        )
+      )
+      assert(!rendered.contains("unbounded-provider-label"))
       assert(rendered.contains("toolycity_kafka_consumer_lag_records 12"))
       assert(
         rendered.contains("toolycity_kafka_consumer_assigned_partitions 5")

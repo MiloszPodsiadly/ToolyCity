@@ -18,6 +18,7 @@ final case class StorageReservationMetrics(
 )
 
 trait StorageAdmissionTelemetry:
+  def stageCompleted(stage: String, elapsedNanos: Long): Unit = ()
   def measurementAccepted(
       growth: StorageGrowthKind,
       measurement: StorageMeasurement,

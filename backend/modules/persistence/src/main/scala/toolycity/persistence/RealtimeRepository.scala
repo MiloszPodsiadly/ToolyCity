@@ -122,6 +122,8 @@ final class RealtimeRepository private (
     transactions: JdbcTransactionRunner,
     admission: RealtimeStorageAdmission
 ):
+  private val receiptCleanupRotation =
+    new java.util.concurrent.atomic.AtomicInteger(0)
   import RealtimePersistenceRejectionKind.*
 
   private val MaxSnapshotRecords = 1000
@@ -319,22 +321,32 @@ final class RealtimeRepository private (
         val estimatedRows = 8L
         val estimatedBytes = 32768L
         admission
-          .reservePooled(estimatedRows, estimatedBytes)
+          .reservePooled(
+            estimatedRows,
+            estimatedBytes,
+            storageLane(identity)
+          )
           .use { reservation =>
             transactions
               .transaction { connection =>
-                val scopeId = lockAndAuthorizeVehicleSnapshot(
-                  connection,
-                  snapshot,
-                  records
-                )
-                lockReceiptIdentities(connection, snapshot, validated)
-                val eventDecision = vehicleEventDecision(
-                  connection,
-                  snapshot,
-                  validated,
-                  records.head.value.metadata.observedAt
-                )
+                val scopeId = measuredDatabaseStage(
+                  "realtime_vehicle_scope_authorization"
+                ) {
+                  lockAndAuthorizeVehicleSnapshot(connection, snapshot, records)
+                }
+                measuredDatabaseStage("realtime_receipt_identity_lock") {
+                  lockReceiptIdentities(connection, snapshot, validated)
+                }
+                val eventDecision = measuredDatabaseStage(
+                  "realtime_vehicle_receipt_decision"
+                ) {
+                  vehicleEventDecision(
+                    connection,
+                    snapshot,
+                    validated,
+                    records.head.value.metadata.observedAt
+                  )
+                }
                 eventDecision.transport match
                   case ExistingRealtimeReceipt.Durable(outcome) =>
                     StorageReservationGate.assertActive(
@@ -414,42 +426,56 @@ final class RealtimeRepository private (
                             )
                             RealtimeProcessingOutcome.Conflict
                           case None =>
-                            consumeReceiptGrowth(
-                              connection,
-                              reservation,
-                              rows = 8L,
-                              bytes = 2L * RealtimeReceiptLimits.RowBytes +
-                                24L * 1024L
-                            )
-                            insertLogicalMeasurement(
-                              connection,
-                              snapshot,
-                              validated
-                            )
-                            val write = writeAdmittedSnapshot(
-                              connection,
-                              snapshot,
-                              updateMode,
-                              records,
-                              Some(scopeId)
-                            )
+                            measuredDatabaseStage(
+                              "realtime_storage_receipt_consumption"
+                            ) {
+                              consumeReceiptGrowth(
+                                connection,
+                                reservation,
+                                rows = 8L,
+                                bytes = 2L * RealtimeReceiptLimits.RowBytes +
+                                  24L * 1024L
+                              )
+                            }
+                            measuredDatabaseStage(
+                              "realtime_logical_identity_insert"
+                            ) {
+                              insertLogicalMeasurement(
+                                connection,
+                                snapshot,
+                                validated
+                              )
+                            }
+                            val write = measuredDatabaseStage(
+                              "realtime_vehicle_snapshot_write"
+                            ) {
+                              writeAdmittedSnapshot(
+                                connection,
+                                snapshot,
+                                updateMode,
+                                records,
+                                Some(scopeId)
+                              )
+                            }
                             val storedOutcome =
                               if write.changedVehicles.isEmpty &&
                                 write.olderOrConflictingLatestWrites > 0
                               then "stale"
                               else "applied"
-                            insertEventReceipt(
-                              connection,
-                              snapshot,
-                              validated,
-                              storedOutcome,
-                              expiresAt = validated.appendedAt.plusSeconds(
-                                RealtimeReceiptLimits.vehicleRetentionSeconds
-                              ),
-                              capacityRows = 2,
-                              capacityBytes =
-                                2L * RealtimeReceiptLimits.RowBytes
-                            )
+                            measuredDatabaseStage("realtime_receipt_insert") {
+                              insertEventReceipt(
+                                connection,
+                                snapshot,
+                                validated,
+                                storedOutcome,
+                                expiresAt = validated.appendedAt.plusSeconds(
+                                  RealtimeReceiptLimits.vehicleRetentionSeconds
+                                ),
+                                capacityRows = 2,
+                                capacityBytes =
+                                  2L * RealtimeReceiptLimits.RowBytes
+                              )
+                            }
                             if storedOutcome == "stale" then
                               RealtimeProcessingOutcome.Stale
                             else RealtimeProcessingOutcome.Applied(write)
@@ -612,6 +638,14 @@ final class RealtimeRepository private (
             |           )) END,
             |         'revision', state.projection_revision
             |       )::text,
+            |       CASE WHEN GREATEST(state.position_received_at,
+            |           COALESCE(state.status_received_at, state.position_received_at))
+            |           + interval '300 seconds' > clock_timestamp()
+            |         THEN GREATEST(1, LEAST(300, CEIL(EXTRACT(EPOCH FROM
+            |           GREATEST(state.position_received_at,
+            |             COALESCE(state.status_received_at, state.position_received_at))
+            |           + interval '300 seconds' - clock_timestamp()))::bigint))
+            |         ELSE 0 END,
             |       intent.requested_at
             |FROM toolycity.realtime_projection_intent AS intent
             |JOIN toolycity.realtime_latest_vehicle_state AS state
@@ -630,8 +664,8 @@ final class RealtimeRepository private (
             result.getLong(5),
             result.getLong(6),
             Some(result.getString(7)),
-            300L,
-            result.getTimestamp(8).toInstant
+            result.getLong(8),
+            result.getTimestamp(9).toInstant
           )
         }
         val typed = query(
@@ -686,6 +720,174 @@ final class RealtimeRepository private (
           )
         }
         (vehicles ++ typed).sortBy(_.requestedAt).take(maximumRows)
+      }
+
+  def readRealtimeVehicleProjectionRepairPage(
+      after: Option[RealtimeVehicleProjectionCursor],
+      maximumRows: Int = 256
+  ): IO[Vector[RealtimeProjectionWork]] =
+    if maximumRows <= 0 || maximumRows > 256 then
+      IO.raiseError(
+        new IllegalArgumentException(
+          "vehicle projection repair limit is invalid"
+        )
+      )
+    else
+      transactions.transaction { connection =>
+        val afterCondition = after.fold("")(_ =>
+          "AND (state.provider_id, state.namespace_kind, " +
+            "state.namespace_value, state.vehicle_id) > (?, ?, ?, ?)"
+        )
+        query(
+          connection,
+          s"""SELECT state.provider_id, state.namespace_kind,
+             |       state.namespace_value, state.vehicle_id,
+             |       state.projection_revision,
+             |       jsonb_build_object(
+             |         'providerId', state.provider_id,
+             |         'datasetId', state.position_dataset_id,
+             |         'namespaceKind', state.namespace_kind,
+             |         'namespace', state.namespace_value,
+             |         'vehicleId', state.vehicle_id,
+             |         'position', jsonb_build_object(
+             |           'longitude', ST_X(state.position),
+             |           'latitude', ST_Y(state.position)
+             |         ),
+             |         'positionObservedAt', state.position_observed_at,
+             |         'positionReceivedAt', state.position_received_at,
+             |         'positionEvidence', state.position_evidence,
+             |         'status', CASE WHEN state.status_observation_id IS NULL THEN NULL
+             |           ELSE jsonb_strip_nulls(jsonb_build_object(
+             |             'observedAt', state.status_observed_at,
+             |             'receivedAt', state.status_received_at,
+             |             'tripInstanceId', state.status_trip_instance_id,
+             |             'stopNamespaceKind', state.status_stop_namespace_kind,
+             |             'stopNamespace', state.status_stop_namespace_value,
+             |             'stopId', state.status_stop_id,
+             |             'stopSequence', state.status_stop_sequence,
+             |             'occupancy', state.status_occupancy,
+             |             'vehicleStopStatus', state.status_vehicle_stop_status
+             |           )) END,
+             |         'revision', state.projection_revision
+             |       )::text,
+             |       GREATEST(1, LEAST(300, CEIL(EXTRACT(EPOCH FROM
+             |         GREATEST(state.position_received_at,
+             |           COALESCE(state.status_received_at, state.position_received_at))
+             |         + interval '300 seconds' - clock_timestamp()))::bigint)),
+             |       GREATEST(state.position_received_at,
+             |         COALESCE(state.status_received_at, state.position_received_at))
+             |FROM toolycity.realtime_latest_vehicle_state AS state
+             |WHERE GREATEST(state.position_received_at,
+             |      COALESCE(state.status_received_at, state.position_received_at))
+             |    + interval '300 seconds' > clock_timestamp()
+             |  $afterCondition
+             |ORDER BY state.provider_id, state.namespace_kind,
+             |         state.namespace_value, state.vehicle_id
+             |LIMIT ?""".stripMargin
+        ) { statement =>
+          val limitIndex = after.fold(1) { cursor =>
+            statement.setString(1, cursor.providerId)
+            statement.setString(2, cursor.namespaceKind)
+            statement.setString(3, cursor.namespaceValue)
+            statement.setString(4, cursor.vehicleId)
+            5
+          }
+          statement.setInt(limitIndex, maximumRows)
+        } { result =>
+          val revision = result.getLong(5)
+          RealtimeProjectionWork(
+            RealtimeProjectionTarget.Vehicle(
+              result.getString(1),
+              result.getString(2),
+              result.getString(3),
+              result.getString(4)
+            ),
+            revision,
+            revision,
+            Some(result.getString(6)),
+            result.getLong(7),
+            result.getTimestamp(8).toInstant
+          )
+        }
+      }
+
+  def readRealtimeTypedProjectionRepairPage(
+      after: Option[RealtimeTypedProjectionCursor],
+      maximumRows: Int = 256
+  ): IO[Vector[RealtimeProjectionWork]] =
+    if maximumRows <= 0 || maximumRows > 256 then
+      IO.raiseError(
+        new IllegalArgumentException("typed projection repair limit is invalid")
+      )
+    else
+      transactions.transaction { connection =>
+        val afterCondition = after.fold("")(_ =>
+          "AND (state.provider_id, state.dataset_id, state.feed_id, " +
+            "state.feed_scope_id, state.capability, state.entity_key) " +
+            "> (?, ?, ?, ?, ?, ?)"
+        )
+        query(
+          connection,
+          s"""SELECT state.provider_id, state.dataset_id, state.feed_id,
+             |       state.feed_scope_id, state.capability, state.entity_key,
+             |       state.current_revision,
+             |       CASE WHEN state.is_active
+             |          AND state.expires_at > clock_timestamp()
+             |         THEN jsonb_build_object(
+             |           'providerId', state.provider_id,
+             |           'datasetId', state.dataset_id,
+             |           'feedId', state.feed_id,
+             |           'capability', state.capability,
+             |           'entityKey', state.entity_key,
+             |           'payload', state.payload,
+             |           'sourceObservedAt', state.source_observed_at,
+             |           'sourcePublishedAt', state.source_published_at,
+             |           'sourceReceivedAt', state.source_received_at,
+             |           'sourceQuality', state.source_quality,
+             |           'expiresAt', state.expires_at,
+             |           'revision', state.current_revision
+             |         )::text ELSE NULL END,
+             |       CASE WHEN state.is_active
+             |          AND state.expires_at > clock_timestamp()
+             |         THEN GREATEST(1, LEAST(86400,
+             |           CEIL(EXTRACT(EPOCH FROM state.expires_at - clock_timestamp()))::bigint
+             |         )) ELSE 0 END,
+             |       state.source_received_at
+             |FROM toolycity.realtime_typed_entity_state AS state
+             |WHERE state.expires_at > clock_timestamp()
+             |  $afterCondition
+             |ORDER BY state.provider_id, state.dataset_id, state.feed_id,
+             |         state.feed_scope_id, state.capability, state.entity_key COLLATE "C"
+             |LIMIT ?""".stripMargin
+        ) { statement =>
+          val limitIndex = after.fold(1) { cursor =>
+            statement.setString(1, cursor.providerId)
+            statement.setString(2, cursor.datasetId)
+            statement.setString(3, cursor.feedId)
+            statement.setLong(4, cursor.feedScopeId)
+            statement.setString(5, cursor.capability)
+            statement.setString(6, cursor.entityKey)
+            7
+          }
+          statement.setInt(limitIndex, maximumRows)
+        } { result =>
+          val revision = result.getLong(7)
+          RealtimeProjectionWork(
+            RealtimeProjectionTarget.Typed(
+              result.getString(1),
+              result.getString(2),
+              result.getString(3),
+              result.getLong(4),
+              result.getString(5),
+              result.getString(6)
+            ),
+            revision,
+            revision,
+            Option(result.getString(8)),
+            result.getLong(9),
+            result.getTimestamp(10).toInstant
+          )
+        }
       }
 
   def acknowledgeRealtimeProjection(
@@ -876,9 +1078,11 @@ final class RealtimeRepository private (
     }
 
   def cleanupExpiredTypedCurrentState(
-      maximumRows: Int = 100
+      maximumRows: Int = 100,
+      afterScope: Option[RealtimeTypedCleanupCursor] = None
   ): IO[RealtimeTypedCleanupResult] =
-    if maximumRows <= 0 || maximumRows > 256 then
+    if maximumRows <= 0 || maximumRows > RealtimeReceiptLimits.CleanupBatchRows
+    then
       IO.raiseError(
         new IllegalArgumentException("typed realtime cleanup limit is invalid")
       )
@@ -890,7 +1094,8 @@ final class RealtimeRepository private (
               connection,
               maximumRows,
               expireLimit = 0,
-              reservation = None
+              reservation = None,
+              afterScope = afterScope
             )
           }
         else
@@ -915,7 +1120,8 @@ final class RealtimeRepository private (
                     connection,
                     maximumRows,
                     expiredCount,
-                    Some(reservation)
+                    Some(reservation),
+                    afterScope
                   )
                 }
                 .flatTap(_ => reservation.commit(0L, 0L))
@@ -942,9 +1148,18 @@ final class RealtimeRepository private (
       connection: Connection,
       maximumRows: Int,
       expireLimit: Int,
-      reservation: Option[RealtimeStorageReservation]
+      reservation: Option[RealtimeStorageReservation],
+      afterScope: Option[RealtimeTypedCleanupCursor]
   ): RealtimeTypedCleanupResult =
-    val scopes = typedCleanupScopes(connection, maximumRows, expireLimit > 0)
+    val scopes = typedCleanupScopes(
+      connection,
+      math.min(maximumRows, 16),
+      expireLimit > 0,
+      afterScope
+    )
+    val scopeShare =
+      if scopes.isEmpty then 0
+      else math.max(1, (maximumRows + scopes.size - 1) / scopes.size)
     var remaining = maximumRows
     var remainingExpirations = expireLimit
     var expiredEntities = 0
@@ -956,7 +1171,10 @@ final class RealtimeRepository private (
           expiredTypedEntities(
             connection,
             scope,
-            Math.min(remaining, remainingExpirations)
+            Math.min(
+              Math.min(remaining, remainingExpirations),
+              scopeShare
+            )
           )
         else Vector.empty
       var retainedByteDelta = 0L
@@ -1027,6 +1245,7 @@ final class RealtimeRepository private (
       remaining -= expired.size
 
       if remaining > 0 then
+        val scopeRemaining = Math.min(remaining, scopeShare - expired.size)
         val removed = cleanupTypedTombstones(
           connection,
           scope.providerId,
@@ -1034,26 +1253,43 @@ final class RealtimeRepository private (
           scope.feedId,
           scope.scopeId,
           scope.capability,
-          remaining
+          scopeRemaining
         )
         deletedTombstones += removed._1
         deletedBytes = Math.addExact(deletedBytes, removed._2)
         remaining -= removed._1
     }
+    val remainingWork = typedCleanupRemainder(connection)
     RealtimeTypedCleanupResult(
       expiredEntities,
       deletedTombstones,
-      deletedBytes
+      deletedBytes,
+      remainingWork._1,
+      remainingWork._2,
+      scopes.lastOption.map(scope =>
+        RealtimeTypedCleanupCursor(
+          scope.providerId,
+          scope.datasetId,
+          scope.feedId,
+          scope.scopeId,
+          scope.capability
+        )
+      )
     )
 
   private def typedCleanupScopes(
       connection: Connection,
       maximumScopes: Int,
-      includeExpiredActive: Boolean
+      includeExpiredActive: Boolean,
+      afterScope: Option[RealtimeTypedCleanupCursor]
   ): Vector[TypedCleanupScope] =
+    val afterPredicate = afterScope.fold("")(_ =>
+      """AND (feed.provider_id, feed.dataset_id, feed.feed_id,
+        |         feed.feed_scope_id, feed.capability) > (?, ?, ?, ?, ?)""".stripMargin
+    )
     query(
       connection,
-      """SELECT feed.provider_id, feed.dataset_id, feed.feed_id,
+      s"""SELECT feed.provider_id, feed.dataset_id, feed.feed_id,
         |       feed.feed_scope_id, feed.capability
         |FROM toolycity.realtime_typed_feed_state AS feed
         |WHERE (
@@ -1084,13 +1320,22 @@ final class RealtimeRepository private (
         |          AND intent.entity_key = entity.entity_key
         |      )
         |  )
-        |)
+        |) $afterPredicate
         |ORDER BY feed.provider_id, feed.dataset_id, feed.feed_id,
         |         feed.feed_scope_id, feed.capability
         |LIMIT ? FOR UPDATE OF feed SKIP LOCKED""".stripMargin
     ) { statement =>
       statement.setBoolean(1, includeExpiredActive)
-      statement.setInt(2, maximumScopes)
+      val limitIndex = afterScope match
+        case None         => 2
+        case Some(cursor) =>
+          statement.setString(2, cursor.providerId)
+          statement.setString(3, cursor.datasetId)
+          statement.setString(4, cursor.feedId)
+          statement.setLong(5, cursor.feedScopeId)
+          statement.setString(6, cursor.capability)
+          7
+      statement.setInt(limitIndex, maximumScopes)
     } { result =>
       TypedCleanupScope(
         result.getString(1),
@@ -1100,6 +1345,34 @@ final class RealtimeRepository private (
         result.getString(5)
       )
     }
+
+  private def typedCleanupRemainder(
+      connection: Connection
+  ): (Boolean, Option[Instant]) =
+    query(
+      connection,
+      """WITH expired AS (
+        |  SELECT entity.expires_at
+        |  FROM toolycity.realtime_typed_entity_state AS entity
+        |  WHERE entity.is_active AND entity.expires_at <= clock_timestamp()
+        |  UNION ALL
+        |  SELECT entity.expires_at
+        |  FROM toolycity.realtime_typed_entity_state AS entity
+        |  WHERE NOT entity.is_active AND entity.expires_at <= clock_timestamp()
+        |    AND NOT EXISTS (
+        |      SELECT 1 FROM toolycity.realtime_typed_projection_intent AS intent
+        |      WHERE intent.provider_id = entity.provider_id
+        |        AND intent.dataset_id = entity.dataset_id
+        |        AND intent.feed_id = entity.feed_id
+        |        AND intent.feed_scope_id = entity.feed_scope_id
+        |        AND intent.capability = entity.capability
+        |        AND intent.entity_key = entity.entity_key
+        |    )
+        |)
+        |SELECT EXISTS (SELECT 1 FROM expired), min(expires_at) FROM expired""".stripMargin
+    )(_ => ()) { result =>
+      result.getBoolean(1) -> Option(result.getTimestamp(2)).map(_.toInstant)
+    }.headOption.getOrElse(false -> None)
 
   private def expiredTypedEntities(
       connection: Connection,
@@ -1200,7 +1473,8 @@ final class RealtimeRepository private (
               admission
                 .reservePooled(
                   reserveRows,
-                  reserveBytes
+                  reserveBytes,
+                  storageLane(identity)
                 )
                 .use { reservation =>
                   reservation.beforeWrite *> transactions
@@ -2462,7 +2736,8 @@ final class RealtimeRepository private (
                           connection,
                           capacityShard,
                           1,
-                          RealtimeReceiptLimits.RowBytes
+                          RealtimeReceiptLimits.RowBytes,
+                          RealtimeReceiptCapacityLane.TerminalRejection
                         )
                         insertTerminalRejection(
                           connection,
@@ -2495,30 +2770,80 @@ final class RealtimeRepository private (
         var remaining = maximumRows
         var deletedRows = 0
         var deletedBytes = 0L
-        Vector(
+        val tables = Vector(
           "realtime_terminal_rejection",
           "realtime_event_receipt",
           "realtime_measurement_identity"
-        ).foreach { table =>
-          if remaining > 0 then
+        )
+        val rotation =
+          Math.floorMod(receiptCleanupRotation.getAndIncrement(), tables.size)
+        val orderedTables = Vector.tabulate(tables.size)(index =>
+          tables((index + rotation) % tables.size)
+        )
+        val baseShare = maximumRows / tables.size
+        val remainder = maximumRows % tables.size
+        val deletedByLane = scala.collection.mutable.Map.empty[
+          RealtimeReceiptCapacityLane,
+          (Int, Long)
+        ]
+
+        def deleteFrom(table: String, limit: Int): Unit =
+          if limit > 0 then
             val deleted = deleteExpiredReceiptRows(
               connection,
               table,
               shardId,
-              remaining
+              limit
             )
-            remaining -= deleted._1
-            deletedRows += deleted._1
-            deletedBytes = Math.addExact(deletedBytes, deleted._2)
+            remaining -= deleted.size
+            deletedRows += deleted.size
+            deleted.foreach { case (lane, bytes) =>
+              val previous = deletedByLane.getOrElse(lane, (0, 0L))
+              deletedByLane.update(
+                lane,
+                (previous._1 + 1, Math.addExact(previous._2, bytes))
+              )
+              deletedBytes = Math.addExact(deletedBytes, bytes)
+            }
+
+        orderedTables.zipWithIndex.foreach { case (table, index) =>
+          val share = baseShare + (if index < remainder then 1 else 0)
+          deleteFrom(table, share)
         }
-        if deletedRows > 0 then
+        orderedTables.foreach { table =>
+          if remaining > 0 then deleteFrom(table, remaining)
+        }
+
+        deletedByLane.foreach { case (lane, (rows, bytes)) =>
           adjustReceiptCapacity(
             connection,
             shardId,
-            -deletedRows,
-            -deletedBytes
+            -rows,
+            -bytes,
+            lane
           )
-        RealtimeReceiptCleanupResult(deletedRows, deletedBytes)
+        }
+        val remainingWork = receiptCleanupRemainder(connection, shardId)
+        val capacity = query(
+          connection,
+          """SELECT retained_rows, retained_bytes
+            |FROM toolycity.realtime_receipt_budget WHERE shard_id = ?""".stripMargin
+        )(_.setInt(1, shardId))(result =>
+          result.getInt(1) -> result.getLong(2)
+        ).headOption
+          .getOrElse(
+            throw new IllegalStateException(
+              "realtime receipt budget is unavailable"
+            )
+          )
+        RealtimeReceiptCleanupResult(
+          deletedRows,
+          deletedBytes,
+          remainingWork._1,
+          capacity._1,
+          capacity._2,
+          remainingWork._2
+        )
       }
 
   private def lockAndAuthorizeVehicleSnapshot(
@@ -2978,55 +3303,46 @@ final class RealtimeRepository private (
   ): Unit =
     val (kind, value) = namespace(snapshot.scope.identityNamespace)
     val mode = snapshot.scope.mode.map(modeCode)
-    val inserted = executeUpdate(
+    val capacityLane = RealtimeReceiptLimits.lane(snapshot.scope.capability)
+    addReceiptCapacity(
       connection,
-      """WITH capacity AS (
-        |  UPDATE toolycity.realtime_receipt_budget
-        |  SET retained_rows = retained_rows + ?,
-        |      retained_bytes = retained_bytes + ?
-        |  WHERE shard_id = ? AND retained_rows <= ? - ?
-        |    AND retained_bytes <= ? - ?
-        |  RETURNING shard_id
-        |)
-        |INSERT INTO toolycity.realtime_event_receipt
+      identity.capacityShard,
+      capacityRows,
+      capacityBytes,
+      capacityLane
+    )
+    execute(
+      connection,
+      """INSERT INTO toolycity.realtime_event_receipt
         |  (provider_id, dataset_id, feed_id, namespace_kind, namespace_value,
         |   scope_region_id, scope_network_id, scope_mode, scope_mode_source_code,
         |   admission_purpose, capability, family, event_id,
         |   logical_measurement_id, canonical_fingerprint, topic, partition_id,
         |   offset_value, broker_timestamp, outcome, expires_at, capacity_shard)
-        |SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'production', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-        |FROM capacity""".stripMargin
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'production', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
     ) { statement =>
-      statement.setInt(1, capacityRows)
-      statement.setLong(2, capacityBytes)
-      statement.setInt(3, identity.capacityShard)
-      statement.setInt(4, RealtimeReceiptLimits.RowsPerShard)
-      statement.setInt(5, capacityRows)
-      statement.setLong(6, RealtimeReceiptLimits.BytesPerShard)
-      statement.setLong(7, capacityBytes)
-      statement.setString(8, snapshot.scope.datasetId.providerId.value)
-      statement.setString(9, snapshot.scope.datasetId.value)
-      statement.setString(10, snapshot.scope.feedId.value)
-      statement.setString(11, kind)
-      statement.setString(12, value)
-      statement.setString(13, snapshot.scope.region.map(_.value).orNull)
-      statement.setString(14, snapshot.scope.network.map(_.value).orNull)
-      statement.setString(15, mode.map(_._1).orNull)
-      statement.setString(16, mode.flatMap(_._2).orNull)
-      statement.setString(17, capabilityCode(snapshot.scope.capability))
-      statement.setString(18, eventFamilyCode(snapshot.scope.capability))
-      statement.setString(19, identity.eventId)
-      statement.setString(20, identity.logicalMeasurementId)
-      statement.setString(21, identity.canonicalFingerprint)
-      statement.setString(22, identity.topic)
-      statement.setInt(23, identity.partition)
-      statement.setLong(24, identity.offset)
-      statement.setTimestamp(25, Timestamp.from(identity.appendedAt))
-      statement.setString(26, outcome)
-      statement.setTimestamp(27, Timestamp.from(expiresAt))
-      statement.setInt(28, identity.capacityShard)
+      statement.setString(1, snapshot.scope.datasetId.providerId.value)
+      statement.setString(2, snapshot.scope.datasetId.value)
+      statement.setString(3, snapshot.scope.feedId.value)
+      statement.setString(4, kind)
+      statement.setString(5, value)
+      statement.setString(6, snapshot.scope.region.map(_.value).orNull)
+      statement.setString(7, snapshot.scope.network.map(_.value).orNull)
+      statement.setString(8, mode.map(_._1).orNull)
+      statement.setString(9, mode.flatMap(_._2).orNull)
+      statement.setString(10, capabilityCode(snapshot.scope.capability))
+      statement.setString(11, eventFamilyCode(snapshot.scope.capability))
+      statement.setString(12, identity.eventId)
+      statement.setString(13, identity.logicalMeasurementId)
+      statement.setString(14, identity.canonicalFingerprint)
+      statement.setString(15, identity.topic)
+      statement.setInt(16, identity.partition)
+      statement.setLong(17, identity.offset)
+      statement.setTimestamp(18, Timestamp.from(identity.appendedAt))
+      statement.setString(19, outcome)
+      statement.setTimestamp(20, Timestamp.from(expiresAt))
+      statement.setInt(21, identity.capacityShard)
     }
-    if inserted != 1 then throw new RealtimeReceiptCapacityExceeded
 
   private def processingOutcome(value: String): RealtimeProcessingOutcome =
     value match
@@ -3097,22 +3413,34 @@ final class RealtimeRepository private (
       connection: Connection,
       shardId: Int,
       rows: Int,
-      bytes: Long
+      bytes: Long,
+      lane: RealtimeReceiptCapacityLane
   ): Unit =
+    val laneColumn = RealtimeReceiptLimits.laneColumn(lane)
+    val laneLimit = RealtimeReceiptLimits.laneLimit(lane)
+    if rows <= 0 || bytes != rows.toLong * RealtimeReceiptLimits.RowBytes then
+      throw new IllegalArgumentException(
+        "realtime receipt capacity charge is invalid"
+      )
     val changed = executeUpdate(
       connection,
-      """UPDATE toolycity.realtime_receipt_budget
-        |SET retained_rows = retained_rows + ?, retained_bytes = retained_bytes + ?
-        |WHERE shard_id = ? AND retained_rows <= ? - ?
-        |  AND retained_bytes <= ? - ?""".stripMargin
+      s"""UPDATE toolycity.realtime_receipt_budget
+         |SET retained_rows = retained_rows + ?,
+         |    retained_bytes = retained_bytes + ?,
+         |    $laneColumn = $laneColumn + ?
+         |WHERE shard_id = ? AND retained_rows <= ? - ?
+         |  AND retained_bytes <= ? - ? AND $laneColumn <= ? - ?""".stripMargin
     ) { statement =>
       statement.setInt(1, rows)
       statement.setLong(2, bytes)
-      statement.setInt(3, shardId)
-      statement.setInt(4, RealtimeReceiptLimits.RowsPerShard)
-      statement.setInt(5, rows)
-      statement.setLong(6, RealtimeReceiptLimits.BytesPerShard)
-      statement.setLong(7, bytes)
+      statement.setInt(3, rows)
+      statement.setInt(4, shardId)
+      statement.setInt(5, RealtimeReceiptLimits.RowsPerShard)
+      statement.setInt(6, rows)
+      statement.setLong(7, RealtimeReceiptLimits.BytesPerShard)
+      statement.setLong(8, bytes)
+      statement.setInt(9, laneLimit)
+      statement.setInt(10, rows)
     }
     if changed != 1 then throw new RealtimeReceiptCapacityExceeded
 
@@ -3120,17 +3448,22 @@ final class RealtimeRepository private (
       connection: Connection,
       shardId: Int,
       rows: Int,
-      bytes: Long
+      bytes: Long,
+      lane: RealtimeReceiptCapacityLane
   ): Unit =
+    val laneColumn = RealtimeReceiptLimits.laneColumn(lane)
     val changed = executeUpdate(
       connection,
-      """UPDATE toolycity.realtime_receipt_budget
-        |SET retained_rows = retained_rows + ?, retained_bytes = retained_bytes + ?
-        |WHERE shard_id = ?""".stripMargin
+      s"""UPDATE toolycity.realtime_receipt_budget
+         |SET retained_rows = retained_rows + ?,
+         |    retained_bytes = retained_bytes + ?,
+         |    $laneColumn = $laneColumn + ?
+         |WHERE shard_id = ?""".stripMargin
     ) { statement =>
       statement.setInt(1, rows)
       statement.setLong(2, bytes)
-      statement.setInt(3, shardId)
+      statement.setInt(3, rows)
+      statement.setInt(4, shardId)
     }
     if changed != 1 then
       throw new IllegalStateException("realtime receipt budget is unavailable")
@@ -3202,7 +3535,7 @@ final class RealtimeRepository private (
       table: String,
       shardId: Int,
       maximumRows: Int
-  ): (Int, Long) =
+  ): Vector[(RealtimeReceiptCapacityLane, Long)] =
     val allowedTables = Set(
       "realtime_terminal_rejection",
       "realtime_event_receipt",
@@ -3210,21 +3543,54 @@ final class RealtimeRepository private (
     )
     if !allowedTables.contains(table) then
       throw new IllegalArgumentException("realtime receipt table is invalid")
+    val laneExpression =
+      if table == "realtime_terminal_rejection" then
+        "'terminal_rejection'::text"
+      else "receipt.capability"
     val deleted = query(
       connection,
       s"""WITH expired AS (
-         |  SELECT ctid FROM toolycity.$table
+         |  SELECT ctid, $laneExpression AS capacity_lane
+         |  FROM toolycity.$table AS receipt
          |  WHERE capacity_shard = ? AND expires_at <= clock_timestamp()
          |  ORDER BY expires_at LIMIT ? FOR UPDATE SKIP LOCKED
          |)
          |DELETE FROM toolycity.$table AS receipt
          |USING expired WHERE receipt.ctid = expired.ctid
-         |RETURNING receipt.estimated_bytes""".stripMargin
+         |RETURNING expired.capacity_lane, receipt.estimated_bytes""".stripMargin
     ) { statement =>
       statement.setInt(1, shardId)
       statement.setInt(2, maximumRows)
-    }(_.getLong(1))
-    deleted.size -> deleted.foldLeft(0L)(Math.addExact)
+    }(result =>
+      RealtimeReceiptLimits.laneFromCode(result.getString(1)) ->
+        result.getLong(2)
+    )
+    deleted
+
+  private def receiptCleanupRemainder(
+      connection: Connection,
+      shardId: Int
+  ): (Boolean, Option[Instant]) =
+    query(
+      connection,
+      """WITH expired AS (
+        |  SELECT expires_at FROM toolycity.realtime_terminal_rejection
+        |  WHERE capacity_shard = ? AND expires_at <= clock_timestamp()
+        |  UNION ALL
+        |  SELECT expires_at FROM toolycity.realtime_event_receipt
+        |  WHERE capacity_shard = ? AND expires_at <= clock_timestamp()
+        |  UNION ALL
+        |  SELECT expires_at FROM toolycity.realtime_measurement_identity
+        |  WHERE capacity_shard = ? AND expires_at <= clock_timestamp()
+        |)
+        |SELECT EXISTS (SELECT 1 FROM expired), min(expires_at) FROM expired""".stripMargin
+    ) { statement =>
+      statement.setInt(1, shardId)
+      statement.setInt(2, shardId)
+      statement.setInt(3, shardId)
+    } { result =>
+      result.getBoolean(1) -> Option(result.getTimestamp(2)).map(_.toInstant)
+    }.headOption.getOrElse(false -> None)
 
   def latestPositionsInViewport(
       scope: FeedSnapshotScope,
@@ -4326,6 +4692,14 @@ final class RealtimeRepository private (
       statement.executeUpdate()
       ()
     }
+
+  private def measuredDatabaseStage[A](stage: String)(operation: => A): A =
+    val started = System.nanoTime()
+    try operation
+    finally transactions.recordStage(stage, System.nanoTime() - started)
+
+  private def storageLane(identity: RealtimeEventIdentity): String =
+    s"${identity.position.topic}:${identity.position.partition}"
 
   private def executeUpdate(connection: Connection, sql: String)(
       bind: PreparedStatement => Unit

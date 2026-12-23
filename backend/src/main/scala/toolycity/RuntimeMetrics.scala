@@ -51,7 +51,13 @@ final class RuntimeMetrics private (
     )
   )
   private val realtimeProjectionPendingKeys = new AtomicLong(0L)
-  private val realtimeProjectionOldestAgeSeconds = new AtomicLong(-1L)
+  private val realtimeProjectionOldestAgeNanos = new AtomicLong(-1L)
+  private val realtimeProjectionPendingKeysHighWater = new AtomicLong(0L)
+  private val realtimeProjectionOldestAgeHighWaterNanos = new AtomicLong(0L)
+  private val realtimeProjectionWritesInFlight = new AtomicInteger(0)
+  private val realtimeProjectionWritesHighWater = new AtomicInteger(0)
+  private val realtimeProjectionReconciliationPages = new LongAdder
+  private val realtimeProjectionReconciliationItems = new LongAdder
   private val realtimeEvents = Map.from(
     for
       family <- RealtimeFamilies
@@ -165,13 +171,42 @@ final class RuntimeMetrics private (
   def realtimeProjectionCompleted(outcome: String): Unit =
     realtimeProjectionCounts.get(outcome).foreach(_.increment())
 
+  def realtimeProjectionReconciliationCompleted(items: Int): Unit =
+    realtimeProjectionReconciliationPages.increment()
+    realtimeProjectionReconciliationItems.add(nonNegative(items.toLong))
+
   def realtimeProjectionBacklog(
       pendingKeys: Long,
-      oldestAgeSeconds: Option[Long]
+      oldestAgeNanos: Option[Long]
   ): Unit =
-    realtimeProjectionPendingKeys.set(nonNegative(pendingKeys))
-    realtimeProjectionOldestAgeSeconds.set(
-      oldestAgeSeconds.fold(-1L)(nonNegative)
+    val safePending = nonNegative(pendingKeys)
+    realtimeProjectionPendingKeys.set(safePending)
+    realtimeProjectionPendingKeysHighWater.accumulateAndGet(
+      safePending,
+      (left, right) => math.max(left, right)
+    )
+    realtimeProjectionOldestAgeNanos.set(
+      oldestAgeNanos.fold(-1L)(nonNegative)
+    )
+    oldestAgeNanos.foreach { age =>
+      val safeAge = nonNegative(age)
+      realtimeProjectionOldestAgeHighWaterNanos.accumulateAndGet(
+        safeAge,
+        (left, right) => math.max(left, right)
+      )
+      realtimeStageCompleted("projection_pending_age", safeAge)
+    }
+
+  def realtimeProjectionWriteStarted(): Unit =
+    val active = realtimeProjectionWritesInFlight.incrementAndGet()
+    realtimeProjectionWritesHighWater.accumulateAndGet(
+      active,
+      (left, right) => math.max(left, right)
+    )
+
+  def realtimeProjectionWriteFinished(): Unit =
+    realtimeProjectionWritesInFlight.updateAndGet(value =>
+      math.max(0, value - 1)
     )
 
   def realtimeEventCompleted(family: String, outcome: String): Unit =
@@ -185,6 +220,9 @@ final class RuntimeMetrics private (
     realtimeStageDurations
       .get(stage)
       .foreach(_.record(elapsedNanos))
+
+  override def stageCompleted(stage: String, elapsedNanos: Long): Unit =
+    realtimeStageCompleted(stage, elapsedNanos)
 
   def realtimeKafkaConsumerSnapshot(
       assignedPartitions: Int,
@@ -433,7 +471,13 @@ final class RuntimeMetrics private (
         s"toolycity_realtime_projection_operations_total{outcome=\"$outcome\"} ${count.sum()}"
       } ++ List(
       s"toolycity_realtime_projection_pending_keys ${realtimeProjectionPendingKeys.get()}",
-      s"toolycity_realtime_projection_oldest_pending_age_seconds ${realtimeProjectionOldestAgeSeconds.get()}"
+      s"toolycity_realtime_projection_pending_keys_high_water ${realtimeProjectionPendingKeysHighWater.get()}",
+      s"toolycity_realtime_projection_oldest_pending_age_seconds ${renderAgeSeconds(realtimeProjectionOldestAgeNanos.get())}",
+      s"toolycity_realtime_projection_oldest_pending_age_high_water_seconds ${realtimeProjectionOldestAgeHighWaterNanos.get().toDouble / 1e9}",
+      s"toolycity_realtime_projection_active_redis_writes ${realtimeProjectionWritesInFlight.get()}",
+      s"toolycity_realtime_projection_redis_writes_high_water ${realtimeProjectionWritesHighWater.get()}",
+      s"toolycity_realtime_projection_reconciliation_pages_total ${realtimeProjectionReconciliationPages.sum()}",
+      s"toolycity_realtime_projection_reconciliation_items_total ${realtimeProjectionReconciliationItems.sum()}"
     )
     val realtimeEvents = RuntimeMetrics.RealtimeFamilies.flatMap { family =>
       RuntimeMetrics.RealtimeEventOutcomes.map { outcome =>
@@ -533,6 +577,9 @@ final class RuntimeMetrics private (
   private def nonNegative(value: Long): Long = math.max(0L, value)
   private def nonNegative(value: Int): Int = math.max(0, value)
 
+  private def renderAgeSeconds(nanos: Long): Double =
+    if nanos < 0L then -1.0 else nanos.toDouble / 1e9
+
 object RuntimeMetrics:
   private val RealtimeFamilies =
     List("vehicle", "trip_update", "service_alert", "unknown")
@@ -552,11 +599,31 @@ object RuntimeMetrics:
   )
   private val RealtimeStageNames = List(
     "publisher_operation",
+    "publisher_catalog_admission",
+    "publisher_encode",
+    "publisher_storage_admission",
     "producer_to_broker_ack",
     "consumer_broker_queue",
     "consumer_processing",
     "consumer_offset_commit",
-    "redis_projection"
+    "storage_shared_pool_mutex_wait",
+    "storage_kafka_admission_mutex_wait",
+    "storage_shared_pool_replenishment",
+    "storage_reservation_admission",
+    "database_connection_acquire",
+    "database_transaction_execution",
+    "database_transaction_commit",
+    "realtime_vehicle_scope_authorization",
+    "realtime_receipt_identity_lock",
+    "realtime_vehicle_receipt_decision",
+    "realtime_storage_receipt_consumption",
+    "realtime_logical_identity_insert",
+    "realtime_vehicle_snapshot_write",
+    "realtime_receipt_insert",
+    "projection_read_batch",
+    "projection_pending_age",
+    "redis_lua_write",
+    "projection_acknowledgement_batch"
   )
 
   private val KrakowOperationOutcomes = Vector(
@@ -636,8 +703,10 @@ object RuntimeMetrics:
 
   private final class FixedHistogram:
     private val finiteBounds =
-      Vector(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0,
-        10.0, 30.0)
+      Vector(
+        0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 10.0,
+        30.0, 60.0, 120.0, 300.0
+      )
     private val boundCounters = finiteBounds.map(_ -> new LongAdder)
     private val infinity = new LongAdder
     private val count = new LongAdder

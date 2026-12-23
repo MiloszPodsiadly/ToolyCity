@@ -1020,6 +1020,113 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
     }
   }
 
+  test("classifies only permanent persistence rejections for durable terminal evidence") {
+    val terminal = Vector(
+      RealtimePersistenceRejectionKind.ControlledValidation,
+      RealtimePersistenceRejectionKind.UnsupportedCapability,
+      RealtimePersistenceRejectionKind.UnsupportedSnapshotMutation,
+      RealtimePersistenceRejectionKind.SnapshotTooLarge,
+      RealtimePersistenceRejectionKind.IncompleteSnapshot,
+      RealtimePersistenceRejectionKind.MissingAdmittedScope,
+      RealtimePersistenceRejectionKind.TimestampPrecision,
+      RealtimePersistenceRejectionKind.MissingStableEntityKey
+    )
+    val retryable = Vector(
+      RealtimePersistenceRejectionKind.PartitionOutOfRange,
+      RealtimePersistenceRejectionKind.TripEvidenceUnavailable,
+      RealtimePersistenceRejectionKind.TypedStateCapacityExceeded,
+      RealtimePersistenceRejectionKind.InvalidStoredData
+    )
+
+    terminal.foreach(kind =>
+      assert(
+        RealtimeEventConsumer.terminalCategory(kind).nonEmpty,
+        s"$kind should create durable terminal evidence"
+      )
+    )
+    retryable.foreach(kind =>
+      assertEquals(RealtimeEventConsumer.terminalCategory(kind), None)
+    )
+  }
+
+  test("durably rejects a scope revoked after cached authorization and resumes when restored") {
+    withDatabaseFixture { (database, fixture) =>
+      val (revokedSnapshot, brokerTime) = freshSnapshot(
+        receivedAtOffsetSeconds = 0L,
+        observedAtOffsetSeconds = 1L
+      )
+      val (restoredSnapshot, restoredBrokerTime) = freshSnapshot(
+        receivedAtOffsetSeconds = 0L,
+        observedAtOffsetSeconds = 2L
+      )
+      val revokedEvent = eventFor(revokedSnapshot)
+      val restoredEvent = eventFor(restoredSnapshot)
+      val revokedPosition = RealtimeBrokerPosition(
+        RealtimeEventConsumer.VehicleTopic,
+        0,
+        0L,
+        Some(brokerTime)
+      )
+      val restoredPosition = revokedPosition.copy(
+        offset = 1L,
+        appendedAt = Some(restoredBrokerTime)
+      )
+
+      for
+        cache <- BoundedTtlCache.create(
+          capacity = 128,
+          ttl = 30.seconds,
+          clock = IO.monotonic,
+          loader = database.catalog.providerMetadata
+        )
+        cached <- cache.get(RealtimePublisherFixtures.providerId)
+        _ <- IO(assert(cached.nonEmpty, "fixture metadata was not cached"))
+        _ <- adminStatements(
+          fixture,
+          "UPDATE toolycity.catalog_provider " +
+            "SET operational_state = 'disabled' " +
+            "WHERE provider_id = 'publisher-fixture'"
+        )
+        rejected <- RealtimeEventConsumer.processEvent(
+          database,
+          cache,
+          revokedEvent,
+          revokedPosition,
+          "d" * 64
+        )
+        afterRejection <- counts(database)
+        rejectionRows <- database.transaction { connection =>
+          scalar(
+            connection,
+            "SELECT count(*) FROM toolycity.realtime_terminal_rejection " +
+              "WHERE category = 'catalog_rejected' AND offset_value = 0"
+          )
+        }
+        _ <- adminStatements(
+          fixture,
+          "UPDATE toolycity.catalog_provider " +
+            "SET operational_state = 'healthy' " +
+            "WHERE provider_id = 'publisher-fixture'"
+        )
+        resumed <- RealtimeEventConsumer.processEvent(
+          database,
+          cache,
+          restoredEvent,
+          restoredPosition,
+          "e" * 64
+        )
+        afterResume <- counts(database)
+        _ <- IO {
+          assertEquals(rejected, "rejected")
+          assertEquals(afterRejection, (0L, 0L, 0L))
+          assertEquals(rejectionRows, 1L)
+          assertEquals(resumed, "applied")
+          assertEquals(afterResume, (1L, 1L, 1L))
+        }
+      yield ()
+    }
+  }
+
   test("rolls receipt and logical identity back with a failed observation") {
     val (snapshot, brokerTime) = freshSnapshot()
     val event = eventFor(snapshot)
@@ -1056,7 +1163,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
     }
   }
 
-  test("a full receipt shard denies new terminal records") {
+  test("a full terminal reserve denies new terminal records") {
     withDatabase { database =>
       val position = RealtimeBrokerPosition(
         RealtimeEventConsumer.VehicleTopic,
@@ -1070,11 +1177,19 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
           Using.resource(
             connection.prepareStatement(
               """UPDATE toolycity.realtime_receipt_budget
-                |SET retained_rows = 8192, retained_bytes = 16777216
+                |SET retained_rows = ?, retained_bytes = ?,
+                |    retained_terminal_rejection_rows = ?
                 |WHERE shard_id = ?""".stripMargin
             )
           ) { statement =>
-            statement.setInt(1, shard)
+            statement.setInt(1, RealtimeReceiptLimits.TerminalRejectionRowsPerShard)
+            statement.setLong(
+              2,
+              RealtimeReceiptLimits.TerminalRejectionRowsPerShard.toLong *
+                RealtimeReceiptLimits.RowBytes
+            )
+            statement.setInt(3, RealtimeReceiptLimits.TerminalRejectionRowsPerShard)
+            statement.setInt(4, shard)
             statement.executeUpdate()
           }
         }
@@ -1093,6 +1208,190 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
           )
         )
         _ = assertEquals(retained, 0L)
+      yield ()
+    }
+  }
+
+  test("vehicle capacity cannot consume terminal rejection reserve") {
+    val (snapshot, brokerTime) = freshSnapshot()
+    val event = eventFor(snapshot)
+    val eventIdentity = identity(event, brokerTime, 0L)
+    val shard = RealtimeReceiptLimits.shard(event.eventId)
+    val rejectionPosition = RealtimeBrokerPosition(
+      RealtimeEventConsumer.VehicleTopic,
+      0,
+      shard.toLong,
+      Some(brokerTime)
+    )
+
+    withDatabase { database =>
+      for
+        _ <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """UPDATE toolycity.realtime_receipt_budget
+                |SET retained_rows = ?, retained_bytes = ?,
+                |    retained_vehicle_rows = ?
+                |WHERE shard_id = ?""".stripMargin
+            )
+          ) { statement =>
+            statement.setInt(1, RealtimeReceiptLimits.VehicleRowsPerShard)
+            statement.setLong(
+              2,
+              RealtimeReceiptLimits.VehicleRowsPerShard.toLong *
+                RealtimeReceiptLimits.RowBytes
+            )
+            statement.setInt(3, RealtimeReceiptLimits.VehicleRowsPerShard)
+            statement.setInt(4, shard)
+            statement.executeUpdate()
+          }
+        }
+        denied <- database.realtime
+          .processVehicleEvent(snapshot, eventIdentity)
+          .attempt
+        rejection <- database.realtime.recordTerminalRejection(
+          rejectionPosition,
+          "malformed_message",
+          "a" * 64
+        )
+        budget <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """SELECT retained_rows, retained_vehicle_rows,
+                |       retained_terminal_rejection_rows
+                |FROM toolycity.realtime_receipt_budget WHERE shard_id = ?""".stripMargin
+            )
+          ) { statement =>
+            statement.setInt(1, shard)
+            val result = statement.executeQuery()
+            try
+              if !result.next() then
+                throw new IllegalStateException("receipt budget row is missing")
+              (
+                result.getInt(1),
+                result.getInt(2),
+                result.getInt(3)
+              )
+            finally result.close()
+          }
+        }
+        _ <- IO {
+          assert(denied.swap.toOption.exists(
+            _.isInstanceOf[RealtimeReceiptCapacityExceeded]
+          ))
+          assertEquals(rejection, RealtimeTerminalRejectionOutcome.Recorded)
+          assertEquals(
+            budget,
+            (
+              RealtimeReceiptLimits.VehicleRowsPerShard + 1,
+              RealtimeReceiptLimits.VehicleRowsPerShard,
+              1
+            )
+          )
+        }
+      yield ()
+    }
+  }
+
+  test("receipt cleanup fairly reclaims expired event and rejection rows") {
+    val (snapshot, brokerTime) = freshSnapshot()
+    val event = eventFor(snapshot)
+    val eventIdentity = identity(event, brokerTime, 0L)
+    val shard = RealtimeReceiptLimits.shard(event.eventId)
+    val expiredPosition = RealtimeBrokerPosition(
+      RealtimeEventConsumer.VehicleTopic,
+      0,
+      shard.toLong,
+      Some(brokerTime)
+    )
+    val retainedPosition = expiredPosition.copy(offset = shard.toLong + 16L)
+
+    withDatabase { database =>
+      for
+        _ <- database.realtime.processVehicleEvent(snapshot, eventIdentity)
+        _ <- database.realtime.recordTerminalRejection(
+          expiredPosition,
+          "malformed_message",
+          "b" * 64
+        )
+        _ <- database.realtime.recordTerminalRejection(
+          retainedPosition,
+          "malformed_message",
+          "c" * 64
+        )
+        _ <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """UPDATE toolycity.realtime_event_receipt
+                |SET expires_at = clock_timestamp() - interval '1 second'
+                |WHERE capacity_shard = ?""".stripMargin
+            )
+          ) { statement =>
+            statement.setInt(1, shard)
+            statement.executeUpdate()
+          }
+          Using.resource(
+            connection.prepareStatement(
+              """UPDATE toolycity.realtime_measurement_identity
+                |SET expires_at = clock_timestamp() - interval '1 second'
+                |WHERE capacity_shard = ?""".stripMargin
+            )
+          ) { statement =>
+            statement.setInt(1, shard)
+            statement.executeUpdate()
+          }
+          Using.resource(
+            connection.prepareStatement(
+              """UPDATE toolycity.realtime_terminal_rejection
+                |SET expires_at = clock_timestamp() - interval '1 second'
+                |WHERE capacity_shard = ? AND offset_value = ?""".stripMargin
+            )
+          ) { statement =>
+            statement.setInt(1, shard)
+            statement.setLong(2, expiredPosition.offset)
+            statement.executeUpdate()
+          }
+        }
+        cleaned <- database.realtime.cleanupReceiptShard(shard, maximumRows = 3)
+        counts <- database.transaction { connection =>
+          (
+            scalar(connection, "SELECT count(*) FROM toolycity.realtime_event_receipt"),
+            scalar(connection, "SELECT count(*) FROM toolycity.realtime_measurement_identity"),
+            scalar(connection, "SELECT count(*) FROM toolycity.realtime_terminal_rejection"),
+            Using.resource(
+              connection.prepareStatement(
+                """SELECT retained_rows, retained_bytes,
+                  |       retained_vehicle_rows, retained_terminal_rejection_rows
+                  |FROM toolycity.realtime_receipt_budget WHERE shard_id = ?""".stripMargin
+              )
+            ) { statement =>
+              statement.setInt(1, shard)
+              val result = statement.executeQuery()
+              try
+                if !result.next() then
+                  throw new IllegalStateException("receipt budget row is missing")
+                (
+                  result.getInt(1),
+                  result.getLong(2),
+                  result.getInt(3),
+                  result.getInt(4)
+                )
+              finally result.close()
+            }
+          )
+        }
+        _ <- IO {
+          assertEquals(cleaned.deletedRows, 3)
+          assertEquals(cleaned.deletedBytes, 3L * RealtimeReceiptLimits.RowBytes)
+          assert(!cleaned.workRemains)
+          assertEquals(counts._1, 0L)
+          assertEquals(counts._2, 0L)
+          assertEquals(counts._3, 1L)
+          assertEquals(
+            counts._4,
+            (1, RealtimeReceiptLimits.RowBytes, 0, 1)
+          )
+        }
       yield ()
     }
   }
@@ -1342,10 +1641,11 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                 RealtimeProjectionWorker.redisKeys(simulatedCrash.target)
               _ <- redis.set(revisionKey, f"${simulatedCrash.revision}%019d")
               _ <- simulatedCrash.payload.traverse_(redis.set(valueKey, _))
-              projector = RealtimeProjectionWorker.resource(
+              projector = RealtimeProjectionWorker.resourceWithReconciliationInterval(
                 database,
                 redis,
                 logger,
+                100.millis,
                 Some(metrics)
               )
               _ <- pausedRedis.use { _ =>
@@ -1385,7 +1685,27 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                         IO.sleep(50.millis) *> awaitRecovery(remaining - 1)
                     }
 
-                awaitRecovery(400)
+                def valuesPresent(remaining: Int): IO[Unit] =
+                  pending.traverse { work =>
+                    val (_, valueKey) = RealtimeProjectionWorker.redisKeys(work.target)
+                    redis.get(valueKey)
+                  }.flatMap { values =>
+                    if values.forall(_.nonEmpty) then IO.unit
+                    else if remaining <= 0 then
+                      IO.raiseError(
+                        new java.util.concurrent.TimeoutException(
+                          "periodic PostgreSQL reconciliation did not rebuild the cleared Redis cache"
+                        )
+                      )
+                    else IO.sleep(50.millis) *> valuesPresent(remaining - 1)
+                  }
+
+                awaitRecovery(400) *>
+                  pending.traverse_ { work =>
+                    val (revisionKey, valueKey) =
+                      RealtimeProjectionWorker.redisKeys(work.target)
+                    redis.del(revisionKey).void *> redis.del(valueKey).void
+                  } *> valuesPresent(400)
               }
               projected <- pending.traverse { work =>
                 val (_, key) = RealtimeProjectionWorker.redisKeys(work.target)
@@ -1424,11 +1744,10 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                     }
                     .getOrElse(0L)
                 assert(projectionCount("reconciled") >= 1L)
-                assertEquals(
+                assert(
                   projectionCount("projected") +
                     projectionCount("reconciled") +
-                    projectionCount("superseded"),
-                  3L
+                    projectionCount("superseded") >= 3L
                 )
                 assert(
                   rendered.contains("toolycity_kafka_consumer_offset_gap 0")
