@@ -46,9 +46,14 @@ final class RuntimeMetrics private (
   private val importBatches = new LongAdder
 
   private val realtimeProjectionCounts = Map.from(
-    List("projected", "reconciled", "superseded", "failed").map(outcome =>
-      outcome -> new LongAdder
-    )
+    List(
+      "projected",
+      "reconciled",
+      "unchanged",
+      "superseded",
+      "deferred",
+      "failed"
+    ).map(outcome => outcome -> new LongAdder)
   )
   private val realtimeProjectionPendingKeys = new AtomicLong(0L)
   private val realtimeProjectionOldestAgeNanos = new AtomicLong(-1L)
@@ -71,6 +76,12 @@ final class RuntimeMetrics private (
   private val realtimeKafkaAssignedPartitions = new AtomicInteger(0)
   private val realtimeKafkaOffsetGap = new AtomicInteger(0)
   private val realtimeKafkaOffsetGaps = new LongAdder
+  private val realtimeWorkerEvents = Map.from(
+    for
+      worker <- RuntimeMetrics.RealtimeWorkerNames
+      event <- RuntimeMetrics.RealtimeWorkerEvents
+    yield (worker -> event) -> new LongAdder
+  )
 
   private val admissionCounts = Map.from(
     for
@@ -236,6 +247,13 @@ final class RuntimeMetrics private (
   def realtimeKafkaOffsetGapDetected(): Unit =
     realtimeKafkaOffsetGap.set(1)
     realtimeKafkaOffsetGaps.increment()
+
+  def realtimeWorkerEvent(worker: String, event: String): Unit =
+    for
+      safeWorker <- RuntimeMetrics.RealtimeWorkerNames.find(_ == worker)
+      safeEvent <- RuntimeMetrics.RealtimeWorkerEvents.find(_ == event)
+      counter <- realtimeWorkerEvents.get(safeWorker -> safeEvent)
+    do counter.increment()
 
   def recordKrakowValidation(report: KrakowValidationSessionReport): Unit =
     if report != null then
@@ -491,6 +509,11 @@ final class RuntimeMetrics private (
       s"toolycity_kafka_consumer_offset_gap ${realtimeKafkaOffsetGap.get()}",
       s"toolycity_kafka_consumer_offset_gaps_total ${realtimeKafkaOffsetGaps.sum()}"
     )
+    val realtimeWorkers = RuntimeMetrics.RealtimeWorkerNames.flatMap { worker =>
+      RuntimeMetrics.RealtimeWorkerEvents.map { event =>
+        s"toolycity_realtime_worker_events_total{worker=\"$worker\",event=\"$event\"} ${realtimeWorkerEvents(worker -> event).sum()}"
+      }
+    }
     val realtimeStages = RuntimeMetrics.RealtimeStageNames.flatMap { stage =>
       this
         .realtimeStageDurations(stage)
@@ -512,7 +535,7 @@ final class RuntimeMetrics private (
     }
     val storageMetrics = storage.get().render(Instant.now())
     val providerMetrics = renderKrakowProviderMetrics.linesIterator.toList
-    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ realtimeProjection ++ realtimeEvents ++ realtimeKafka ++ realtimeStages ++ admissions ++ storageMetrics ++ providerMetrics)
+    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ realtimeProjection ++ realtimeEvents ++ realtimeKafka ++ realtimeWorkers ++ realtimeStages ++ admissions ++ storageMetrics ++ providerMetrics)
       .mkString("", "\n", "\n")
 
   private def outcomeMetrics(
@@ -596,6 +619,13 @@ object RuntimeMetrics:
     "rejected",
     "expired_replay",
     "retried"
+  )
+  private val RealtimeWorkerNames = List("consumer", "receipt_cleanup")
+  private val RealtimeWorkerEvents = List(
+    "temporary_failure",
+    "fatal_failure",
+    "restart",
+    "recovered"
   )
   private val RealtimeStageNames = List(
     "publisher_operation",

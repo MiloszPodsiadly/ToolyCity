@@ -1,9 +1,9 @@
 package toolycity.realtime
 
-import cats.effect.{IO, Resource}
+import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import java.util.Properties
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.sql.Connection
 import java.time.Instant
 import munit.CatsEffectSuite
@@ -182,6 +182,131 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
           remainingAttempts - 1
         )
     }
+
+  private def awaitWorkerEvent(
+      metrics: toolycity.RuntimeMetrics,
+      worker: String,
+      event: String,
+      minimum: Long,
+      remainingAttempts: Int = 400
+  ): IO[Long] =
+    val prefix =
+      s"toolycity_realtime_worker_events_total{worker=\"$worker\",event=\"$event\"} "
+    metrics.renderedMetrics.flatMap { rendered =>
+      val count = rendered.linesIterator
+        .find(_.startsWith(prefix))
+        .flatMap(_.stripPrefix(prefix).toLongOption)
+        .getOrElse(0L)
+      if count >= minimum then IO.pure(count)
+      else if remainingAttempts <= 0 then
+        IO.raiseError(
+          new java.util.concurrent.TimeoutException(
+            s"realtime worker event did not reach $minimum: $prefix$count"
+          )
+        )
+      else
+        IO.sleep(25.millis) *>
+          awaitWorkerEvent(
+            metrics,
+            worker,
+            event,
+            minimum,
+            remainingAttempts - 1
+          )
+    }
+
+  private def awaitEventOutcome(
+      metrics: toolycity.RuntimeMetrics,
+      family: String,
+      outcome: String,
+      minimum: Long,
+      remainingAttempts: Int = 400
+  ): IO[Long] =
+    val prefix =
+      s"toolycity_realtime_events_total{family=\"$family\",outcome=\"$outcome\"} "
+    metrics.renderedMetrics.flatMap { rendered =>
+      val count = rendered.linesIterator
+        .find(_.startsWith(prefix))
+        .flatMap(_.stripPrefix(prefix).toLongOption)
+        .getOrElse(0L)
+      if count >= minimum then IO.pure(count)
+      else if remainingAttempts <= 0 then
+        IO.raiseError(
+          new java.util.concurrent.TimeoutException(
+            s"realtime event outcome did not reach $minimum: $prefix$count"
+          )
+        )
+      else
+        IO.sleep(25.millis) *>
+          awaitEventOutcome(
+            metrics,
+            family,
+            outcome,
+            minimum,
+            remainingAttempts - 1
+          )
+    }
+
+  private def awaitConsumerHealthy(
+      consumer: RealtimeEventConsumer,
+      remainingAttempts: Int = 400
+  ): IO[Unit] =
+    consumer.healthy.flatMap {
+      case true                           => IO.unit
+      case false if remainingAttempts > 0 =>
+        IO.sleep(25.millis) *> awaitConsumerHealthy(
+          consumer,
+          remainingAttempts - 1
+        )
+      case false =>
+        IO.raiseError(
+          new java.util.concurrent.TimeoutException(
+            "realtime consumer did not return to healthy assigned/ready state"
+          )
+        )
+    }
+
+  private def awaitProjectionBacklog(
+      database: Database,
+      remainingAttempts: Int = 400
+  ): IO[Unit] =
+    database.realtime.realtimeProjectionBacklog.flatMap { backlog =>
+      if backlog.pendingKeys == 0L then IO.unit
+      else if remainingAttempts <= 0 then
+        IO.raiseError(
+          new java.util.concurrent.TimeoutException(
+            s"realtime projection backlog did not drain: ${backlog.pendingKeys}"
+          )
+        )
+      else
+        IO.sleep(25.millis) *> awaitProjectionBacklog(
+          database,
+          remainingAttempts - 1
+        )
+    }
+
+  private def awaitCommittedOffset(
+      bootstrapServers: String,
+      partition: TopicPartition,
+      expectedNextOffset: Long
+  ): IO[Long] = IO.blocking {
+    val properties = new Properties()
+    properties.put("bootstrap.servers", bootstrapServers)
+    Using.resource(AdminClient.create(properties)) { admin =>
+      val deadline = System.nanoTime() + 10.seconds.toNanos
+      var committed = Option.empty[Long]
+      while committed.forall(_ < expectedNextOffset) &&
+        System.nanoTime() < deadline
+      do
+        val offsets = admin
+          .listConsumerGroupOffsets("toolycity-realtime-consumer-v1")
+          .partitionsToOffsetAndMetadata()
+          .get(5L, TimeUnit.SECONDS)
+        committed = Option(offsets.get(partition)).map(_.offset())
+        if committed.forall(_ < expectedNextOffset) then Thread.sleep(25L)
+      committed.getOrElse(-1L)
+    }
+  }
 
   private def awaitConsumerDegraded(
       consumer: RealtimeEventConsumer,
@@ -522,14 +647,25 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                 |  AND capability = 'trip_updates' AND NOT is_active""".stripMargin
             )
           )(_.executeUpdate())
-          Using.resource(
-            connection.prepareStatement(
-              """DELETE FROM toolycity.realtime_typed_projection_intent
-                |WHERE provider_id = 'publisher-fixture'
-                |  AND capability = 'trip_updates'""".stripMargin
-            )
-          )(_.executeUpdate())
         }
+        expiredWork <- database.realtime.readRealtimeProjectionBatch(10)
+        blockedByIntent <- database.realtime.cleanupExpiredTypedCurrentState(10)
+        _ <- database.realtime.acknowledgeRealtimeProjections(
+          expiredWork.filter {
+            _.target match
+              case RealtimeProjectionTarget.Typed(
+                    providerId,
+                    _,
+                    _,
+                    _,
+                    capability,
+                    _
+                  ) =>
+                providerId == "publisher-fixture" &&
+                capability == "trip_updates"
+              case _ => false
+          }
+        )
         cleaned <- database.realtime.cleanupExpiredTypedCurrentState(10)
         remaining <- database.transaction { connection =>
           scalar(
@@ -567,6 +703,9 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
           assertEquals(tombstone._3, "deleted")
           assertEquals(tombstone._4, now)
           assertEquals(retained, (1, 256L))
+          assertEquals(blockedByIntent.deletedTombstones, 0)
+          assert(!blockedByIntent.workRemains)
+          assertEquals(blockedByIntent.oldestExpiredAt, None)
           assertEquals(cleaned.deletedTombstones, 1)
           assertEquals(remaining, 0L)
           assertEquals(emptyBudget, (0, 0L))
@@ -672,9 +811,24 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
               staleTripWork
             )
             latestPending <- database.realtime.readRealtimeProjectionBatch(10)
+            latestTripWork = latestPending
+              .find(_.target == staleTripWork.target)
+              .get
             _ <- IO {
               assert(!oldAck)
               assertEquals(latestPending.size, 3)
+              assertEquals(
+                latestTripWork.requestedAt,
+                staleTripWork.requestedAt
+              )
+            }
+            _ <- latestPending.traverse_ { work =>
+              val (revisionKey, valueKey) =
+                RealtimeProjectionWorker.redisKeys(work.target)
+              val legacyRevisionKey = revisionKey.replace(":v2:", ":v1:")
+              val legacyValueKey = valueKey.replace(":v2:", ":v1:")
+              redis.set(legacyRevisionKey, f"${Long.MaxValue}%019d") *>
+                redis.set(legacyValueKey, "legacy-stale-v1")
             }
             _ <- RealtimeProjectionWorker
               .resource(
@@ -695,6 +849,30 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                         )
                       )
                   }
+                def legacyValuesPreserved: IO[Unit] =
+                  latestPending
+                    .traverse { work =>
+                      val (revisionKey, valueKey) =
+                        RealtimeProjectionWorker.redisKeys(work.target)
+                      val legacyRevisionKey =
+                        revisionKey.replace(":v2:", ":v1:")
+                      val legacyValueKey = valueKey.replace(":v2:", ":v1:")
+                      (redis.get(legacyRevisionKey), redis.get(legacyValueKey))
+                        .mapN((revision, value) => (revision, value))
+                    }
+                    .flatMap { values =>
+                      IO(
+                        assert(
+                          values.forall(
+                            _ ==
+                              (
+                                Some(f"${Long.MaxValue}%019d"),
+                                Some("legacy-stale-v1")
+                              )
+                          )
+                        )
+                      )
+                    }
                 def awaitRevision(
                     key: String,
                     expected: String,
@@ -708,7 +886,33 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                         awaitRevision(key, expected, remaining - 1)
                     case value => IO.pure(value)
                   }
+                def awaitHealthy(remaining: Int): IO[Boolean] =
+                  worker.healthy.flatMap {
+                    case true                   => IO.pure(true)
+                    case false if remaining > 0 =>
+                      IO.sleep(25.millis) *> awaitHealthy(remaining - 1)
+                    case false => IO.pure(false)
+                  }
                 for
+                  overlappingWorker <- RealtimeProjectionWorker
+                    .resource(
+                      database,
+                      redis,
+                      Slf4jLogger.getLoggerFromName[IO](
+                        "toolycity.overlapping-test-projector"
+                      )
+                    )
+                    .use(_ => IO.unit)
+                    .attempt
+                  _ <- IO(
+                    assert(
+                      overlappingWorker.left.toOption.exists(
+                        _.getMessage
+                          .contains("another realtime projection worker")
+                      )
+                    )
+                  )
+                  _ <- legacyValuesPreserved
                   values <- latestPending.traverse { work =>
                     val (revisionKey, payloadKey) =
                       RealtimeProjectionWorker.redisKeys(work.target)
@@ -722,9 +926,10 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                     (payload, revision)
                       .mapN((payload, revision) => (work, payload, revision))
                   }
+                  _ <- awaitProjectionBacklog(database)
                   after <- database.realtime.readRealtimeProjectionBatch(10)
                   backlogAfter <- database.realtime.realtimeProjectionBacklog
-                  healthy <- worker.healthy
+                  healthy <- awaitHealthy(100)
                   typedSourceTimes = values
                     .filter(_._1.target match
                       case RealtimeProjectionTarget.Typed(_, _, _, _, _, _) =>
@@ -772,6 +977,663 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                     assert(after.isEmpty)
                     assertEquals(backlogAfter.pendingKeys, 0L)
                     assert(healthy)
+                  }
+                yield ()
+              }
+          yield ()
+        }
+      }
+    }
+  }
+
+  test(
+    "equal Redis revisions skip healthy writes and repair incorrect payloads"
+  ) {
+    IntegrationServices.redis.use { (_, cacheConfig) =>
+      Cache.resource(cacheConfig).use { redis =>
+        val target = RealtimeProjectionTarget.Vehicle(
+          "publisher-fixture",
+          "dataset",
+          "repair-test",
+          "vehicle-noop"
+        )
+        val (revisionKey, payloadKey) =
+          RealtimeProjectionWorker.redisKeys(target)
+        val markerTtlSeconds = 3600L
+        val payloadTtlMillis = 5000L
+
+        def applyWrite(
+            revision: Long,
+            payload: Option[String],
+            ttlMillis: Long
+        ): IO[Long] =
+          redis.eval(
+            RealtimeProjectionWorker.revisionSafeWrite,
+            dev.profunktor.redis4cats.effects.ScriptOutputType.Integer,
+            List(revisionKey, payloadKey),
+            List(
+              f"$revision%019d",
+              markerTtlSeconds.toString,
+              if payload.nonEmpty && ttlMillis > 0L then "1" else "0",
+              ttlMillis.toString,
+              payload.getOrElse(""),
+              "1000",
+              "120000"
+            )
+          )
+
+        def pttl(key: String): IO[Long] =
+          redis.eval(
+            "return redis.call('PTTL', KEYS[1])",
+            dev.profunktor.redis4cats.effects.ScriptOutputType.Integer,
+            List(key),
+            List.empty
+          )
+
+        for
+          first <- applyWrite(1L, Some("canonical-payload"), payloadTtlMillis)
+          markerBefore <- pttl(revisionKey)
+          payloadBefore <- pttl(payloadKey)
+          _ <- IO.sleep(250.millis)
+          unchanged <- applyWrite(
+            1L,
+            Some("canonical-payload"),
+            payloadTtlMillis
+          )
+          markerAfter <- pttl(revisionKey)
+          payloadAfter <- pttl(payloadKey)
+          _ <- redis.set(payloadKey, "corrupt-payload")
+          repaired <- applyWrite(
+            1L,
+            Some("canonical-payload"),
+            payloadTtlMillis
+          )
+          repairedPayload <- redis.get(payloadKey)
+          markerAfterRepair <- pttl(revisionKey)
+          payloadAfterRepair <- pttl(payloadKey)
+          expired <- applyWrite(1L, None, 0L)
+          expiredPayload <- redis.get(payloadKey)
+          unchangedTombstone <- applyWrite(1L, None, 0L)
+          newer <- applyWrite(2L, Some("newer-payload"), payloadTtlMillis)
+          stale <- applyWrite(1L, Some("stale-payload"), payloadTtlMillis)
+          currentPayload <- redis.get(payloadKey)
+          _ <- IO {
+            assertEquals(first, 1L)
+            assertEquals(unchanged, 3L)
+            assert(markerBefore - markerAfter >= 200L)
+            assert(markerBefore - markerAfter < 1000L)
+            assert(payloadBefore - payloadAfter >= 200L)
+            assert(payloadBefore - payloadAfter < 1000L)
+            assertEquals(repaired, 2L)
+            assertEquals(repairedPayload, Some("canonical-payload"))
+            assert(markerAfterRepair < markerAfter)
+            assert(payloadAfterRepair > 4000L)
+            assertEquals(expired, 2L)
+            assertEquals(expiredPayload, None)
+            assertEquals(unchangedTombstone, 3L)
+            assertEquals(newer, 1L)
+            assertEquals(stale, 0L)
+            assertEquals(currentPayload, Some("newer-payload"))
+          }
+        yield ()
+      }
+    }
+  }
+
+  test(
+    "projection queue preserves first pending age and fairly serves three families"
+  ) {
+    withDatabase { database =>
+      val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+      val firstPendingAt = now.minusSeconds(10L)
+      val sourceReceivedAt = now.minusSeconds(30L)
+      val vehicleCount = 18
+      val typedCountPerFamily = 12
+      val vehicles = Vector.tabulate(vehicleCount) { index =>
+        val suffix = f"$index%02d"
+        RealtimePublisherFixtures.vehicleSnapshotAt(
+          sourceReceivedAt.minusSeconds(5L),
+          sourceReceivedAt,
+          vehicleValue = s"fair-vehicle-$suffix",
+          entityValue = s"fair-vehicle-entity-$suffix"
+        )
+      }
+      val trips = Vector.tabulate(typedCountPerFamily) { index =>
+        val receivedAt = sourceReceivedAt.plusMillis(index.toLong + 1L)
+        RealtimePublisherFixtures.tripSnapshotAt(
+          receivedAt,
+          receivedAt,
+          entityValue = s"fair-trip-entity-${f"$index%02d"}",
+          updateMode = toolycity.domain.SnapshotUpdateMode.Delta
+        )
+      }
+      val alerts = Vector.tabulate(typedCountPerFamily) { index =>
+        val receivedAt = sourceReceivedAt.plusMillis(index.toLong + 1L)
+        RealtimePublisherFixtures.alertSnapshotAt(
+          receivedAt,
+          receivedAt,
+          entityValue = s"fair-alert-entity-${f"$index%02d"}",
+          updateMode = toolycity.domain.SnapshotUpdateMode.Delta
+        )
+      }
+      val hotVehicle = RealtimePublisherFixtures.vehicleSnapshotAt(
+        sourceReceivedAt.minusSeconds(5L),
+        sourceReceivedAt,
+        vehicleValue = "fair-hot-vehicle",
+        entityValue = "fair-hot-vehicle-entity"
+      )
+      val hotTrip = RealtimePublisherFixtures.tripSnapshotAt(
+        sourceReceivedAt.plusSeconds(1L),
+        sourceReceivedAt.plusSeconds(1L),
+        entityValue = "fair-hot-trip-entity",
+        updateMode = toolycity.domain.SnapshotUpdateMode.Delta
+      )
+      val hotAlert = RealtimePublisherFixtures.alertSnapshotAt(
+        sourceReceivedAt.plusSeconds(1L),
+        sourceReceivedAt.plusSeconds(1L),
+        entityValue = "fair-hot-alert-entity",
+        updateMode = toolycity.domain.SnapshotUpdateMode.Delta
+      )
+
+      def processVehicle(
+          snapshot: toolycity.domain.FeedSnapshot[
+            toolycity.domain.VehicleObservation
+          ],
+          offset: Long
+      ): IO[Unit] =
+        val event = eventFor(snapshot)
+        database.realtime
+          .processVehicleEvent(snapshot, identity(event, now, offset))
+          .void
+
+      def processTrip(
+          snapshot: toolycity.domain.FeedSnapshot[toolycity.domain.TripUpdate],
+          offset: Long
+      ): IO[Unit] =
+        val event = eventFor(snapshot)
+        database.realtime
+          .processTripUpdateEvent(
+            snapshot,
+            identity(event, now, offset, RealtimeEventConsumer.TripUpdateTopic)
+          )
+          .void
+
+      def processAlert(
+          snapshot: toolycity.domain.FeedSnapshot[
+            toolycity.domain.ServiceAlert
+          ],
+          offset: Long
+      ): IO[Unit] =
+        val event = eventFor(snapshot)
+        database.realtime
+          .processServiceAlertEvent(
+            snapshot,
+            identity(
+              event,
+              now,
+              offset,
+              RealtimeEventConsumer.ServiceAlertTopic
+            )
+          )
+          .void
+
+      def acknowledgeBatch(batch: Vector[RealtimeProjectionWork]): IO[Unit] =
+        database.realtime.acknowledgeRealtimeProjections(batch).flatMap {
+          acknowledgements =>
+            if acknowledgements.forall(_ == true) then IO.unit
+            else
+              IO.raiseError(
+                new IllegalStateException(
+                  "fairness test failed to acknowledge current work"
+                )
+              )
+        }
+
+      def isHotVehicle(work: RealtimeProjectionWork): Boolean =
+        work.target match
+          case RealtimeProjectionTarget.Vehicle(_, _, _, vehicleId) =>
+            vehicleId == "fair-hot-vehicle"
+          case _ => false
+
+      def isHotTyped(work: RealtimeProjectionWork, id: String): Boolean =
+        work.target match
+          case RealtimeProjectionTarget.Typed(_, _, _, _, _, entityKey) =>
+            entityKey.endsWith(s":${id.length}:$id")
+          case _ => false
+
+      val vehicleUpdates = Vector.tabulate(8) { index =>
+        val receivedAt = now.plusMillis(index.toLong + 1L)
+        RealtimePublisherFixtures.vehicleSnapshotAt(
+          receivedAt.minusSeconds(5L),
+          receivedAt,
+          vehicleValue = "fair-hot-vehicle",
+          entityValue = "fair-hot-vehicle-entity"
+        )
+      }
+      val tripUpdates = Vector.tabulate(8) { index =>
+        val receivedAt = now.plusMillis(index.toLong + 1L)
+        RealtimePublisherFixtures.tripSnapshotAt(
+          receivedAt,
+          receivedAt,
+          entityValue = "fair-hot-trip-entity",
+          updateMode = toolycity.domain.SnapshotUpdateMode.Delta
+        )
+      }
+      val alertUpdates = Vector.tabulate(8) { index =>
+        val receivedAt = now.plusMillis(index.toLong + 1L)
+        RealtimePublisherFixtures.alertSnapshotAt(
+          receivedAt,
+          receivedAt,
+          entityValue = "fair-hot-alert-entity",
+          updateMode = toolycity.domain.SnapshotUpdateMode.Delta
+        )
+      }
+
+      for
+        _ <- vehicles.zipWithIndex.traverse_ { case (snapshot, index) =>
+          processVehicle(snapshot, index.toLong)
+        }
+        _ <- trips.zipWithIndex.traverse_ { case (snapshot, index) =>
+          processTrip(snapshot, index.toLong)
+        }
+        _ <- alerts.zipWithIndex.traverse_ { case (snapshot, index) =>
+          processAlert(snapshot, index.toLong)
+        }
+        _ <- processVehicle(hotVehicle, 100L)
+        _ <- processTrip(hotTrip, 100L)
+        _ <- processAlert(hotAlert, 100L)
+        setFirstPendingAge <- database.transaction { connection =>
+          val vehicleRows = Using.resource(
+            connection.prepareStatement(
+              "UPDATE toolycity.realtime_projection_intent " +
+                "SET requested_at = ? WHERE provider_id = 'publisher-fixture'"
+            )
+          ) { statement =>
+            statement.setTimestamp(
+              1,
+              java.sql.Timestamp.from(firstPendingAt)
+            )
+            statement.executeUpdate()
+          }
+          val typedRows = Using.resource(
+            connection.prepareStatement(
+              "UPDATE toolycity.realtime_typed_projection_intent " +
+                "SET requested_at = ? WHERE provider_id = 'publisher-fixture'"
+            )
+          ) { statement =>
+            statement.setTimestamp(
+              1,
+              java.sql.Timestamp.from(firstPendingAt)
+            )
+            statement.executeUpdate()
+          }
+          vehicleRows -> typedRows
+        }
+        _ <- vehicleUpdates.zipWithIndex.traverse_ { case (snapshot, index) =>
+          processVehicle(snapshot, 101L + index)
+        }
+        _ <- tripUpdates.zipWithIndex.traverse_ { case (snapshot, index) =>
+          processTrip(snapshot, 101L + index)
+        }
+        _ <- alertUpdates.zipWithIndex.traverse_ { case (snapshot, index) =>
+          processAlert(snapshot, 101L + index)
+        }
+        duplicateVehicle <- database.realtime.processVehicleEvent(
+          vehicleUpdates.last,
+          identity(eventFor(vehicleUpdates.last), now, 108L)
+        )
+        firstBatch <- database.realtime.readRealtimeProjectionBatch(12)
+        _ <- acknowledgeBatch(firstBatch)
+        secondBatch <- database.realtime.readRealtimeProjectionBatch(12)
+        _ <- acknowledgeBatch(secondBatch)
+        thirdBatch <- database.realtime.readRealtimeProjectionBatch(12)
+        _ <- acknowledgeBatch(thirdBatch)
+        fourthBatch <- database.realtime.readRealtimeProjectionBatch(64)
+        _ <- acknowledgeBatch(fourthBatch)
+        allPending = firstBatch ++ secondBatch ++ thirdBatch ++ fourthBatch
+        remaining <- database.realtime.readRealtimeProjectionBatch(64)
+        newReceivedAt = now.plusSeconds(1L)
+        _ <- processVehicle(
+          RealtimePublisherFixtures.vehicleSnapshotAt(
+            newReceivedAt.minusSeconds(5L),
+            newReceivedAt,
+            vehicleValue = "fair-hot-vehicle",
+            entityValue = "fair-hot-vehicle-entity"
+          ),
+          200L
+        )
+        _ <- processTrip(
+          RealtimePublisherFixtures.tripSnapshotAt(
+            newReceivedAt,
+            newReceivedAt,
+            entityValue = "fair-hot-trip-entity",
+            updateMode = toolycity.domain.SnapshotUpdateMode.Delta
+          ),
+          200L
+        )
+        _ <- processAlert(
+          RealtimePublisherFixtures.alertSnapshotAt(
+            newReceivedAt,
+            newReceivedAt,
+            entityValue = "fair-hot-alert-entity",
+            updateMode = toolycity.domain.SnapshotUpdateMode.Delta
+          ),
+          200L
+        )
+        newIntents <- database.realtime.readRealtimeProjectionBatch(10)
+        _ <- IO {
+          assertEquals(
+            setFirstPendingAge,
+            (vehicleCount + 1, typedCountPerFamily * 2 + 2)
+          )
+          assertEquals(duplicateVehicle, RealtimeProcessingOutcome.Duplicate)
+          assertEquals(firstBatch.size, 12)
+          val firstBatchCounts = firstBatch
+            .groupBy {
+              case RealtimeProjectionWork(
+                    RealtimeProjectionTarget.Vehicle(_, _, _, _),
+                    _,
+                    _,
+                    _,
+                    _,
+                    _
+                  ) =>
+                "vehicle"
+              case RealtimeProjectionWork(
+                    RealtimeProjectionTarget.Typed(_, _, _, _, capability, _),
+                    _,
+                    _,
+                    _,
+                    _,
+                    _
+                  ) =>
+                capability
+            }
+            .view
+            .mapValues(_.size)
+            .toMap
+          assertEquals(firstBatchCounts.getOrElse("vehicle", 0), 4)
+          assertEquals(firstBatchCounts.getOrElse("trip_updates", 0), 4)
+          assertEquals(firstBatchCounts.getOrElse("service_alerts", 0), 4)
+          assertEquals(secondBatch.size, 12)
+          assertEquals(thirdBatch.size, 12)
+          assertEquals(fourthBatch.size, 9)
+          assertEquals(
+            allPending.size,
+            vehicleCount + typedCountPerFamily * 2 + 3
+          )
+          assert(allPending.forall(_.requestedAt == firstPendingAt))
+          assertEquals(allPending.map(_.target).distinct.size, allPending.size)
+          assertEquals(allPending.count(isHotVehicle), 1)
+          assertEquals(
+            allPending.count(isHotTyped(_, "fair-hot-trip-entity")),
+            1
+          )
+          assertEquals(
+            allPending.count(isHotTyped(_, "fair-hot-alert-entity")),
+            1
+          )
+          assertEquals(allPending.find(isHotVehicle).get.intentRevision, 9L)
+          assertEquals(
+            allPending
+              .find(isHotTyped(_, "fair-hot-trip-entity"))
+              .get
+              .intentRevision,
+            21L
+          )
+          assertEquals(
+            allPending
+              .find(isHotTyped(_, "fair-hot-alert-entity"))
+              .get
+              .intentRevision,
+            21L
+          )
+          assert(firstBatch.exists(isHotVehicle))
+          assert(fourthBatch.exists(isHotTyped(_, "fair-hot-trip-entity")))
+          assert(fourthBatch.exists(isHotTyped(_, "fair-hot-alert-entity")))
+          assert(remaining.isEmpty)
+          assertEquals(newIntents.size, 3)
+          assert(newIntents.forall(_.requestedAt.isAfter(firstPendingAt)))
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "typed revisions survive purge and reappearance with V1 and lost V2 markers"
+  ) {
+    val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val tripSnapshot = RealtimePublisherFixtures.tripSnapshotAt(
+      now.minusSeconds(1L),
+      now
+    )
+    val alertSnapshot = RealtimePublisherFixtures.alertSnapshotAt(
+      now.minusSeconds(1L),
+      now
+    )
+
+    withDatabase { database =>
+      IntegrationServices.redis.use { (_, cacheConfig) =>
+        Cache.resource(cacheConfig).use { redis =>
+          def awaitProjection(
+              target: RealtimeProjectionTarget,
+              revision: Long,
+              payloadExpected: Boolean,
+              remaining: Int
+          ): IO[Option[String]] =
+            val (revisionKey, valueKey) =
+              RealtimeProjectionWorker.redisKeys(target)
+            (redis.get(revisionKey), redis.get(valueKey)).tupled.flatMap {
+              case (Some(actual), payload)
+                  if actual == f"$revision%019d" &&
+                    payload.nonEmpty == payloadExpected =>
+                IO.pure(payload)
+              case _ if remaining > 0 =>
+                IO.sleep(25.millis) *>
+                  awaitProjection(
+                    target,
+                    revision,
+                    payloadExpected,
+                    remaining - 1
+                  )
+              case state =>
+                IO.raiseError(
+                  new java.util.concurrent.TimeoutException(
+                    s"Redis did not project $target at revision $revision: $state"
+                  )
+                )
+            }
+
+          def awaitEmptyBacklog(remaining: Int): IO[Unit] =
+            database.realtime.realtimeProjectionBacklog.flatMap { backlog =>
+              if backlog.pendingKeys == 0L then IO.unit
+              else if remaining <= 0 then
+                IO.raiseError(
+                  new java.util.concurrent.TimeoutException(
+                    "typed projection intents did not drain"
+                  )
+                )
+              else IO.sleep(25.millis) *> awaitEmptyBacklog(remaining - 1)
+            }
+
+          for
+            tripApplied <- database.realtime.processTripUpdateEvent(
+              tripSnapshot,
+              identity(
+                eventFor(tripSnapshot),
+                now,
+                81L,
+                RealtimeEventConsumer.TripUpdateTopic
+              )
+            )
+            alertApplied <- database.realtime.processServiceAlertEvent(
+              alertSnapshot,
+              identity(
+                eventFor(alertSnapshot),
+                now,
+                82L,
+                RealtimeEventConsumer.ServiceAlertTopic
+              )
+            )
+            initialWork <- database.realtime.readRealtimeProjectionBatch(10)
+            tripWork = initialWork
+              .find(_.target match
+                case RealtimeProjectionTarget
+                      .Typed(_, _, _, _, "trip_updates", _) =>
+                  true
+                case _ => false)
+              .get
+            alertWork = initialWork
+              .find(_.target match
+                case RealtimeProjectionTarget
+                      .Typed(_, _, _, _, "service_alerts", _) =>
+                  true
+                case _ => false)
+              .get
+            _ <- IO {
+              assert(
+                tripApplied.isInstanceOf[
+                  RealtimeProcessingOutcome.AppliedSnapshot
+                ]
+              )
+              assert(
+                alertApplied.isInstanceOf[
+                  RealtimeProcessingOutcome.AppliedSnapshot
+                ]
+              )
+              assertEquals(tripWork.revision, 1L)
+              assertEquals(alertWork.revision, 1L)
+            }
+            _ <- Vector(tripWork, alertWork).traverse_ { work =>
+              val (revisionKey, valueKey) =
+                RealtimeProjectionWorker.redisKeys(work.target)
+              val legacyRevisionKey = revisionKey.replace(":v2:", ":v1:")
+              val legacyValueKey = valueKey.replace(":v2:", ":v1:")
+              redis.set(legacyRevisionKey, f"${Long.MaxValue}%019d") *>
+                redis.set(legacyValueKey, "old-v1-value")
+            }
+            _ <- RealtimeProjectionWorker
+              .resource(
+                database,
+                redis,
+                Slf4jLogger
+                  .getLoggerFromName[IO]("toolycity.typed-revision-test")
+              )
+              .use { _ =>
+                for
+                  firstTrip <- awaitProjection(tripWork.target, 1L, true, 200)
+                  firstAlert <- awaitProjection(alertWork.target, 1L, true, 200)
+                  _ <- awaitEmptyBacklog(200)
+                  _ <- IO {
+                    assert(firstTrip.exists(_.contains("tripReference")))
+                    assert(firstAlert.exists(_.contains("Stop disruption")))
+                  }
+                  emptyTrip = RealtimePublisherFixtures.emptyTripSnapshotAt(
+                    now.plusSeconds(1L),
+                    now.plusSeconds(2L)
+                  )
+                  emptyAlert = RealtimePublisherFixtures.emptyAlertSnapshotAt(
+                    now.plusSeconds(1L),
+                    now.plusSeconds(2L)
+                  )
+                  _ <- database.realtime.processTripUpdateEvent(
+                    emptyTrip,
+                    identity(
+                      eventFor(emptyTrip),
+                      now.plusSeconds(2L),
+                      83L,
+                      RealtimeEventConsumer.TripUpdateTopic
+                    )
+                  )
+                  _ <- database.realtime.processServiceAlertEvent(
+                    emptyAlert,
+                    identity(
+                      eventFor(emptyAlert),
+                      now.plusSeconds(2L),
+                      84L,
+                      RealtimeEventConsumer.ServiceAlertTopic
+                    )
+                  )
+                  deletedTrip <- awaitProjection(
+                    tripWork.target,
+                    2L,
+                    false,
+                    200
+                  )
+                  deletedAlert <- awaitProjection(
+                    alertWork.target,
+                    2L,
+                    false,
+                    200
+                  )
+                  _ <- IO {
+                    assertEquals(deletedTrip, None)
+                    assertEquals(deletedAlert, None)
+                  }
+                  _ <- awaitEmptyBacklog(200)
+                  _ <- database.transaction { connection =>
+                    Using.resource(
+                      connection.prepareStatement(
+                        """UPDATE toolycity.realtime_typed_entity_state
+                          |SET expires_at = clock_timestamp() - interval '1 second'
+                          |WHERE provider_id = 'publisher-fixture' AND NOT is_active""".stripMargin
+                      )
+                    )(_.executeUpdate())
+                  }
+                  purged <- database.realtime.cleanupExpiredTypedCurrentState(
+                    10
+                  )
+                  _ <- IO(assertEquals(purged.deletedTombstones, 2))
+                  (tripRevisionKey, tripValueKey) =
+                    RealtimeProjectionWorker.redisKeys(tripWork.target)
+                  _ <- redis.del(tripRevisionKey).void *>
+                    redis.del(tripValueKey).void
+                  reappearedTrip = RealtimePublisherFixtures.tripSnapshotAt(
+                    now.plusSeconds(3L),
+                    now.plusSeconds(4L)
+                  )
+                  reappearedAlert = RealtimePublisherFixtures.alertSnapshotAt(
+                    now.plusSeconds(3L),
+                    now.plusSeconds(4L)
+                  )
+                  _ <- database.realtime.processTripUpdateEvent(
+                    reappearedTrip,
+                    identity(
+                      eventFor(reappearedTrip),
+                      now.plusSeconds(4L),
+                      85L,
+                      RealtimeEventConsumer.TripUpdateTopic
+                    )
+                  )
+                  _ <- database.realtime.processServiceAlertEvent(
+                    reappearedAlert,
+                    identity(
+                      eventFor(reappearedAlert),
+                      now.plusSeconds(4L),
+                      86L,
+                      RealtimeEventConsumer.ServiceAlertTopic
+                    )
+                  )
+                  nextTrip <- awaitProjection(tripWork.target, 3L, true, 200)
+                  nextAlert <- awaitProjection(alertWork.target, 3L, true, 200)
+                  _ <- awaitEmptyBacklog(200)
+                  legacyTrip <- redis.get(
+                    RealtimeProjectionWorker
+                      .redisKeys(tripWork.target)
+                      ._1
+                      .replace(":v2:", ":v1:")
+                  )
+                  legacyAlert <- redis.get(
+                    RealtimeProjectionWorker
+                      .redisKeys(alertWork.target)
+                      ._1
+                      .replace(":v2:", ":v1:")
+                  )
+                  _ <- IO {
+                    assert(nextTrip.exists(_.contains("tripReference")))
+                    assert(nextAlert.exists(_.contains("Stop disruption")))
+                    assertEquals(legacyTrip, Some(f"${Long.MaxValue}%019d"))
+                    assertEquals(legacyAlert, Some(f"${Long.MaxValue}%019d"))
                   }
                 yield ()
               }
@@ -1020,7 +1882,9 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
     }
   }
 
-  test("classifies only permanent persistence rejections for durable terminal evidence") {
+  test(
+    "classifies only permanent persistence rejections for durable terminal evidence"
+  ) {
     val terminal = Vector(
       RealtimePersistenceRejectionKind.ControlledValidation,
       RealtimePersistenceRejectionKind.UnsupportedCapability,
@@ -1049,7 +1913,9 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
     )
   }
 
-  test("durably rejects a scope revoked after cached authorization and resumes when restored") {
+  test(
+    "durably rejects a scope revoked after cached authorization and resumes when restored"
+  ) {
     withDatabaseFixture { (database, fixture) =>
       val (revokedSnapshot, brokerTime) = freshSnapshot(
         receivedAtOffsetSeconds = 0L,
@@ -1182,13 +2048,19 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                 |WHERE shard_id = ?""".stripMargin
             )
           ) { statement =>
-            statement.setInt(1, RealtimeReceiptLimits.TerminalRejectionRowsPerShard)
+            statement.setInt(
+              1,
+              RealtimeReceiptLimits.TerminalRejectionRowsPerShard
+            )
             statement.setLong(
               2,
               RealtimeReceiptLimits.TerminalRejectionRowsPerShard.toLong *
                 RealtimeReceiptLimits.RowBytes
             )
-            statement.setInt(3, RealtimeReceiptLimits.TerminalRejectionRowsPerShard)
+            statement.setInt(
+              3,
+              RealtimeReceiptLimits.TerminalRejectionRowsPerShard
+            )
             statement.setInt(4, shard)
             statement.executeUpdate()
           }
@@ -1276,9 +2148,11 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
           }
         }
         _ <- IO {
-          assert(denied.swap.toOption.exists(
-            _.isInstanceOf[RealtimeReceiptCapacityExceeded]
-          ))
+          assert(
+            denied.swap.toOption.exists(
+              _.isInstanceOf[RealtimeReceiptCapacityExceeded]
+            )
+          )
           assertEquals(rejection, RealtimeTerminalRejectionOutcome.Recorded)
           assertEquals(
             budget,
@@ -1355,9 +2229,18 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
         cleaned <- database.realtime.cleanupReceiptShard(shard, maximumRows = 3)
         counts <- database.transaction { connection =>
           (
-            scalar(connection, "SELECT count(*) FROM toolycity.realtime_event_receipt"),
-            scalar(connection, "SELECT count(*) FROM toolycity.realtime_measurement_identity"),
-            scalar(connection, "SELECT count(*) FROM toolycity.realtime_terminal_rejection"),
+            scalar(
+              connection,
+              "SELECT count(*) FROM toolycity.realtime_event_receipt"
+            ),
+            scalar(
+              connection,
+              "SELECT count(*) FROM toolycity.realtime_measurement_identity"
+            ),
+            scalar(
+              connection,
+              "SELECT count(*) FROM toolycity.realtime_terminal_rejection"
+            ),
             Using.resource(
               connection.prepareStatement(
                 """SELECT retained_rows, retained_bytes,
@@ -1369,7 +2252,9 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
               val result = statement.executeQuery()
               try
                 if !result.next() then
-                  throw new IllegalStateException("receipt budget row is missing")
+                  throw new IllegalStateException(
+                    "receipt budget row is missing"
+                  )
                 (
                   result.getInt(1),
                   result.getLong(2),
@@ -1382,7 +2267,10 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
         }
         _ <- IO {
           assertEquals(cleaned.deletedRows, 3)
-          assertEquals(cleaned.deletedBytes, 3L * RealtimeReceiptLimits.RowBytes)
+          assertEquals(
+            cleaned.deletedBytes,
+            3L * RealtimeReceiptLimits.RowBytes
+          )
           assert(!cleaned.workRemains)
           assertEquals(counts._1, 0L)
           assertEquals(counts._2, 0L)
@@ -1396,79 +2284,664 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
     }
   }
 
-  test("consumer retries a failed partition without advancing its prefix") {
-    IntegrationServices.kafka.use { kafka =>
-      withDatabaseFixture { (database, fixture) =>
-        val bootstrap = kafka.getBootstrapServers
-        val now = Instant
-          .now()
-          .truncatedTo(
-            java.time.temporal.ChronoUnit.MICROS
-          )
-        val firstSnapshot = RealtimePublisherFixtures.vehicleSnapshotAt(
-          now.minusSeconds(60L),
-          now
-        )
-        val secondSnapshot = RealtimePublisherFixtures.vehicleSnapshotAt(
-          now.minusSeconds(30L),
-          now
-        )
-        val logger =
-          Slf4jLogger.getLoggerFromName[IO]("toolycity-realtime-consumer-test")
+  test("receipt cleanup reports locked expiry and drains bounded backlog") {
+    val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val shardZeroPositions = Vector.tabulate(7)(index =>
+      RealtimeBrokerPosition(
+        RealtimeEventConsumer.VehicleTopic,
+        0,
+        index.toLong * RealtimeReceiptLimits.Shards,
+        Some(now)
+      )
+    )
+    val shardOnePosition = RealtimeBrokerPosition(
+      RealtimeEventConsumer.VehicleTopic,
+      0,
+      1L,
+      Some(now)
+    )
 
-        for
-          _ <- toolycity.KafkaTopicLifecycle.initializeTopics(bootstrap)
-          _ <- adminStatements(
-            fixture,
-            """CREATE FUNCTION toolycity.test_realtime_consumer_abort()
-              |RETURNS trigger LANGUAGE plpgsql AS $$
-              |BEGIN RAISE EXCEPTION 'injected consumer test failure'; END $$""".stripMargin,
-            """CREATE TRIGGER test_realtime_consumer_abort
-              |BEFORE INSERT ON toolycity.realtime_vehicle_observations
-              |FOR EACH ROW EXECUTE FUNCTION toolycity.test_realtime_consumer_abort()""".stripMargin
+    withDatabase { database =>
+      for
+        _ <- (shardZeroPositions :+ shardOnePosition).traverse_(position =>
+          database.realtime.recordTerminalRejection(
+            position,
+            "malformed_message",
+            "d" * 64
           )
-          result <- RealtimeEventConsumer
-            .resource(bootstrap, database, logger)
-            .use { consumer =>
-              for
-                outcomes <- RealtimeEventPublisher
-                  .resource(
-                    bootstrap,
-                    RealtimeSnapshotAdmission.fromCatalog(database.catalog),
-                    RealtimeKafkaStorageAdmission.fixedTopicBudget
-                  )
-                  .use { publisher =>
-                    publisher.publish(firstSnapshot).flatMap { first =>
-                      publisher
-                        .publish(secondSnapshot)
-                        .map(second => Vector(first, second))
-                    }
-                  }
-                _ <- awaitConsumerDegraded(consumer)
-                beforeRecovery <- counts(database)
-                _ <- adminStatements(
-                  fixture,
-                  "DROP TRIGGER test_realtime_consumer_abort ON toolycity.realtime_vehicle_observations",
-                  "DROP FUNCTION toolycity.test_realtime_consumer_abort()"
+        )
+        initiallyClean <- database.realtime.cleanupReceiptShard(0, 2)
+        _ <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """UPDATE toolycity.realtime_terminal_rejection
+                |SET expires_at = clock_timestamp() - interval '1 second'
+                |WHERE capacity_shard IN (0, 1)""".stripMargin
+            )
+          )(_.executeUpdate())
+        }
+        firstBatch <- database.realtime.cleanupReceiptShard(0, 2)
+        afterFirst <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """SELECT min(expires_at) FROM toolycity.realtime_terminal_rejection
+                |WHERE capacity_shard = 0""".stripMargin
+            )
+          ) { statement =>
+            val result = statement.executeQuery()
+            try
+              if !result.next() then None
+              else Option(result.getTimestamp(1)).map(_.toInstant)
+            finally result.close()
+          }
+        }
+        secondBatch <- database.realtime.cleanupReceiptShard(0, 2)
+        thirdBatch <- database.realtime.cleanupReceiptShard(0, 2)
+        finalBatch <- database.realtime.cleanupReceiptShard(0, 2)
+        otherShard <- database.realtime.cleanupReceiptShard(1, 2)
+        finalBudget <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """SELECT retained_rows, retained_bytes,
+                |       retained_terminal_rejection_rows
+                |FROM toolycity.realtime_receipt_budget WHERE shard_id IN (0, 1)
+                |ORDER BY shard_id""".stripMargin
+            )
+          ) { statement =>
+            val result = statement.executeQuery()
+            try
+              val rows = Vector.newBuilder[(Int, Long, Int)]
+              while result.next() do
+                rows += ((
+                  result.getInt(1),
+                  result.getLong(2),
+                  result.getInt(3)
+                ))
+              rows.result()
+            finally result.close()
+          }
+        }
+        _ <- IO {
+          assertEquals(initiallyClean.deletedRows, 0)
+          assert(!initiallyClean.workRemains)
+          assertEquals(initiallyClean.oldestExpiredAt, None)
+          assertEquals(firstBatch.deletedRows, 2)
+          assert(firstBatch.workRemains)
+          assertEquals(firstBatch.oldestExpiredAt, afterFirst)
+          assertEquals(secondBatch.deletedRows, 2)
+          assert(secondBatch.workRemains)
+          assertEquals(thirdBatch.deletedRows, 2)
+          assert(thirdBatch.workRemains)
+          assertEquals(finalBatch.deletedRows, 1)
+          assert(!finalBatch.workRemains)
+          assertEquals(finalBatch.oldestExpiredAt, None)
+          assertEquals(otherShard.deletedRows, 1)
+          assert(!otherShard.workRemains)
+          assertEquals(finalBudget, Vector((0, 0L, 0), (0, 0L, 0)))
+        }
+        lockedPosition <- IO.pure(
+          RealtimeBrokerPosition(
+            RealtimeEventConsumer.VehicleTopic,
+            0,
+            2L,
+            Some(now)
+          )
+        )
+        _ <- database.realtime.recordTerminalRejection(
+          lockedPosition,
+          "malformed_message",
+          "e" * 64
+        )
+        _ <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """UPDATE toolycity.realtime_terminal_rejection
+                |SET expires_at = clock_timestamp() - interval '1 second'
+                |WHERE capacity_shard = 2 AND offset_value = ?""".stripMargin
+            )
+          ) { statement =>
+            statement.setLong(1, lockedPosition.offset)
+            statement.executeUpdate()
+          }
+        }
+        locked <- IO.delay(new CountDownLatch(1))
+        releaseLock <- IO.delay(new CountDownLatch(1))
+        holder <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """SELECT offset_value FROM toolycity.realtime_terminal_rejection
+                |WHERE capacity_shard = 2 AND offset_value = ? FOR UPDATE""".stripMargin
+            )
+          ) { statement =>
+            statement.setLong(1, lockedPosition.offset)
+            val result = statement.executeQuery()
+            try
+              if !result.next() then
+                throw new IllegalStateException("locked receipt is missing")
+              locked.countDown()
+              if !releaseLock.await(10, TimeUnit.SECONDS) then
+                throw new java.util.concurrent.TimeoutException(
+                  "receipt cleanup lock was not released"
                 )
-                afterRecovery <- awaitCounts(database, 2L)
-                projection <- projectionState(database)
-                _ <- IO {
-                  assertEquals(outcomes.size, 2)
-                  assertEquals(
-                    outcomes
-                      .map(_.events.head.acknowledgement.partition)
-                      .distinct
-                      .size,
-                    1
-                  )
-                  assertEquals(beforeRecovery, (0L, 0L, 0L))
-                  assertEquals(afterRecovery, (2L, 2L, 2L))
-                  assertEquals(projection, (1L, 2L))
-                }
-              yield ()
+            finally result.close()
+          }
+        }.start
+        _ <- IO.blocking(locked.await(10, TimeUnit.SECONDS)).flatMap {
+          case true  => IO.unit
+          case false =>
+            IO.raiseError(
+              new java.util.concurrent.TimeoutException(
+                "receipt row lock was not acquired"
+              )
+            )
+        }
+        whileLocked <- database.realtime
+          .cleanupReceiptShard(2, 2)
+          .guarantee(IO.delay(releaseLock.countDown()))
+        _ <- holder.joinWithNever
+        afterUnlock <- database.realtime.cleanupReceiptShard(2, 2)
+        _ <- IO {
+          assertEquals(whileLocked.deletedRows, 0)
+          assert(whileLocked.workRemains)
+          assert(whileLocked.oldestExpiredAt.nonEmpty)
+          assertEquals(afterUnlock.deletedRows, 1)
+          assert(!afterUnlock.workRemains)
+          assertEquals(afterUnlock.oldestExpiredAt, None)
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "receipt cleanup rolls back accounting and races safely with admission"
+  ) {
+    val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val firstExpired = RealtimeBrokerPosition(
+      RealtimeEventConsumer.VehicleTopic,
+      0,
+      16L,
+      Some(now)
+    )
+    val racedExpired = firstExpired.copy(offset = 32L)
+    val concurrentActive = firstExpired.copy(offset = 0L)
+
+    withDatabaseFixture { (database, fixture) =>
+      for
+        _ <- database.realtime.recordTerminalRejection(
+          firstExpired,
+          "malformed_message",
+          "f" * 64
+        )
+        _ <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """UPDATE toolycity.realtime_terminal_rejection
+                |SET expires_at = clock_timestamp() - interval '1 second'
+                |WHERE capacity_shard = 0 AND offset_value = 16""".stripMargin
+            )
+          )(_.executeUpdate())
+        }
+        _ <- adminStatements(
+          fixture,
+          """CREATE FUNCTION toolycity.test_receipt_cleanup_abort()
+            |RETURNS trigger LANGUAGE plpgsql AS $$
+            |BEGIN
+            |  RAISE EXCEPTION 'injected receipt cleanup rollback';
+            |END
+            |$$""".stripMargin,
+          """CREATE TRIGGER test_receipt_cleanup_abort
+            |BEFORE UPDATE OF retained_rows ON toolycity.realtime_receipt_budget
+            |FOR EACH ROW EXECUTE FUNCTION toolycity.test_receipt_cleanup_abort()""".stripMargin
+        )
+        failed <- database.realtime.cleanupReceiptShard(0, 10).attempt
+        rolledBack <- database.transaction { connection =>
+          (
+            scalar(
+              connection,
+              """SELECT count(*) FROM toolycity.realtime_terminal_rejection
+                |WHERE capacity_shard = 0""".stripMargin
+            ),
+            Using.resource(
+              connection.prepareStatement(
+                """SELECT retained_rows, retained_bytes,
+                  |       retained_terminal_rejection_rows
+                  |FROM toolycity.realtime_receipt_budget WHERE shard_id = 0""".stripMargin
+              )
+            ) { statement =>
+              val result = statement.executeQuery()
+              try
+                if !result.next() then
+                  throw new IllegalStateException("receipt budget is missing")
+                (result.getInt(1), result.getLong(2), result.getInt(3))
+              finally result.close()
             }
-        yield result
+          )
+        }
+        _ <- adminStatements(
+          fixture,
+          "DROP TRIGGER test_receipt_cleanup_abort ON toolycity.realtime_receipt_budget",
+          "DROP FUNCTION toolycity.test_receipt_cleanup_abort()"
+        )
+        recovered <- database.realtime.cleanupReceiptShard(0, 10)
+        _ <- database.realtime.recordTerminalRejection(
+          racedExpired,
+          "malformed_message",
+          "1" * 64
+        )
+        _ <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """UPDATE toolycity.realtime_terminal_rejection
+                |SET expires_at = clock_timestamp() - interval '1 second'
+                |WHERE capacity_shard = 0 AND offset_value = 32""".stripMargin
+            )
+          )(_.executeUpdate())
+        }
+        rowLockAcquired <- IO.delay(new CountDownLatch(1))
+        releaseRowLock <- IO.delay(new CountDownLatch(1))
+        budgetLock <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              "SELECT shard_id FROM toolycity.realtime_receipt_budget WHERE shard_id = 0 FOR UPDATE"
+            )
+          ) { statement =>
+            val result = statement.executeQuery()
+            try
+              if !result.next() then
+                throw new IllegalStateException("receipt budget row is missing")
+              rowLockAcquired.countDown()
+              if !releaseRowLock.await(10, TimeUnit.SECONDS) then
+                throw new java.util.concurrent.TimeoutException(
+                  "receipt admission race lock was not released"
+                )
+            finally result.close()
+          }
+        }.start
+        _ <- IO.blocking(rowLockAcquired.await(10, TimeUnit.SECONDS)).flatMap {
+          case true  => IO.unit
+          case false =>
+            IO.raiseError(
+              new java.util.concurrent.TimeoutException(
+                "receipt budget lock was not acquired"
+              )
+            )
+        }
+        writer <- database.realtime
+          .recordTerminalRejection(
+            concurrentActive,
+            "malformed_message",
+            "2" * 64
+          )
+          .start
+        cleaner <- database.realtime
+          .cleanupReceiptShard(0, 10)
+          .guarantee(IO.delay(releaseRowLock.countDown()))
+          .start
+        _ <- IO.sleep(100.millis)
+        _ <- IO.delay(releaseRowLock.countDown())
+        _ <- budgetLock.joinWithNever
+        admitted <- writer.joinWithNever
+        racingCleanup <- cleaner.joinWithNever
+        finalState <- database.transaction { connection =>
+          (
+            scalar(
+              connection,
+              """SELECT count(*) FROM toolycity.realtime_terminal_rejection
+                |WHERE capacity_shard = 0""".stripMargin
+            ),
+            Using.resource(
+              connection.prepareStatement(
+                """SELECT budget.retained_rows, budget.retained_bytes,
+                  |       budget.retained_terminal_rejection_rows,
+                  |       (SELECT count(*) FROM toolycity.realtime_terminal_rejection
+                  |        WHERE capacity_shard = budget.shard_id)
+                  |FROM toolycity.realtime_receipt_budget AS budget
+                  |WHERE budget.shard_id = 0""".stripMargin
+              )
+            ) { statement =>
+              val result = statement.executeQuery()
+              try
+                if !result.next() then
+                  throw new IllegalStateException("receipt budget is missing")
+                (
+                  result.getInt(1),
+                  result.getLong(2),
+                  result.getInt(3),
+                  result.getLong(4)
+                )
+              finally result.close()
+            }
+          )
+        }
+        _ <- IO {
+          assert(failed.isLeft)
+          assertEquals(rolledBack, (1L, (1, RealtimeReceiptLimits.RowBytes, 1)))
+          assertEquals(recovered.deletedRows, 1)
+          assertEquals(admitted, RealtimeTerminalRejectionOutcome.Recorded)
+          assertEquals(racingCleanup.deletedRows, 1)
+          assert(!racingCleanup.workRemains)
+          assertEquals(
+            finalState,
+            (1L, (1, RealtimeReceiptLimits.RowBytes, 1, 1L))
+          )
+        }
+      yield ()
+    }
+  }
+
+  test("consumer supervisor retries only known temporary dependency failures") {
+    val policy = RealtimeEventConsumer.SupervisorRetryPolicy(
+      1.second,
+      4.seconds,
+      0.25
+    )
+    val capacityFailure = new RealtimeReceiptCapacityExceeded
+    val typedCapacityFailure = new RealtimePersistenceRejected(
+      RealtimePersistenceRejectionKind.TypedStateCapacityExceeded
+    )
+    val evidenceFailure = new RealtimePersistenceRejected(
+      RealtimePersistenceRejectionKind.TripEvidenceUnavailable
+    )
+    val permanentFailure = new RealtimePersistenceRejected(
+      RealtimePersistenceRejectionKind.InvalidStoredData
+    )
+
+    IO {
+      assertEquals(policy.delayAfter(0, 0.5), 1.second)
+      assertEquals(policy.delayAfter(1, 0.5), 2.seconds)
+      assertEquals(policy.delayAfter(8, 0.5), 4.seconds)
+      assertEquals(policy.delayAfter(8, 0.0), 3.seconds)
+      assertEquals(policy.delayAfter(8, 1.0), 4.seconds)
+      assertEquals(
+        RealtimeEventConsumer.classifyWorkerFailure(
+          new org.apache.kafka.common.errors.TimeoutException("temporary")
+        ),
+        RealtimeEventConsumer.WorkerFailureClass.KafkaDependency
+      )
+      assertEquals(
+        RealtimeEventConsumer.classifyWorkerFailure(
+          new java.sql.SQLTransientConnectionException("pool unavailable")
+        ),
+        RealtimeEventConsumer.WorkerFailureClass.DatabaseDependency
+      )
+      assertEquals(
+        RealtimeEventConsumer.classifyWorkerFailure(
+          new RuntimeException(new java.net.ConnectException("database down"))
+        ),
+        RealtimeEventConsumer.WorkerFailureClass.DatabaseDependency
+      )
+      assertEquals(
+        RealtimeEventConsumer.classifyWorkerFailure(capacityFailure),
+        RealtimeEventConsumer.WorkerFailureClass.ReceiptCapacity
+      )
+      assertEquals(
+        RealtimeEventConsumer.classifyWorkerFailure(typedCapacityFailure),
+        RealtimeEventConsumer.WorkerFailureClass.RealtimeCapacity
+      )
+      assertEquals(
+        RealtimeEventConsumer.classifyWorkerFailure(evidenceFailure),
+        RealtimeEventConsumer.WorkerFailureClass.RealtimeCapacity
+      )
+      assertEquals(
+        RealtimeEventConsumer.classifyWorkerFailure(permanentFailure),
+        RealtimeEventConsumer.WorkerFailureClass.Fatal
+      )
+      assertEquals(
+        RealtimeEventConsumer.classifyWorkerFailure(
+          new IllegalArgumentException("invalid configuration")
+        ),
+        RealtimeEventConsumer.WorkerFailureClass.Fatal
+      )
+    }
+  }
+
+  test(
+    "worker backoff resets after verified readiness and cancels in backoff"
+  ) {
+    val logger =
+      Slf4jLogger.getLoggerFromName[IO]("toolycity-realtime-supervisor-test")
+    val policy = RealtimeEventConsumer.SupervisorRetryPolicy(
+      1.millis,
+      4.millis,
+      0.0
+    )
+
+    for
+      healthy <- Ref.of[IO, Boolean](false)
+      attempts <- Ref.of[IO, Int](0)
+      delays <- Ref.of[IO, Vector[FiniteDuration]](Vector.empty)
+      fiber <- RealtimeEventConsumer
+        .superviseWorker(
+          "consumer",
+          markReady =>
+            attempts.updateAndGet(_ + 1).flatMap {
+              case 1 => IO.raiseError(new RealtimeReceiptCapacityExceeded)
+              case 2 =>
+                markReady *> IO.raiseError(new RealtimeReceiptCapacityExceeded)
+              case _ => markReady *> IO.never
+            },
+          healthy,
+          logger,
+          None,
+          policy,
+          delay => delays.update(_ :+ delay),
+          IO.pure(0.5)
+        )
+        .start
+      _ <- {
+        def awaitReady(remaining: Int): IO[Unit] =
+          (attempts.get, healthy.get)
+            .mapN((count, value) => count >= 3 && value)
+            .flatMap {
+              case true                   => IO.unit
+              case false if remaining > 0 =>
+                IO.cede *> awaitReady(remaining - 1)
+              case false =>
+                IO.raiseError(
+                  new java.util.concurrent.TimeoutException(
+                    "fake consumer did not reach ready state"
+                  )
+                )
+            }
+        awaitReady(10000)
+      }
+      recordedDelays <- delays.get
+      _ <- fiber.cancel
+      _ <- IO {
+        assertEquals(recordedDelays, Vector(1.millis, 1.millis))
+      }
+      backoffHealth <- Ref.of[IO, Boolean](false)
+      backoffAttempts <- Ref.of[IO, Int](0)
+      sleeping <- Deferred[IO, Unit]
+      backoffFiber <- RealtimeEventConsumer
+        .superviseWorker(
+          "consumer",
+          _ =>
+            backoffAttempts.update(_ + 1) *>
+              IO.raiseError(new RealtimeReceiptCapacityExceeded),
+          backoffHealth,
+          logger,
+          None,
+          policy,
+          _ => sleeping.complete(()).void *> IO.never,
+          IO.pure(0.5)
+        )
+        .start
+      _ <- sleeping.get
+      backoffStillDegraded <- backoffHealth.get
+      _ <- backoffFiber.cancel
+      attemptsAfterShutdown <- backoffAttempts.get
+      _ <- IO {
+        assertEquals(backoffStillDegraded, false)
+        assertEquals(attemptsAfterShutdown, 1)
+      }
+    yield ()
+  }
+
+  test("fatal worker errors fail closed without restarting") {
+    val logger =
+      Slf4jLogger.getLoggerFromName[IO](
+        "toolycity-realtime-fatal-supervisor-test"
+      )
+    for
+      healthy <- Ref.of[IO, Boolean](false)
+      attempts <- Ref.of[IO, Int](0)
+      _ <- RealtimeEventConsumer.superviseWorker(
+        "consumer",
+        _ =>
+          attempts.update(_ + 1) *>
+            IO.raiseError(
+              new IllegalArgumentException("invalid configuration")
+            ),
+        healthy,
+        logger,
+        None,
+        RealtimeEventConsumer.SupervisorRetryPolicy(1.millis, 2.millis, 0.0),
+        IO.sleep,
+        IO.pure(0.5)
+      )
+      actualAttempts <- attempts.get
+      stillHealthy <- healthy.get
+      _ <- IO {
+        assertEquals(actualAttempts, 1)
+        assertEquals(stillHealthy, false)
+      }
+    yield ()
+  }
+
+  test("consumer recovers after a prolonged temporary database outage") {
+    IntegrationServices.kafka.use { kafka =>
+      IntegrationServices.redis.use { (_, cacheConfig) =>
+        withDatabaseFixture { (database, fixture) =>
+          Cache.resource(cacheConfig).use { redis =>
+            val bootstrap = kafka.getBootstrapServers
+            val now = Instant
+              .now()
+              .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+            val firstSnapshot = RealtimePublisherFixtures.vehicleSnapshotAt(
+              now.minusSeconds(60L),
+              now
+            )
+            val secondSnapshot = RealtimePublisherFixtures.vehicleSnapshotAt(
+              now.minusSeconds(30L),
+              now
+            )
+            val logger = Slf4jLogger.getLoggerFromName[IO](
+              "toolycity-realtime-consumer-test"
+            )
+            val projectionLogger = Slf4jLogger.getLoggerFromName[IO](
+              "toolycity-realtime-projection-recovery-test"
+            )
+            val retryPolicy = RealtimeEventConsumer.SupervisorRetryPolicy(
+              10.millis,
+              40.millis,
+              0.0
+            )
+
+            for
+              metrics <- IntegrationServices.runtimeMetrics
+              _ <- toolycity.KafkaTopicLifecycle.initializeTopics(bootstrap)
+              _ <- adminStatements(
+                fixture,
+                """CREATE FUNCTION toolycity.test_realtime_consumer_abort()
+                  |RETURNS trigger LANGUAGE plpgsql AS $$
+                  |BEGIN RAISE EXCEPTION USING ERRCODE = '08006', MESSAGE = 'injected temporary consumer outage'; END $$""".stripMargin,
+                """CREATE TRIGGER test_realtime_consumer_abort
+                  |BEFORE INSERT ON toolycity.realtime_vehicle_observations
+                  |FOR EACH ROW EXECUTE FUNCTION toolycity.test_realtime_consumer_abort()""".stripMargin
+              )
+              result <- RealtimeProjectionWorker
+                .resource(database, redis, projectionLogger, Some(metrics))
+                .use { _ =>
+                  RealtimeEventConsumer
+                    .resourceWithRetry(
+                      bootstrap,
+                      database,
+                      logger,
+                      Some(metrics),
+                      retryPolicy,
+                      IO.sleep,
+                      IO.pure(0.5)
+                    )
+                    .use { consumer =>
+                      for
+                        outcomes <- RealtimeEventPublisher
+                          .resource(
+                            bootstrap,
+                            RealtimeSnapshotAdmission
+                              .fromCatalog(database.catalog),
+                            RealtimeKafkaStorageAdmission.fixedTopicBudget
+                          )
+                          .use { publisher =>
+                            publisher.publish(firstSnapshot).flatMap { first =>
+                              publisher
+                                .publish(secondSnapshot)
+                                .map(second => Vector(first, second))
+                            }
+                          }
+                        failures <- awaitWorkerEvent(
+                          metrics,
+                          "consumer",
+                          "temporary_failure",
+                          7L
+                        )
+                        eventRetries <- awaitEventOutcome(
+                          metrics,
+                          "vehicle",
+                          "retried",
+                          7L
+                        )
+                        beforeRecovery <- counts(database)
+                        _ <- adminStatements(
+                          fixture,
+                          "DROP TRIGGER test_realtime_consumer_abort ON toolycity.realtime_vehicle_observations",
+                          "DROP FUNCTION toolycity.test_realtime_consumer_abort()"
+                        )
+                        afterRecovery <- awaitCounts(database, 2L)
+                        _ <- awaitConsumerHealthy(consumer)
+                        _ <- awaitWorkerEvent(
+                          metrics,
+                          "consumer",
+                          "recovered",
+                          1L
+                        )
+                        _ <- awaitProjectionBacklog(database)
+                        projection <- projectionState(database)
+                        partition = new TopicPartition(
+                          RealtimeEventConsumer.VehicleTopic,
+                          outcomes.head.events.head.acknowledgement.partition
+                        )
+                        expectedNextOffset = outcomes
+                          .flatMap(_.events)
+                          .map(_.acknowledgement.offset)
+                          .max + 1L
+                        committed <- awaitCommittedOffset(
+                          bootstrap,
+                          partition,
+                          expectedNextOffset
+                        )
+                        _ <- IO {
+                          assertEquals(outcomes.size, 2)
+                          assertEquals(
+                            outcomes
+                              .map(_.events.head.acknowledgement.partition)
+                              .distinct
+                              .size,
+                            1
+                          )
+                          assert(failures >= 7L)
+                          assert(eventRetries >= 7L)
+                          assertEquals(beforeRecovery, (0L, 0L, 0L))
+                          assertEquals(afterRecovery, (2L, 2L, 2L))
+                          assertEquals(projection, (0L, 2L))
+                          assertEquals(committed, expectedNextOffset)
+                        }
+                      yield ()
+                    }
+                }
+            yield result
+          }
+        }
       }
     }
   }
@@ -1641,13 +3114,14 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                 RealtimeProjectionWorker.redisKeys(simulatedCrash.target)
               _ <- redis.set(revisionKey, f"${simulatedCrash.revision}%019d")
               _ <- simulatedCrash.payload.traverse_(redis.set(valueKey, _))
-              projector = RealtimeProjectionWorker.resourceWithReconciliationInterval(
-                database,
-                redis,
-                logger,
-                100.millis,
-                Some(metrics)
-              )
+              projector = RealtimeProjectionWorker
+                .resourceWithReconciliationInterval(
+                  database,
+                  redis,
+                  logger,
+                  100.millis,
+                  Some(metrics)
+                )
               _ <- pausedRedis.use { _ =>
                 projector.use { worker =>
                   def awaitFailure(remaining: Int): IO[Unit] =
@@ -1686,19 +3160,22 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                     }
 
                 def valuesPresent(remaining: Int): IO[Unit] =
-                  pending.traverse { work =>
-                    val (_, valueKey) = RealtimeProjectionWorker.redisKeys(work.target)
-                    redis.get(valueKey)
-                  }.flatMap { values =>
-                    if values.forall(_.nonEmpty) then IO.unit
-                    else if remaining <= 0 then
-                      IO.raiseError(
-                        new java.util.concurrent.TimeoutException(
-                          "periodic PostgreSQL reconciliation did not rebuild the cleared Redis cache"
+                  pending
+                    .traverse { work =>
+                      val (_, valueKey) =
+                        RealtimeProjectionWorker.redisKeys(work.target)
+                      redis.get(valueKey)
+                    }
+                    .flatMap { values =>
+                      if values.forall(_.nonEmpty) then IO.unit
+                      else if remaining <= 0 then
+                        IO.raiseError(
+                          new java.util.concurrent.TimeoutException(
+                            "periodic PostgreSQL reconciliation did not rebuild the cleared Redis cache"
+                          )
                         )
-                      )
-                    else IO.sleep(50.millis) *> valuesPresent(remaining - 1)
-                  }
+                      else IO.sleep(50.millis) *> valuesPresent(remaining - 1)
+                    }
 
                 awaitRecovery(400) *>
                   pending.traverse_ { work =>

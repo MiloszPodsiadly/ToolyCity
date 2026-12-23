@@ -31,6 +31,9 @@ final class Database private (
   private[toolycity] def transaction[A](work: Connection => A): IO[A] =
     transactions.transaction(work)
 
+  private[toolycity] def realtimeProjectionLease: Resource[IO, Boolean] =
+    transactions.advisoryLock("toolycity:realtime-projection-worker")
+
   def ready: IO[Boolean] = transaction { connection =>
     Using.Manager { use =>
       val statement = use(

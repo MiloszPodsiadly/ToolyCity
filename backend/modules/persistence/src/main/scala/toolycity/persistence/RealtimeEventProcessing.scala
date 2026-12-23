@@ -99,7 +99,7 @@ final case class RealtimeProjectionWork(
     revision: Long,
     intentRevision: Long,
     payload: Option[String],
-    payloadTtlSeconds: Long,
+    payloadTtlMillis: Long,
     requestedAt: Instant
 )
 

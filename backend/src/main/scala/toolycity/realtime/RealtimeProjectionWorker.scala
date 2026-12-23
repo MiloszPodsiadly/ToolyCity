@@ -27,6 +27,8 @@ object RealtimeProjectionWorker:
   private val BacklogMetricsInterval = 2.seconds
   private val MaximumPayloadBytes = 80 * 1024
   private val MarkerTtlSeconds = RealtimeReceiptLimits.snapshotRetentionSeconds
+  private val EqualRevisionPayloadExpiryToleranceMillis = 1000L
+  private val MarkerRefreshWindowMillis = 120000L
   private val ReconciliationPageSize = 256
   private val ReconciliationPageInterval = 250.millis
   private val ReconciliationInterval = 1.minute
@@ -68,10 +70,11 @@ object RealtimeProjectionWorker:
   private def measuredRedisWrite(
       metrics: Option[RuntimeMetrics],
       redis: RedisCommands[IO, String, String],
-      work: RealtimeProjectionWork
+      work: RealtimeProjectionWork,
+      readStartedAt: FiniteDuration
   ): IO[ProjectionAttempt] =
     val operation = measuredStage(metrics, "redis_lua_write")(
-      writeProjection(redis, work)
+      writeProjection(redis, work, readStartedAt)
     )
     metrics match
       case None        => operation
@@ -79,20 +82,49 @@ object RealtimeProjectionWorker:
         IO(value.realtimeProjectionWriteStarted()) *>
           operation.guarantee(IO(value.realtimeProjectionWriteFinished()))
 
-  private val revisionSafeWrite =
+  private[realtime] val revisionSafeWrite =
     """local current = redis.call('GET', KEYS[1])
+      |if current and (#current ~= 19 or not string.match(current, '^%d+$')) then
+      |  current = nil
+      |end
       |if current and current > ARGV[1] then
       |  return 0
       |end
       |local reconciled = current and current == ARGV[1]
+      |local payloadExpected = ARGV[3] == '1'
+      |if reconciled then
+      |  local payloadMatches = false
+      |  if payloadExpected then
+      |    local payload = redis.call('GET', KEYS[2])
+      |    if payload == ARGV[5] then
+      |      local payloadTtl = redis.call('PTTL', KEYS[2])
+      |      payloadMatches = payloadTtl > 0 and
+      |        math.abs(payloadTtl - tonumber(ARGV[4])) <= tonumber(ARGV[6])
+      |    end
+      |  else
+      |    payloadMatches = redis.call('EXISTS', KEYS[2]) == 0
+      |  end
+      |  local markerTtl = redis.call('PTTL', KEYS[1])
+      |  if payloadMatches and markerTtl > tonumber(ARGV[7]) then
+      |    return 3
+      |  end
+      |  if markerTtl <= tonumber(ARGV[7]) then
+      |    redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+      |  end
+      |  if not payloadMatches then
+      |    if payloadExpected and tonumber(ARGV[4]) > 0 then
+      |      redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[4])
+      |    else
+      |      redis.call('DEL', KEYS[2])
+      |    end
+      |  end
+      |  return 2
+      |end
       |redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
-      |if ARGV[3] == '1' and tonumber(ARGV[4]) > 0 then
-      |  redis.call('SET', KEYS[2], ARGV[5], 'EX', ARGV[4])
+      |if payloadExpected and tonumber(ARGV[4]) > 0 then
+      |  redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[4])
       |else
       |  redis.call('DEL', KEYS[2])
-      |end
-      |if reconciled then
-      |  return 2
       |end
       |return 1""".stripMargin
 
@@ -133,6 +165,16 @@ object RealtimeProjectionWorker:
       reconciliationInterval: FiniteDuration
   ): Resource[IO, RealtimeProjectionWorker] =
     for
+      projectionLease <- database.realtimeProjectionLease
+      _ <- Resource.eval(
+        if projectionLease then IO.unit
+        else
+          IO.raiseError(
+            new IllegalStateException(
+              "another realtime projection worker owns the database lease"
+            )
+          )
+      )
       runningHealthy <- Resource.eval(Ref.of[IO, Boolean](false))
       failureCount <- Resource.eval(Ref.of[IO, Long](0L))
       lastBacklogUpdate <- Resource.eval(
@@ -205,11 +247,13 @@ object RealtimeProjectionWorker:
       }
 
     def processBatch: IO[Int] =
-      measuredStage(metrics, "projection_read_batch")(
-        database.realtime.readRealtimeProjectionBatch(BatchSize)
-      ).flatMap { batch =>
-        projectBatch(database, redis, batch, metrics) *>
-          updateBacklog *> reconcileOnePage.as(batch.size)
+      IO.monotonic.flatMap { readStartedAt =>
+        measuredStage(metrics, "projection_read_batch")(
+          database.realtime.readRealtimeProjectionBatch(BatchSize)
+        ).flatMap { batch =>
+          projectBatch(database, redis, batch, readStartedAt, metrics) *>
+            updateBacklog *> reconcileOnePage.as(batch.size)
+        }
       }
 
     def reconcileOnePage: IO[Unit] =
@@ -237,7 +281,7 @@ object RealtimeProjectionWorker:
                   ReconciliationPageSize
                 )
                 .flatMap { works =>
-                  projectRepairBatch(redis, works, metrics) *>
+                  projectRepairBatch(redis, works, now, metrics) *>
                     IO(
                       metrics.foreach(
                         _.realtimeProjectionReconciliationCompleted(works.size)
@@ -276,7 +320,7 @@ object RealtimeProjectionWorker:
                   ReconciliationPageSize
                 )
                 .flatMap { works =>
-                  projectRepairBatch(redis, works, metrics) *>
+                  projectRepairBatch(redis, works, now, metrics) *>
                     IO(
                       metrics.foreach(
                         _.realtimeProjectionReconciliationCompleted(works.size)
@@ -333,6 +377,7 @@ object RealtimeProjectionWorker:
       database: Database,
       redis: RedisCommands[IO, String, String],
       works: Vector[RealtimeProjectionWork],
+      readStartedAt: FiniteDuration,
       metrics: Option[RuntimeMetrics]
   ): IO[Unit] =
     if works.isEmpty then IO.unit
@@ -341,24 +386,36 @@ object RealtimeProjectionWorker:
         .emits(works)
         .covary[IO]
         .parEvalMapUnordered(MaximumRedisWritesInFlight)(work =>
-          measuredRedisWrite(metrics, redis, work)
+          measuredRedisWrite(metrics, redis, work, readStartedAt)
         )
         .compile
         .toVector
         .flatMap { attempts =>
+          val ackable = attempts.filter(attempt =>
+            attempt.redisResult == 1L || attempt.redisResult == 2L ||
+              attempt.redisResult == 3L
+          )
           measuredStage(metrics, "projection_acknowledgement_batch")(
             database.realtime
-              .acknowledgeRealtimeProjections(attempts.map(_.work))
+              .acknowledgeRealtimeProjections(ackable.map(_.work))
           ).flatMap { acknowledged =>
+            val acknowledgedByTarget = ackable
+              .map(_.work.target)
+              .zip(acknowledged)
+              .toMap
             IO {
-              attempts.zip(acknowledged).foreach {
-                case (attempt, wasAcknowledged) =>
-                  val outcome =
-                    if attempt.redisResult == 0L || !wasAcknowledged then
-                      "superseded"
-                    else if attempt.redisResult == 2L then "reconciled"
-                    else "projected"
-                  metrics.foreach(_.realtimeProjectionCompleted(outcome))
+              attempts.foreach { attempt =>
+                val outcome =
+                  if attempt.redisResult == 0L then "deferred"
+                  else if !acknowledgedByTarget.getOrElse(
+                      attempt.work.target,
+                      false
+                    )
+                  then "deferred"
+                  else if attempt.redisResult == 3L then "unchanged"
+                  else if attempt.redisResult == 2L then "reconciled"
+                  else "projected"
+                metrics.foreach(_.realtimeProjectionCompleted(outcome))
               }
             }
           }
@@ -367,6 +424,7 @@ object RealtimeProjectionWorker:
   private def projectRepairBatch(
       redis: RedisCommands[IO, String, String],
       works: Vector[RealtimeProjectionWork],
+      readStartedAt: FiniteDuration,
       metrics: Option[RuntimeMetrics]
   ): IO[Unit] =
     if works.isEmpty then IO.unit
@@ -375,7 +433,7 @@ object RealtimeProjectionWorker:
         .emits(works)
         .covary[IO]
         .parEvalMapUnordered(MaximumRedisWritesInFlight)(work =>
-          measuredRedisWrite(metrics, redis, work)
+          measuredRedisWrite(metrics, redis, work, readStartedAt)
         )
         .compile
         .toVector
@@ -384,7 +442,8 @@ object RealtimeProjectionWorker:
             attempts.foreach { attempt =>
               metrics.foreach(
                 _.realtimeProjectionCompleted(
-                  if attempt.redisResult == 0L then "superseded"
+                  if attempt.redisResult == 0L then "deferred"
+                  else if attempt.redisResult == 3L then "unchanged"
                   else "reconciled"
                 )
               )
@@ -394,42 +453,73 @@ object RealtimeProjectionWorker:
 
   private def writeProjection(
       redis: RedisCommands[IO, String, String],
-      work: RealtimeProjectionWork
+      work: RealtimeProjectionWork,
+      readStartedAt: FiniteDuration
   ): IO[ProjectionAttempt] =
     val operation =
       val serializedBytes =
         work.payload.fold(0)(_.getBytes(StandardCharsets.UTF_8).length)
       if work.revision <= 0L || work.intentRevision <= 0L ||
-        work.payloadTtlSeconds < 0L || serializedBytes > MaximumPayloadBytes
+        work.payloadTtlMillis < 0L || serializedBytes > MaximumPayloadBytes
       then
         IO.raiseError(
           new IllegalStateException("realtime projection item is invalid")
         )
       else
-        val (revisionKey, payloadKey) = redisKeys(work.target)
-        val revision = f"${work.revision}%019d"
-        redis
-          .eval(
-            revisionSafeWrite,
-            ScriptOutputType.Integer,
-            List(revisionKey, payloadKey),
-            List(
-              revision,
-              MarkerTtlSeconds.toString,
-              if work.payload.nonEmpty && work.payloadTtlSeconds > 0L then "1"
-              else "0",
-              work.payloadTtlSeconds.toString,
-              work.payload.getOrElse("")
-            )
+        IO.monotonic.flatMap { applyStartedAt =>
+          val elapsedMillis =
+            math.max(0L, (applyStartedAt - readStartedAt).toMillis)
+          val payloadTtlMillis = remainingPayloadTtlMillis(
+            work.payloadTtlMillis,
+            elapsedMillis
           )
-          .map(result => result)
+          val (revisionKey, payloadKey) = redisKeys(work.target)
+          val revision = f"${work.revision}%019d"
+          redis
+            .eval(
+              revisionSafeWrite,
+              ScriptOutputType.Integer,
+              List(revisionKey, payloadKey),
+              List(
+                revision,
+                MarkerTtlSeconds.toString,
+                if work.payload.nonEmpty && payloadTtlMillis > 0L then "1"
+                else "0",
+                payloadTtlMillis.toString,
+                work.payload.getOrElse(""),
+                EqualRevisionPayloadExpiryToleranceMillis.toString,
+                MarkerRefreshWindowMillis.toString
+              )
+            )
+            .flatMap { result =>
+              if result == 0L || result == 1L || result == 2L || result == 3L
+              then IO.pure(result)
+              else
+                IO.raiseError(
+                  new IllegalStateException(
+                    s"Redis projection returned unknown result $result"
+                  )
+                )
+            }
+            .handleErrorWith(error =>
+              // PING shares the Redis command connection and fences any eval whose
+              // response was unknown before this worker reads and retries state.
+              redis.ping *> IO.raiseError(error)
+            )
+        }
     operation.map(result => ProjectionAttempt(work, result))
+
+  private[realtime] def remainingPayloadTtlMillis(
+      payloadTtlMillis: Long,
+      elapsedMillis: Long
+  ): Long =
+    math.max(0L, payloadTtlMillis - math.max(0L, elapsedMillis))
 
   private[realtime] def redisKeys(
       target: RealtimeProjectionTarget
   ): (String, String) =
     val digest = targetDigest(target)
-    val base = s"toolycity:realtime:v1:{$digest}"
+    val base = s"toolycity:realtime:v2:{$digest}"
     s"$base:revision" -> s"$base:value"
 
   private def targetDigest(target: RealtimeProjectionTarget): String =

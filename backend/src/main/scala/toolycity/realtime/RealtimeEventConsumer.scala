@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Instant
 import org.apache.kafka.common.TopicPartition
+import org.apache.kafka.common.errors.RetriableException
 import org.typelevel.log4cats.Logger
 import scala.concurrent.duration.*
 import toolycity.{Database, KafkaTopicLifecycle, RuntimeMetrics}
@@ -51,8 +52,40 @@ object RealtimeEventConsumer:
   private val CleanupInterval = 5.seconds
   private val CleanupBacklogDelay = 250.millis
   private val LagMonitoringInterval = 5.seconds
-  private val MaximumRestartDelay = 30.seconds
-  private val MaximumRestarts = 5
+  private val RetryPolicy = SupervisorRetryPolicy(
+    initialDelay = 1.second,
+    maximumDelay = 30.seconds,
+    jitterRatio = 0.2
+  )
+
+  private[realtime] final case class SupervisorRetryPolicy(
+      initialDelay: FiniteDuration,
+      maximumDelay: FiniteDuration,
+      jitterRatio: Double
+  ):
+    require(initialDelay > Duration.Zero)
+    require(maximumDelay >= initialDelay)
+    require(jitterRatio >= 0.0 && jitterRatio <= 1.0)
+
+    def delayAfter(failures: Int, jitterSample: Double): FiniteDuration =
+      val base = (0 until failures.max(0).min(64)).foldLeft(initialDelay) {
+        case (delay, _) => (delay * 2).min(maximumDelay)
+      }
+      val sample = jitterSample.max(0.0).min(1.0)
+      val multiplier = 1.0 + ((sample * 2.0) - 1.0) * jitterRatio
+      val jitteredNanos = (base.toNanos.toDouble * multiplier).toLong
+      FiniteDuration(
+        jitteredNanos.max(1L).min(maximumDelay.toNanos),
+        NANOSECONDS
+      )
+
+  private[realtime] enum WorkerFailureClass:
+    case KafkaDependency
+    case DatabaseDependency
+    case ReceiptCapacity
+    case RealtimeCapacity
+    case AdvisoryCapacity
+    case Fatal
 
   private final case class ProcessedRecord(
       offset: CommittableOffset[IO],
@@ -65,6 +98,25 @@ object RealtimeEventConsumer:
       database: Database,
       logger: Logger[IO],
       metrics: Option[RuntimeMetrics] = None
+  ): Resource[IO, RealtimeEventConsumer] =
+    resourceWithRetry(
+      bootstrapServers,
+      database,
+      logger,
+      metrics,
+      RetryPolicy,
+      IO.sleep,
+      IO.delay(java.util.concurrent.ThreadLocalRandom.current().nextDouble())
+    )
+
+  private[realtime] def resourceWithRetry(
+      bootstrapServers: String,
+      database: Database,
+      logger: Logger[IO],
+      metrics: Option[RuntimeMetrics],
+      retryPolicy: SupervisorRetryPolicy,
+      sleep: FiniteDuration => IO[Unit],
+      jitter: IO[Double]
   ): Resource[IO, RealtimeEventConsumer] =
     for
       consumerHealthy <- Resource.eval(Ref.of[IO, Boolean](false))
@@ -81,23 +133,34 @@ object RealtimeEventConsumer:
       consumeFiber <- Resource.make(
         superviseWorker(
           "consumer",
-          consume(
-            bootstrapServers,
-            database,
-            providerMetadataCache,
-            offsetGapDetected,
-            metrics
-          ),
+          markReady =>
+            consume(
+              bootstrapServers,
+              database,
+              providerMetadataCache,
+              offsetGapDetected,
+              metrics,
+              consumerHealthy,
+              markReady
+            ),
           consumerHealthy,
-          logger
+          logger,
+          metrics,
+          retryPolicy,
+          sleep,
+          jitter
         ).start
       )(_.cancel)
       cleanupFiber <- Resource.make(
         superviseWorker(
-          "receipt cleanup",
-          cleanup(database),
+          "receipt_cleanup",
+          markReady => cleanup(database, markReady),
           cleanupHealthy,
-          logger
+          logger,
+          metrics,
+          retryPolicy,
+          sleep,
+          jitter
         ).start
       )(_.cancel)
     yield new RealtimeEventConsumer(
@@ -137,7 +200,9 @@ object RealtimeEventConsumer:
       database: Database,
       providerMetadataCache: BoundedTtlCache[ProviderId, ProviderMetadata],
       offsetGapDetected: Ref[IO, Boolean],
-      metrics: Option[RuntimeMetrics]
+      metrics: Option[RuntimeMetrics],
+      consumerHealthy: Ref[IO, Boolean],
+      markReady: IO[Unit]
   ): IO[Unit] =
     KafkaConsumer
       .resource[IO, Array[Byte], Array[Byte]](
@@ -155,7 +220,13 @@ object RealtimeEventConsumer:
             .groupWithin(MaximumCommitBatchSize, OffsetCommitInterval)
             .evalMap(commitBatch(_, metrics))
             .concurrently(
-              monitorOffsets(consumer, offsetGapDetected, metrics)
+              monitorOffsets(
+                consumer,
+                offsetGapDetected,
+                metrics,
+                consumerHealthy,
+                markReady
+              )
             )
             .compile
             .drain
@@ -164,7 +235,9 @@ object RealtimeEventConsumer:
   private def monitorOffsets(
       consumer: KafkaConsumer[IO, Array[Byte], Array[Byte]],
       offsetGapDetected: Ref[IO, Boolean],
-      metrics: Option[RuntimeMetrics]
+      metrics: Option[RuntimeMetrics],
+      consumerHealthy: Ref[IO, Boolean],
+      markReady: IO[Unit]
   ): Stream[IO, Unit] =
     def observe: IO[Unit] =
       consumer.assignment.flatMap { assigned =>
@@ -209,6 +282,9 @@ object RealtimeEventConsumer:
               if firstGap then
                 IO(metrics.foreach(_.realtimeKafkaOffsetGapDetected()))
               else IO.unit
+            _ <-
+              if assigned.nonEmpty && !gap then markReady
+              else consumerHealthy.set(false)
           yield ()
       }
     Stream.eval(observe).drain ++
@@ -666,7 +742,10 @@ object RealtimeEventConsumer:
       case RealtimeEventRejection.PayloadLimitExceeded        => "payload_limit"
       case RealtimeEventRejection.TimestampPrecision => "timestamp_precision"
 
-  private def cleanup(database: Database): IO[Unit] =
+  private def cleanup(
+      database: Database,
+      markReady: IO[Unit]
+  ): IO[Unit] =
     Ref.of[IO, Option[RealtimeTypedCleanupCursor]](None).flatMap {
       typedCursor =>
         def cleanAll: IO[Boolean] =
@@ -684,6 +763,7 @@ object RealtimeEventConsumer:
               cursor
             )
             _ <- typedCursor.set(typed.nextCursor)
+            _ <- markReady
           yield receipts.exists(_.workRemains) || typed.workRemains
 
         def loop: IO[Unit] =
@@ -696,34 +776,133 @@ object RealtimeEventConsumer:
         loop
     }
 
-  private def superviseWorker(
+  private[realtime] def superviseWorker(
       name: String,
-      worker: IO[Unit],
+      worker: IO[Unit] => IO[Unit],
       healthy: Ref[IO, Boolean],
-      logger: Logger[IO]
+      logger: Logger[IO],
+      metrics: Option[RuntimeMetrics],
+      retryPolicy: SupervisorRetryPolicy,
+      sleep: FiniteDuration => IO[Unit],
+      jitter: IO[Double]
   ): IO[Unit] =
-    def loop(delay: FiniteDuration, restartsRemaining: Int): IO[Unit] =
-      healthy.set(true) *> worker.attempt.flatMap {
-        case Left(error) =>
-          healthy.set(false) *>
-            (if restartsRemaining > 0 then
-               logger.error(
-                 s"Realtime $name failed (${error.getClass.getSimpleName}); " +
-                   s"restarting ($restartsRemaining attempts left)"
-               ) *> IO.sleep(delay) *>
-                 loop(
-                   (delay * 2).min(MaximumRestartDelay),
-                   restartsRemaining - 1
-                 )
+    Ref.of[IO, Int](0).flatMap { consecutiveFailures =>
+      val markReady =
+        consecutiveFailures.getAndSet(0).flatMap { failures =>
+          healthy.set(true) *>
+            (if failures <= 0 then IO.unit
              else
-               logger.error(
-                 s"Realtime $name stopped after repeated failures " +
-                   s"(${error.getClass.getSimpleName})"
-               ))
-        case Right(_) =>
-          healthy.set(false) *>
-            logger.error(
-              s"Realtime $name stopped unexpectedly"
-            )
+               IO(metrics.foreach(_.realtimeWorkerEvent(name, "recovered"))) *>
+                 logger.info(s"Realtime $name recovered and ready"))
+        }
+
+      def loop: IO[Unit] = IO.defer {
+        healthy.set(false) *> worker(markReady).attempt.flatMap {
+          case Left(error) =>
+            val failureClass = classifyWorkerFailure(error)
+            val isRecoverable = failureClass != WorkerFailureClass.Fatal
+            IO(
+              metrics.foreach(
+                _.realtimeWorkerEvent(
+                  name,
+                  if isRecoverable then "temporary_failure" else "fatal_failure"
+                )
+              )
+            ) *> healthy.set(false) *>
+              (if isRecoverable then
+                 consecutiveFailures
+                   .modify(current => (current + 1, current))
+                   .flatMap { failuresBeforeThisAttempt =>
+                     jitter
+                       .map(
+                         retryPolicy.delayAfter(failuresBeforeThisAttempt, _)
+                       )
+                       .flatMap { delay =>
+                         IO(
+                           metrics
+                             .foreach(_.realtimeWorkerEvent(name, "restart"))
+                         ) *>
+                           logger.warn(
+                             s"Realtime $name failed temporarily " +
+                               s"(${failureClass.toString}, ${error.getClass.getSimpleName}); " +
+                               s"retrying in ${delay.toMillis}ms"
+                           ) *> sleep(delay) *> loop
+                       }
+                   }
+               else
+                 logger.error(
+                   s"Realtime $name stopped on a permanent failure " +
+                     s"(${error.getClass.getSimpleName})"
+                 ))
+          case Right(_) =>
+            healthy.set(false) *>
+              logger.error(
+                s"Realtime $name stopped unexpectedly"
+              )
+        }
       }
-    loop(1.second, MaximumRestarts)
+      loop
+    }
+
+  private[realtime] def classifyWorkerFailure(
+      error: Throwable
+  ): WorkerFailureClass =
+    val visited = java.util.Collections.newSetFromMap(
+      new java.util.IdentityHashMap[Throwable, java.lang.Boolean]()
+    )
+
+    def loop(current: Throwable): WorkerFailureClass =
+      if current == null || !visited.add(current) then WorkerFailureClass.Fatal
+      else
+        current match
+          case _: RetriableException => WorkerFailureClass.KafkaDependency
+          case _: RealtimeReceiptCapacityExceeded =>
+            WorkerFailureClass.ReceiptCapacity
+          case _: AdvisoryLockCapacityExceeded =>
+            WorkerFailureClass.AdvisoryCapacity
+          case rejected: RealtimePersistenceRejected =>
+            rejected.kind match
+              case RealtimePersistenceRejectionKind.TripEvidenceUnavailable =>
+                WorkerFailureClass.RealtimeCapacity
+              case RealtimePersistenceRejectionKind.TypedStateCapacityExceeded =>
+                WorkerFailureClass.RealtimeCapacity
+              case _ => WorkerFailureClass.Fatal
+          case persistence: PersistenceError =>
+            persistence.kind match
+              case PersistenceFailureKind.ConnectionUnavailable |
+                  PersistenceFailureKind.Timeout |
+                  PersistenceFailureKind.TransactionConflict =>
+                WorkerFailureClass.DatabaseDependency
+              case PersistenceFailureKind.DatabaseFailure
+                  if persistence.sqlState.exists(
+                    Set("57P01", "57P02", "57P03").contains
+                  ) || hasTransientDatabaseCause(persistence.getCause) =>
+                WorkerFailureClass.DatabaseDependency
+              case _ => WorkerFailureClass.Fatal
+          case _: java.sql.SQLTransientException |
+              _: java.sql.SQLRecoverableException |
+              _: java.net.ConnectException |
+              _: java.net.SocketTimeoutException =>
+            WorkerFailureClass.DatabaseDependency
+          case _: java.util.concurrent.CancellationException |
+              _: InterruptedException =>
+            WorkerFailureClass.Fatal
+          case other => loop(other.getCause)
+
+    loop(error)
+
+  private def hasTransientDatabaseCause(error: Throwable): Boolean =
+    val visited = java.util.Collections.newSetFromMap(
+      new java.util.IdentityHashMap[Throwable, java.lang.Boolean]()
+    )
+
+    def loop(current: Throwable): Boolean =
+      if current == null || !visited.add(current) then false
+      else
+        current match
+          case _: java.sql.SQLTransientException |
+              _: java.sql.SQLRecoverableException =>
+            true
+          case other => loop(other.getCause)
+
+    loop(error)

@@ -14,6 +14,8 @@ import toolycity.persistence.{
   PersistenceTelemetry,
   TelemetryOutcome
 }
+import toolycity.persistence.{RealtimeBrokerPosition, RealtimeEventIdentity}
+import toolycity.realtime.{RealtimeEventV1, RealtimePublisherFixtures}
 
 class PostgresSuite extends CatsEffectSuite:
   override val munitIOTimeout = 90.seconds
@@ -51,7 +53,7 @@ class PostgresSuite extends CatsEffectSuite:
             _ <- executeAsAdmin(admin, "CREATE EXTENSION postgis")
             first <- IntegrationServices.migrate(fixture)
             second <- IntegrationServices.migrate(fixture)
-            _ = assertEquals((first, second), (26, 0))
+            _ = assertEquals((first, second), (28, 0))
             after <- database.ready
             _ = assertEquals(after, true)
             _ <- Database
@@ -94,7 +96,7 @@ class PostgresSuite extends CatsEffectSuite:
         )
         _ = assertEquals(throughV13, 13)
         afterV13 <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(afterV13, 13)
+        _ = assertEquals(afterV13, 15)
         ready <- Database.resource(fixture.database).use(_.ready)
         _ = assert(ready)
       yield ()
@@ -109,33 +111,170 @@ class PostgresSuite extends CatsEffectSuite:
         )
         _ = assertEquals(throughV25, 25)
         afterV25 <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(afterV25, 1)
+        _ = assertEquals(afterV25, 3)
         ready <- Database.resource(fixture.database).use(_.ready)
-        budget <- Database.resource(fixture.database).use(_.transaction { connection =>
-          Using.resource(
-            connection.prepareStatement(
-              """SELECT retained_vehicle_rows, retained_trip_update_rows,
+        budget <- Database
+          .resource(fixture.database)
+          .use(_.transaction { connection =>
+            Using.resource(
+              connection.prepareStatement(
+                """SELECT retained_vehicle_rows, retained_trip_update_rows,
                 |       retained_service_alert_rows,
                 |       retained_terminal_rejection_rows
                 |FROM toolycity.realtime_receipt_budget
                 |WHERE shard_id = 0""".stripMargin
-            )
-          ) { statement =>
-            val result = statement.executeQuery()
-            try
-              if !result.next() then
-                throw new IllegalStateException("receipt budget row is missing")
-              (
-                result.getInt(1),
-                result.getInt(2),
-                result.getInt(3),
-                result.getInt(4)
               )
-            finally result.close()
-          }
-        })
+            ) { statement =>
+              val result = statement.executeQuery()
+              try
+                if !result.next() then
+                  throw new IllegalStateException(
+                    "receipt budget row is missing"
+                  )
+                (
+                  result.getInt(1),
+                  result.getInt(2),
+                  result.getInt(3),
+                  result.getInt(4)
+                )
+              finally result.close()
+            }
+          })
         _ = assert(ready)
         _ = assertEquals(budget, (0, 0, 0, 0))
+      yield ()
+    }
+  }
+
+  test(
+    "TC-005 vehicle projection revisions migrate from zero without fake freshness"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val now = java.time.Instant
+        .now()
+        .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+        .minusSeconds(10L)
+      for
+        throughV22 <- IO.blocking(
+          migrateToVersion(fixture.database.target, fixture.migrator, "22")
+        )
+        _ = assertEquals(throughV22, 22)
+        _ <- IntegrationServices.restoreStorageMeasurementIdentity(fixture)
+        _ <- Database
+          .resource(fixture.database)
+          .use(
+            _.catalog
+              .registerProviderMetadata(RealtimePublisherFixtures.metadata)
+          )
+        _ <- seedTc005VehicleState(
+          fixture.database.target.dataSource(fixture.admin),
+          now
+        )
+        throughV26 <- IO.blocking(
+          migrateToVersion(fixture.database.target, fixture.migrator, "26")
+        )
+        _ = assertEquals(throughV26, 4)
+        preUpgradeRevisions <- Database
+          .resource(fixture.database)
+          .use(_.transaction { connection =>
+            scalarLong(
+              connection,
+              """SELECT count(*) FROM toolycity.realtime_latest_vehicle_state
+                |WHERE provider_id = 'publisher-fixture' AND projection_revision = 0""".stripMargin
+            )
+          })
+        _ = assertEquals(preUpgradeRevisions, 3L)
+        finalMigration <- IO.blocking(
+          migrateToVersion(fixture.database.target, fixture.migrator, "28")
+        )
+        _ = assertEquals(finalMigration, 2)
+        _ <- IntegrationServices.restoreStorageMeasurementIdentity(fixture)
+        _ <- Database.resource(fixture.database).use { database =>
+          for
+            migrated <- database.transaction { connection =>
+              Using.resource(
+                connection.prepareStatement(
+                  """SELECT vehicle_id, state.projection_revision,
+                    |       intent.projection_revision
+                    |FROM toolycity.realtime_latest_vehicle_state AS state
+                    |LEFT JOIN toolycity.realtime_projection_intent AS intent
+                    |  USING (provider_id, namespace_kind, namespace_value, vehicle_id)
+                    |WHERE state.provider_id = 'publisher-fixture'
+                    |ORDER BY state.vehicle_id""".stripMargin
+                )
+              ) { statement =>
+                Using.resource(statement.executeQuery()) { result =>
+                  val rows = Vector.newBuilder[(String, Long, Option[Long])]
+                  while result.next() do
+                    rows += ((
+                      result.getString(1),
+                      result.getLong(2),
+                      Option(result.getObject(3)).map(_ => result.getLong(3))
+                    ))
+                  rows.result()
+                }
+              }
+            }
+            ready <- database.ready
+            _ <- IO {
+              assert(ready)
+              assertEquals(
+                migrated,
+                Vector(
+                  ("legacy-fresh-position", 1L, Some(1L)),
+                  ("legacy-fresh-status", 1L, Some(1L)),
+                  ("legacy-stale", 0L, None)
+                )
+              )
+            }
+            updateAt = now.plusSeconds(2L)
+            updateSnapshot = RealtimePublisherFixtures.vehicleSnapshotAt(
+              updateAt,
+              updateAt.plusSeconds(1L),
+              vehicleValue = "legacy-fresh-position"
+            )
+            updateEvent = RealtimeEventV1
+              .fromSnapshot(updateSnapshot)
+              .fold(
+                rejection =>
+                  throw new IllegalArgumentException(
+                    s"invalid TC-005 update fixture: $rejection"
+                  ),
+                _.head
+              )
+            updateOutcome <- database.realtime.processVehicleEvent(
+              updateSnapshot,
+              RealtimeEventIdentity(
+                updateEvent.eventId,
+                updateEvent.logicalMeasurementId,
+                updateEvent.logicalEvidenceFingerprint,
+                RealtimeBrokerPosition(
+                  "toolycity.vehicle.observed.v1",
+                  0,
+                  0L,
+                  Some(updateAt.plusSeconds(1L))
+                )
+              )
+            )
+            nextRevision <- database.transaction { connection =>
+              scalarLong(
+                connection,
+                """SELECT projection_revision
+                  |FROM toolycity.realtime_latest_vehicle_state
+                  |WHERE provider_id = 'publisher-fixture'
+                  |  AND vehicle_id = 'legacy-fresh-position'""".stripMargin
+              )
+            }
+            _ <- IO {
+              assert(
+                updateOutcome.isInstanceOf[
+                  toolycity.persistence.RealtimeProcessingOutcome.Applied
+                ]
+              )
+              assertEquals(nextRevision, 2L)
+            }
+          yield ()
+        }
       yield ()
     }
   }
@@ -159,6 +298,144 @@ class PostgresSuite extends CatsEffectSuite:
       .validateOnMigrate(true)
     configuration.target(MigrationVersion.fromVersion(version))
     configuration.load().migrate().migrationsExecuted
+
+  private def seedTc005VehicleState(
+      admin: DataSource,
+      now: java.time.Instant
+  ): IO[Unit] =
+    IO.blocking {
+      Using.resource(admin.getConnection()) { connection =>
+        val scopeId = scalarLong(
+          connection,
+          """SELECT scope_id
+            |FROM toolycity.catalog_feed_identity_scope
+            |WHERE provider_id = 'publisher-fixture'
+            |  AND feed_id = 'publisher-vehicles'
+            |  AND namespace_kind = 'dataset'
+            |  AND namespace_value = 'publisher-dataset'""".stripMargin
+        )
+        val staleAt = now.minusSeconds(600L)
+        val vehicles = Vector(
+          ("legacy-fresh-position", now, Option.empty[java.time.Instant]),
+          ("legacy-fresh-status", staleAt, Some(now)),
+          ("legacy-stale", staleAt, Option.empty[java.time.Instant])
+        )
+
+        def ensurePartition(receivedAt: java.time.Instant): Unit =
+          Using.resource(
+            connection.prepareStatement(
+              "SELECT toolycity.ensure_realtime_vehicle_observation_partition(?)"
+            )
+          ) { statement =>
+            statement.setTimestamp(1, java.sql.Timestamp.from(receivedAt))
+            Using.resource(statement.executeQuery()) { result =>
+              assert(result.next() && result.getBoolean(1))
+            }
+          }
+
+        def insertIdentity(
+            vehicleId: String,
+            receivedAt: java.time.Instant
+        ): Unit =
+          Using.resource(
+            connection.prepareStatement(
+              """INSERT INTO toolycity.realtime_vehicle_identity
+                |  (provider_id, namespace_kind, namespace_value,
+                |   dataset_namespace_id, vehicle_id, first_received_at,
+                |   last_received_at)
+                |VALUES ('publisher-fixture', 'dataset', 'publisher-dataset',
+                |        'publisher-dataset', ?, ?, ?)""".stripMargin
+            )
+          ) { statement =>
+            statement.setString(1, vehicleId)
+            statement.setTimestamp(2, java.sql.Timestamp.from(receivedAt))
+            statement.setTimestamp(3, java.sql.Timestamp.from(now))
+            statement.executeUpdate()
+          }
+
+        def insertObservation(
+            vehicleId: String,
+            receivedAt: java.time.Instant,
+            observationId: java.util.UUID
+        ): Unit =
+          ensurePartition(receivedAt)
+          Using.resource(
+            connection.prepareStatement(
+              """INSERT INTO toolycity.realtime_vehicle_observations
+                |  (received_at, observation_id, provider_id, dataset_id,
+                |   feed_id, feed_scope_id, scope_namespace_kind,
+                |   scope_namespace_value, capability, admission_purpose,
+                |   snapshot_mode, snapshot_completeness, snapshot_received_at,
+                |   source_identity_evidence, observed_at, freshness_relation,
+                |   freshness_delta_microseconds, payload_kind, position,
+                |   position_evidence, vehicle_namespace_kind,
+                |   vehicle_namespace_value, vehicle_id)
+                |VALUES (?, ?, 'publisher-fixture', 'publisher-dataset',
+                |        'publisher-vehicles', ?, 'dataset', 'publisher-dataset',
+                |        'vehicle_positions', 'production', 'full', 'complete',
+                |        ?, 'no_stable_id', ?, 'at_or_before_receipt', 0,
+                |        'positioned', ST_SetSRID(ST_MakePoint(21.01, 52.25), 4326),
+                |        'observed', 'dataset', 'publisher-dataset', ?)""".stripMargin
+            )
+          ) { statement =>
+            statement.setTimestamp(1, java.sql.Timestamp.from(receivedAt))
+            statement.setObject(2, observationId)
+            statement.setLong(3, scopeId)
+            statement.setTimestamp(4, java.sql.Timestamp.from(receivedAt))
+            statement.setTimestamp(5, java.sql.Timestamp.from(receivedAt))
+            statement.setString(6, vehicleId)
+            statement.executeUpdate()
+          }
+
+        vehicles.foreach { case (vehicleId, positionAt, statusAt) =>
+          val positionObservationId = java.util.UUID.randomUUID()
+          val statusObservationId =
+            statusAt.map(_ => java.util.UUID.randomUUID())
+          insertIdentity(vehicleId, positionAt)
+          insertObservation(vehicleId, positionAt, positionObservationId)
+          statusAt.zip(statusObservationId).foreach { case (receivedAt, id) =>
+            insertObservation(vehicleId, receivedAt, id)
+          }
+          Using.resource(
+            connection.prepareStatement(
+              """INSERT INTO toolycity.realtime_latest_vehicle_state
+                |  (provider_id, namespace_kind, namespace_value, vehicle_id,
+                |   position, position_observed_at, position_evidence,
+                |   position_received_at, position_observation_id,
+                |   position_dataset_id, status_observed_at, status_received_at,
+                |   status_observation_id)
+                |VALUES ('publisher-fixture', 'dataset', 'publisher-dataset', ?,
+                |        ST_SetSRID(ST_MakePoint(21.01, 52.25), 4326), ?,
+                |        'observed', ?, ?, 'publisher-dataset', ?, ?, ?)""".stripMargin
+            )
+          ) { statement =>
+            statement.setString(1, vehicleId)
+            statement.setTimestamp(2, java.sql.Timestamp.from(positionAt))
+            statement.setTimestamp(3, java.sql.Timestamp.from(positionAt))
+            statement.setObject(4, positionObservationId)
+            statusAt match
+              case Some(receivedAt) =>
+                statement.setTimestamp(5, java.sql.Timestamp.from(receivedAt))
+                statement.setTimestamp(6, java.sql.Timestamp.from(receivedAt))
+                statement.setObject(7, statusObservationId.get)
+              case None =>
+                statement.setNull(5, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
+                statement.setNull(6, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
+                statement.setNull(7, java.sql.Types.OTHER)
+            statement.executeUpdate()
+          }
+        }
+      }
+    }
+
+  private def scalarLong(connection: Connection, sql: String): Long =
+    Using.resource(connection.prepareStatement(sql)) { statement =>
+      Using.resource(statement.executeQuery()) { result =>
+        if !result.next() then
+          throw new IllegalStateException("scalar query returned no row")
+        result.getLong(1)
+      }
+    }
 
   private def transactionFixture(admin: DataSource): Resource[IO, Unit] =
     def sql(command: String): IO[Unit] =

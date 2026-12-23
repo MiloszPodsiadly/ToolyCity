@@ -46,6 +46,12 @@ object RealtimePublisherFixtures:
       kind: FeedKind,
       capability: TransitCapability
   ): FeedDescriptor =
+    val updateSemantics = capability match
+      case TransitCapability.TripUpdates | TransitCapability.ServiceAlerts =>
+        FeedUpdateSemantics.FullAndDelta(DeltaRemovalSupport.Unknown)
+      case TransitCapability.VehiclePositions => FeedUpdateSemantics.FullOnly
+      case other                              =>
+        throw new IllegalArgumentException(s"unsupported $other")
     val declaration = right(
       CapabilityDeclaration.from(
         capability,
@@ -61,7 +67,7 @@ object RealtimePublisherFixtures:
         SourceFormat.GtfsRealtime,
         Vector(identityScope),
         Vector(declaration),
-        FeedUpdateSemantics.FullOnly
+        updateSemantics
       )
     )
 
@@ -263,7 +269,9 @@ object RealtimePublisherFixtures:
 
   def tripSnapshotAt(
       snapshotPublishedAt: Instant,
-      snapshotReceivedAt: Instant
+      snapshotReceivedAt: Instant,
+      entityValue: String = "trip-entity-001",
+      updateMode: SnapshotUpdateMode = SnapshotUpdateMode.Full
   ): FeedSnapshot[TripUpdate] =
     val currentScope = scope(TransitCapability.TripUpdates)
     val sourceReference = right(
@@ -306,11 +314,11 @@ object RealtimePublisherFixtures:
       )
     )
     val record = right(
-      FeedRecord.from(Some(feedEntity(currentScope, "trip-entity-001")), update)
+      FeedRecord.from(Some(feedEntity(currentScope, entityValue)), update)
     )
     val result = right(
       FeedSnapshotResult.records(
-        SnapshotUpdateMode.Full,
+        updateMode,
         SnapshotCompleteness.Complete,
         Vector(record)
       )
@@ -380,7 +388,9 @@ object RealtimePublisherFixtures:
 
   def alertSnapshotAt(
       snapshotPublishedAt: Instant,
-      snapshotReceivedAt: Instant
+      snapshotReceivedAt: Instant,
+      entityValue: String = "alert-entity-001",
+      updateMode: SnapshotUpdateMode = SnapshotUpdateMode.Full
   ): FeedSnapshot[ServiceAlert] =
     val currentScope = scope(TransitCapability.ServiceAlerts)
     val alert = right(
@@ -409,11 +419,11 @@ object RealtimePublisherFixtures:
       )
     )
     val record = right(
-      FeedRecord.from(Some(feedEntity(currentScope, "alert-entity-001")), alert)
+      FeedRecord.from(Some(feedEntity(currentScope, entityValue)), alert)
     )
     val result = right(
       FeedSnapshotResult.records(
-        SnapshotUpdateMode.Full,
+        updateMode,
         SnapshotCompleteness.Complete,
         Vector(record)
       )
