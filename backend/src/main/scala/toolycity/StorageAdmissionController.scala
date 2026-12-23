@@ -23,6 +23,20 @@ private final case class StorageRealtimeSharedPool(
     lane: Option[String]
 )
 
+private final case class StorageRealtimePoolCreation(
+    replaceReservationId: Option[UUID],
+    rows: Long,
+    bytes: Long,
+    now: FiniteDuration,
+    lane: Option[String],
+    releaseReplaced: Boolean = true
+)
+
+private enum StorageRealtimePoolDecision:
+  case Acquired(reservation: RealtimeStorageReservation)
+  case Wait(changed: Deferred[IO, Unit])
+  case Create(request: StorageRealtimePoolCreation)
+
 private final case class StorageKafkaAdmissionFlight(
     maximumRetainedBytes: Long,
     result: Deferred[IO, Either[Throwable, Unit]]
@@ -34,6 +48,7 @@ final class StorageAdmissionController private (
     measurementPath: Path,
     telemetry: StorageAdmissionTelemetry,
     sharedPoolMutex: Mutex[IO],
+    sharedPoolCreationMutex: Mutex[IO],
     sharedPools: Ref[IO, Vector[StorageRealtimeSharedPool]],
     kafkaAdmissionMutex: Mutex[IO],
     kafkaAdmissionFlight: Ref[IO, Option[StorageKafkaAdmissionFlight]]
@@ -44,8 +59,8 @@ final class StorageAdmissionController private (
   private val realtimeMaxRows = 1000L
   private val realtimeMaxBytes = 5_000_000L
   private val sharedPoolCount = 15
-  private val sharedPoolRows = 120L
-  private val sharedPoolBytes = 300_000L
+  private val sharedPoolRows = realtimeMaxRows
+  private val sharedPoolBytes = realtimeMaxBytes
   private val sharedPoolRenewalInterval = 20.minutes
   private val reservationLease = "45 minutes"
   private val terminalRetention = "1 day"
@@ -172,7 +187,7 @@ final class StorageAdmissionController private (
       bytes: Long,
       lane: Option[String]
   ): IO[RealtimeStorageReservation] =
-    def loop: IO[RealtimeStorageReservation] =
+    def inspect: IO[StorageRealtimePoolDecision] =
       withTimedMutex(sharedPoolMutex, "storage_shared_pool_mutex_wait") {
         IO.monotonic.flatMap { now =>
           sharedPools.get.flatMap { pools =>
@@ -182,79 +197,63 @@ final class StorageAdmissionController private (
               pool.remainingRows >= rows && pool.remainingBytes >= bytes
             )
             val idleEligible = eligible.filter(_.activeLeases == 0)
+            def create(replaceIndex: Option[Int]) =
+              StorageRealtimePoolDecision.Create(
+                StorageRealtimePoolCreation(
+                  replaceIndex.map(index =>
+                    pools(index).reservation.reservationId
+                  ),
+                  rows,
+                  bytes,
+                  now,
+                  lane
+                )
+              )
             if lane.nonEmpty && eligible.nonEmpty then
               val pool = eligible.minBy(_.activeLeases)
-              allocateFromSharedPool(
-                pools,
-                pools.indexOf(pool),
-                rows,
-                bytes,
-                now
-              )
+              allocateFromSharedPool(pools, pools.indexOf(pool), rows, bytes, now)
             else if lane.nonEmpty && lanePools.nonEmpty then
               val index = pools.indexOf(lanePools.head)
-              if lanePools.head.activeLeases == 0 then
-                createSharedPool(
-                  pools,
-                  Some(index),
-                  rows,
-                  bytes,
-                  now,
-                  lane
-                )
-              else IO.pure(Left(lanePools.head.changed))
+              if lanePools.head.activeLeases == 0 then IO.pure(create(Some(index)))
+              else IO.pure(StorageRealtimePoolDecision.Wait(lanePools.head.changed))
             else if lane.nonEmpty && pools.size < sharedPoolCount then
-              createSharedPool(pools, None, rows, bytes, now, lane)
+              IO.pure(create(None))
             else if lane.nonEmpty then
               val idleIndex = pools.indexWhere(_.activeLeases == 0)
-              if idleIndex >= 0 then
-                createSharedPool(
-                  pools,
-                  Some(idleIndex),
-                  rows,
-                  bytes,
-                  now,
-                  lane
-                )
-              else IO.pure(Left(pools.minBy(_.activeLeases).changed))
+              if idleIndex >= 0 then IO.pure(create(Some(idleIndex)))
+              else IO.pure(StorageRealtimePoolDecision.Wait(pools.minBy(_.activeLeases).changed))
             else if idleEligible.nonEmpty then
-              allocateFromSharedPool(
-                pools,
-                pools.indexOf(idleEligible.head),
-                rows,
-                bytes,
-                now
-              )
-            else if pools.size < sharedPoolCount then
-              createSharedPool(pools, None, rows, bytes, now, lane)
+              allocateFromSharedPool(pools, pools.indexOf(idleEligible.head), rows, bytes, now)
+            else if pools.size < sharedPoolCount then IO.pure(create(None))
             else if eligible.nonEmpty then
               val pool = eligible.minBy(_.activeLeases)
-              allocateFromSharedPool(
-                pools,
-                pools.indexOf(pool),
-                rows,
-                bytes,
-                now
-              )
+              allocateFromSharedPool(pools, pools.indexOf(pool), rows, bytes, now)
             else
               val idleIndex = pools.indexWhere(_.activeLeases == 0)
-              if idleIndex >= 0 then
-                createSharedPool(
-                  pools,
-                  Some(idleIndex),
-                  rows,
-                  bytes,
-                  now,
-                  lane
-                )
-              else IO.pure(Left(pools.minBy(_.activeLeases).changed))
+              if idleIndex >= 0 then IO.pure(create(Some(idleIndex)))
+              else IO.pure(StorageRealtimePoolDecision.Wait(pools.minBy(_.activeLeases).changed))
           }
         }
       }
-        .flatMap {
-          case Right(reservation) => IO.pure(reservation)
-          case Left(changed)      => changed.get *> loop
-        }
+
+    def loop: IO[RealtimeStorageReservation] =
+      inspect.flatMap {
+        case StorageRealtimePoolDecision.Acquired(reservation) => IO.pure(reservation)
+        case StorageRealtimePoolDecision.Wait(changed) => changed.get *> loop
+        case StorageRealtimePoolDecision.Create(_) =>
+          sharedPoolCreationMutex.lock.use { _ =>
+            inspect.flatMap {
+              case StorageRealtimePoolDecision.Create(request) => createSharedPool(request)
+              case StorageRealtimePoolDecision.Acquired(reservation) =>
+                IO.pure(Right(Some(reservation)))
+              case StorageRealtimePoolDecision.Wait(changed) => IO.pure(Left(changed))
+            }
+          }.flatMap {
+            case Left(changed) => changed.get *> loop
+            case Right(Some(reservation)) => IO.pure(reservation)
+            case Right(None) => loop
+          }
+      }
     loop
 
   private def allocateFromSharedPool(
@@ -263,7 +262,7 @@ final class StorageAdmissionController private (
       rows: Long,
       bytes: Long,
       now: FiniteDuration
-  ): IO[Either[Deferred[IO, Unit], RealtimeStorageReservation]] =
+  ): IO[StorageRealtimePoolDecision] =
     val pool = pools(index)
     val renewed = now - pool.renewedAt >= sharedPoolRenewalInterval
     val refreshed =
@@ -287,70 +286,108 @@ final class StorageAdmissionController private (
           )
           sharedPools.update(_.updated(index, allocated)) *>
             IO.pure(
-              Right(
+              StorageRealtimePoolDecision.Acquired(
                 new PooledReservation(current.reservation, rows, bytes)
               )
             )
         }
       case None =>
-        createSharedPool(
-          pools,
-          Some(index),
-          rows,
-          bytes,
-          now,
-          pool.lane,
-          releaseReplaced = false
+        IO.pure(
+          StorageRealtimePoolDecision.Create(
+            StorageRealtimePoolCreation(
+              Some(pool.reservation.reservationId),
+              rows,
+              bytes,
+              now,
+              pool.lane,
+              releaseReplaced = false
+            )
+          )
         )
     }
 
   private def createSharedPool(
-      pools: Vector[StorageRealtimeSharedPool],
-      replaceIndex: Option[Int],
-      rows: Long,
-      bytes: Long,
-      now: FiniteDuration,
-      lane: Option[String],
-      releaseReplaced: Boolean = true
-  ): IO[Either[Deferred[IO, Unit], RealtimeStorageReservation]] =
+      request: StorageRealtimePoolCreation
+  ): IO[Either[Deferred[IO, Unit], Option[RealtimeStorageReservation]]] =
     measuredAdmissionStage("storage_shared_pool_replenishment") {
-      val retained = replaceIndex.fold(pools) { index =>
-        pools.patch(index, Nil, 1)
-      }
       IO.uncancelable { _ =>
-        sharedPools.set(retained) *>
-          replaceIndex
-            .filter(_ => releaseReplaced)
-            .fold(IO.unit)(index =>
-              pools(index).reservation.release.onError { case _ =>
-                sharedPools.set(pools)
-              }
-            ) *>
-          IO(UUID.randomUUID()).flatMap { reservationId =>
-            reserveDurably(
-              reservationId,
-              "realtime_history",
-              reservationId.toString,
-              StorageGrowthKind.RealtimeHistory,
-              sharedPoolRows,
-              sharedPoolBytes,
-              realtimeMaxRows,
-              realtimeMaxBytes
-            ).flatMap { durable =>
-              Deferred[IO, Unit].flatMap { changed =>
-                val pool = StorageRealtimeSharedPool(
-                  durable,
-                  sharedPoolRows - rows,
-                  sharedPoolBytes - bytes,
-                  1,
-                  changed,
-                  now,
-                  lane
-                )
-                sharedPools.update(_ :+ pool) *>
-                  IO.pure(Right(new PooledReservation(durable, rows, bytes)))
+        val claim: IO[
+          Either[
+            Deferred[IO, Unit],
+            Option[Option[StorageRealtimeSharedPool]]
+          ]
+        ] = withTimedMutex(sharedPoolMutex, "storage_shared_pool_mutex_wait") {
+          sharedPools.get.flatMap { pools =>
+            request.replaceReservationId match
+              case Some(reservationId) =>
+                pools.indexWhere(_.reservation.reservationId == reservationId) match
+                  case -1 => IO.pure(Right(None))
+                  case index if pools(index).activeLeases > 0 =>
+                    IO.pure(Left(pools(index).changed))
+                  case index =>
+                    val replaced = pools(index)
+                    sharedPools.set(pools.patch(index, Nil, 1)).as(
+                      Right(Some(Some(replaced)))
+                    )
+              case None if pools.size < sharedPoolCount =>
+                IO.pure(Right(Some(None)))
+              case None => IO.pure(Right(None))
+          }
+        }
+        claim.flatMap {
+          case Left(changed) => IO.pure(Left(changed))
+          case Right(None) => IO.pure(Right(None))
+          case Right(Some(replaced)) =>
+            val restoreReplaced = replaced.traverse_ { previous =>
+              withTimedMutex(sharedPoolMutex, "storage_shared_pool_mutex_wait") {
+                sharedPools.update { current =>
+                  if current.exists(_.reservation.reservationId == previous.reservation.reservationId)
+                  then current
+                  else current :+ previous
+                }
               }
             }
+            replaced
+              .filter(_ => request.releaseReplaced)
+              .traverse_(_.reservation.release)
+              .onError { case _ => restoreReplaced } *>
+              IO(UUID.randomUUID()).flatMap { reservationId =>
+                reserveDurably(
+                  reservationId,
+                  "realtime_history",
+                  reservationId.toString,
+                  StorageGrowthKind.RealtimeHistory,
+                  sharedPoolRows,
+                  sharedPoolBytes,
+                  realtimeMaxRows,
+                  realtimeMaxBytes
+                ).flatMap { durable =>
+                  Deferred[IO, Unit].flatMap { changed =>
+                    val pool = StorageRealtimeSharedPool(
+                      durable,
+                      sharedPoolRows - request.rows,
+                      sharedPoolBytes - request.bytes,
+                      1,
+                      changed,
+                      request.now,
+                      request.lane
+                    )
+                    withTimedMutex(sharedPoolMutex, "storage_shared_pool_mutex_wait") {
+                      sharedPools.update(_ :+ pool)
+                    } *> IO.pure(
+                      Right(
+                        Some(
+                          new PooledReservation(
+                            durable,
+                            request.rows,
+                            request.bytes
+                          )
+                        )
+                      )
+                    )
+                  }
+                }
+              }
           }
       }
     }
@@ -1443,6 +1480,7 @@ object StorageAdmissionController:
     Resource.make {
       for
         mutex <- Mutex[IO]
+        creationMutex <- Mutex[IO]
         pools <- Ref.of[IO, Vector[StorageRealtimeSharedPool]](Vector.empty)
         kafkaMutex <- Mutex[IO]
         kafkaFlight <- Ref.of[IO, Option[StorageKafkaAdmissionFlight]](None)
@@ -1452,6 +1490,7 @@ object StorageAdmissionController:
         Paths.get(measurementPath),
         telemetry,
         mutex,
+        creationMutex,
         pools,
         kafkaMutex,
         kafkaFlight

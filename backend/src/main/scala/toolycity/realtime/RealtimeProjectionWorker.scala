@@ -22,7 +22,7 @@ final class RealtimeProjectionWorker private (
 object RealtimeProjectionWorker:
   private val BatchSize = 64
   private val MaximumRedisWritesInFlight = 8
-  private val IdleDelay = 250.millis
+  private val IdleDelay = 50.millis
   private val RetryDelay = 1.second
   private val BacklogMetricsInterval = 2.seconds
   private val MaximumPayloadBytes = 80 * 1024

@@ -441,7 +441,7 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
                 )
                 _ = assertEquals(ids.distinct.size, 15)
                 _ = assertEquals(activePools, 15L)
-                _ = assertEquals(reservedBytes, 15L * 300_000L)
+                _ = assertEquals(reservedBytes, 15L * 5_000_000L)
                 _ = assertEquals(reused.values.max, 9)
                 reservation = reservations.head
                 _ <- db.transaction(connection =>
@@ -460,7 +460,7 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
                   db,
                   reservation.reservationId
                 )
-                _ = assertEquals(retained, 300_000L)
+                _ = assertEquals(retained, 5_000_000L)
                 _ = assertEquals(consumed, 1000L)
               yield reservation.reservationId
             }
@@ -480,6 +480,76 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
       yield ()
     }
   }
+
+  test("shared pool replenishment does not block unrelated pool leases") {
+    IntegrationServices.postgres.use { fixture =>
+      for
+        metrics <- IntegrationServices.runtimeMetrics
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database, metrics, metrics).use { db =>
+          val replenishingLane = "toolycity.vehicle.observed.v1:0"
+          val availableLane = "toolycity.vehicle.observed.v1:1"
+          def lease(
+              lane: String,
+              rows: Long = 8L,
+              bytes: Long = 32768L
+          ): IO[Unit] =
+            db.storageAdmission
+              .reservePooled(rows, bytes, lane)
+              .use(_ => IO.unit)
+          val budgetLocked = new CountDownLatch(1)
+          val releaseBudget = new CountDownLatch(1)
+          val holder = db.transaction { connection =>
+            lockBudget(connection)
+            budgetLocked.countDown()
+            awaitLatch(releaseBudget, "budget lock release")
+          }
+
+          val exercise = for
+            _ <- lease(replenishingLane, 1000L, 5_000_000L)
+            _ <- lease(availableLane)
+            holderFiber <- holder.start
+            _ <- awaitLatchIO(budgetLocked, "budget lock acquisition")
+            replenishing <- lease(replenishingLane).start
+            _ <- awaitBlockedReservationCreation(db)
+            available <- lease(availableLane).attempt.timeoutTo(
+              1.second,
+              IO.pure(
+                Left(
+                  new java.util.concurrent.TimeoutException(
+                    "lease waited behind pool creation"
+                  )
+                )
+              )
+            )
+            _ = assert(available.isRight, "unrelated pool lease waited for Postgres")
+            _ <- IO.blocking(releaseBudget.countDown())
+            _ <- replenishing.joinWithNever
+            _ <- holderFiber.joinWithNever
+          yield ()
+          exercise.guarantee(IO.blocking(releaseBudget.countDown()))
+        }
+      yield ()
+    }
+  }
+
+  private def awaitBlockedReservationCreation(db: Database): IO[Unit] =
+    def loop(remaining: Int): IO[Unit] =
+      scalarLong(
+        db,
+        """SELECT count(*) FROM pg_stat_activity
+          |WHERE wait_event_type = 'Lock'
+          |  AND query LIKE '%storage_budget_state%'
+          |  AND pid <> pg_backend_pid()""".stripMargin
+      ).flatMap { blocked =>
+        if blocked > 0L then IO.unit
+        else if remaining <= 0 then
+          IO.raiseError(
+            new AssertionError("pool reservation never waited on the budget lock")
+          )
+        else IO.sleep(10.millis) *> loop(remaining - 1)
+      }
+    loop(500)
 
   private def insertTerminalReservations(db: Database, count: Int): IO[Long] =
     db.transaction { connection =>
