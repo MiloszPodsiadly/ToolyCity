@@ -31,6 +31,7 @@ import toolycity.provider.{
 object IntegrationServices:
   enum StorageEvidenceGap:
     case PartialPhysicalWithoutIdentity
+    case PartialPhysicalWithoutIdentityChangedComposite
     case UnavailableFilesystem
     case PartialFilesystem
     case MissingPostgresAllocation
@@ -231,6 +232,13 @@ object IntegrationServices:
     val changed = gap match
       case StorageEvidenceGap.PartialPhysicalWithoutIdentity =>
         Json.fromJsonObject(partialPhysical(fields))
+      case StorageEvidenceGap.PartialPhysicalWithoutIdentityChangedComposite =>
+        Json.fromJsonObject(
+          partialPhysical(fields).add(
+            "storage_identity",
+            Json.fromString("f" * 64)
+          )
+        )
       case StorageEvidenceGap.UnavailableFilesystem =>
         val unavailable = nested("available_space")
           .add("status", Json.fromString("unavailable"))

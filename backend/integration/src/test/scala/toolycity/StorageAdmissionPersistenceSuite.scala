@@ -121,6 +121,8 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
             gaps = Vector(
               IntegrationServices.StorageEvidenceGap.PartialPhysicalWithoutIdentity ->
                 StorageAdmissionFailureKind.MeasurementIncomplete,
+              IntegrationServices.StorageEvidenceGap.PartialPhysicalWithoutIdentityChangedComposite ->
+                StorageAdmissionFailureKind.MeasurementIncomplete,
               IntegrationServices.StorageEvidenceGap.UnavailableFilesystem ->
                 StorageAdmissionFailureKind.MeasurementUnavailable,
               IntegrationServices.StorageEvidenceGap.PartialFilesystem ->

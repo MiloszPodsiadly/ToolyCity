@@ -106,17 +106,22 @@ final class StorageAdmissionController private (
   private[toolycity] def markSharedPoolRenewalDueForTest(
       lane: String
   ): IO[Unit] =
-    withTimedMutex(sharedPoolMutex, "storage_shared_pool_mutex_wait") {
-      sharedPools.get.flatMap { pools =>
-        pools.indexWhere(_.lane.contains(lane)) match
-          case -1 =>
-            IO.raiseError(
-              new IllegalStateException("test shared storage pool is missing")
-            )
-          case index =>
-            sharedPools.update(
-              _.updated(index, pools(index).copy(renewedAt = 0.nanos))
-            )
+    IO.monotonic.flatMap { now =>
+      val dueAt = now - sharedPoolRenewalInterval - 1.second
+      withTimedMutex(sharedPoolMutex, "storage_shared_pool_mutex_wait") {
+        sharedPools.get.flatMap { pools =>
+          pools.indexWhere(_.lane.contains(lane)) match
+            case -1 =>
+              IO.raiseError(
+                new IllegalStateException(
+                  "test shared storage pool is missing"
+                )
+              )
+            case index =>
+              sharedPools.update(
+                _.updated(index, pools(index).copy(renewedAt = dueAt))
+              )
+        }
       }
     }
 
@@ -1118,8 +1123,12 @@ final class StorageAdmissionController private (
         "storage measurement is older than the accepted sample",
         StorageAdmissionFailureKind.MeasurementStale
       )
-    if current._2.exists(_ != measurement.projectName) ||
-      current._4.exists(existing =>
+    if current._2.exists(_ != measurement.projectName) then
+      throw rejected(
+        "storage measurement belongs to a different storage incarnation"
+      )
+
+    if current._4.exists(existing =>
         measurement.databaseIncarnationId.exists(_ != existing)
       ) ||
       current._5.exists(existing =>
@@ -1129,6 +1138,21 @@ final class StorageAdmissionController private (
       throw rejected(
         "storage measurement belongs to a different storage incarnation"
       )
+
+    val evidence = validatedStorageEvidence(measurement)
+    val databaseIncarnation = evidence.databaseIncarnationId
+    val persistentInventory = evidence.persistentInventoryIdentity
+    val covered = evidence.coveredGrowthWatermark
+
+    // The collector's composite hash includes "unavailable" placeholders when
+    // it cannot read either identity. Compare that hash only after validating
+    // complete evidence, while still rejecting any separately verified direct
+    // database or inventory identity conflict above.
+    if current._5.nonEmpty && current._3.exists(
+        _ != measurement.storageIdentity
+      )
+    then throw rejected("storage measurement identity is inconsistent")
+
     // V12 gives existing databases a new incarnation id but cannot reconstruct
     // their previous Compose mount inventory. Bind it only from an explicitly
     // marked complete snapshot for this same project and database.
@@ -1137,15 +1161,6 @@ final class StorageAdmissionController private (
       throw rejected(
         "legacy storage identity requires explicit reconciliation"
       )
-    if current._5.nonEmpty && current._3.exists(
-        _ != measurement.storageIdentity
-      )
-    then throw rejected("storage measurement identity is inconsistent")
-
-    val evidence = validatedStorageEvidence(measurement)
-    val databaseIncarnation = evidence.databaseIncarnationId
-    val persistentInventory = evidence.persistentInventoryIdentity
-    val covered = evidence.coveredGrowthWatermark
     if covered < current._10 then
       throw rejected(
         "storage measurement growth coverage is stale",

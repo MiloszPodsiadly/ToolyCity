@@ -4421,7 +4421,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
               }
               _ <- IntegrationServices.writeRecoverableStorageEvidenceGap(
                 fixture.storageMeasurementPath,
-                IntegrationServices.StorageEvidenceGap.PartialPhysicalWithoutIdentity
+                IntegrationServices.StorageEvidenceGap.PartialPhysicalWithoutIdentityChangedComposite
               )
               _ <- RealtimeEventConsumer
                 .resourceWithRetry(

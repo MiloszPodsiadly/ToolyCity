@@ -57,6 +57,88 @@ class StorageMeasurementTests(unittest.TestCase):
         self.assertEqual(invalid["completeness"], "invalid")
         self.assertIsNone(invalid["observed_allocated_bytes"])
 
+    def test_missing_storage_identity_inputs_emit_recoverable_collector_payloads(self):
+        expected = ("postgres_volume", "backend_logs")
+        database_identity = "00000000-0000-4000-8000-000000000001"
+        inventory_identity = "a" * 64
+        complete_identity = storage_usage.docker_storage_identity(
+            "custom-project",
+            ["project_data"],
+            expected,
+            database_identity,
+            inventory_identity,
+        )
+
+        for missing in ("database", "inventory", "both"):
+            with self.subTest(missing=missing):
+                database = None if missing in {"database", "both"} else database_identity
+                inventory = None if missing in {"inventory", "both"} else inventory_identity
+                composite = storage_usage.docker_storage_identity(
+                    "custom-project",
+                    ["project_data"],
+                    expected,
+                    database or "unavailable",
+                    inventory or "unavailable",
+                )
+                payload = storage_usage.measurement(
+                    {name: (lambda: 10) for name in expected},
+                    expected,
+                    "custom-project",
+                    composite,
+                    ["storage identity input is temporarily unavailable"],
+                    database_incarnation_id=database,
+                    persistent_inventory=inventory,
+                )
+
+                self.assertEqual(payload["completeness"], "partial")
+                self.assertEqual(payload["coverage"]["status"], "partial")
+                self.assertEqual(payload["coverage"]["inventory_status"], "partial")
+                self.assertEqual(
+                    payload["unavailable_sources"]["compose_inventory"],
+                    "persistent mount inventory is incomplete",
+                )
+                self.assertNotIn("compose_inventory", payload["invalid_sources"])
+                self.assertNotEqual(payload["storage_identity"], complete_identity)
+                self.assertNotIn("covered_growth_watermark", payload)
+
+    def test_inventory_unavailable_and_verified_change_are_exclusive(self):
+        expected = ("postgres_volume",)
+        payload = storage_usage.measurement(
+            {expected[0]: lambda: 10},
+            expected,
+            "custom-project",
+            "0" * 64,
+            [],
+            database_incarnation_id="00000000-0000-4000-8000-000000000001",
+            persistent_inventory="1" * 64,
+            covered_growth_watermark=25,
+        )
+        storage_usage.mark_inventory_unavailable(payload, "inventory query timed out")
+        self.assertIn("compose_inventory", payload["unavailable_sources"])
+        self.assertNotIn("compose_inventory", payload["invalid_sources"])
+        self.assertEqual(payload["completeness"], "partial")
+        self.assertEqual(payload["coverage"]["status"], "partial")
+        self.assertNotIn("covered_growth_watermark", payload)
+
+        storage_usage.mark_inventory_changed(payload, "inventory changed during scan")
+        self.assertNotIn("compose_inventory", payload["unavailable_sources"])
+        self.assertIn("compose_inventory", payload["invalid_sources"])
+        self.assertEqual(payload["completeness"], "invalid")
+        self.assertEqual(payload["coverage"]["status"], "invalid")
+
+        conflicting = storage_usage.measurement(
+            {
+                "postgres_volume": lambda: 10,
+                "unexpected_source": lambda: 5,
+            },
+            expected,
+            "custom-project",
+            "0" * 64,
+            ["inventory query timed out"],
+        )
+        self.assertIn("compose_inventory", conflicting["invalid_sources"])
+        self.assertNotIn("compose_inventory", conflicting["unavailable_sources"])
+
     def test_explicit_identity_reconciliation_requires_complete_evidence(self):
         expected = ("postgres_volume",)
         common = dict(

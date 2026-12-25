@@ -893,8 +893,9 @@ def measurement(
         set(measured) | set(unavailable) | set(invalid)
     ) - expected - {"compose_inventory"}
     if unexpected:
+        unavailable.pop("compose_inventory", None)
         invalid["compose_inventory"] = "measurement sources do not match the project inventory"
-    if inventory_issues:
+    if inventory_issues and "compose_inventory" not in invalid:
         unavailable["compose_inventory"] = "persistent mount inventory is incomplete"
 
     total = sum(measured.values()) if measured else None
@@ -1254,6 +1255,31 @@ def publish_snapshot(path, result):
 
 
 def mark_inventory_changed(result, reason):
+    mark_inventory_invalid(result, reason)
+
+
+def mark_inventory_unavailable(result, reason):
+    invalid = result.setdefault("invalid_sources", {})
+    unavailable = result.setdefault("unavailable_sources", {})
+    if "compose_inventory" in invalid:
+        unavailable.pop("compose_inventory", None)
+    else:
+        unavailable["compose_inventory"] = reason
+    result["coverage"]["inventory_status"] = "partial"
+    if invalid:
+        result["completeness"] = "invalid"
+    else:
+        result["completeness"] = (
+            "partial" if result["allocated_bytes"] else "unavailable"
+        )
+    result["coverage"]["status"] = result["completeness"]
+    result.pop("covered_growth_watermark", None)
+    result["legacy_identity_reconciliation"] = False
+
+
+def mark_inventory_invalid(result, reason):
+    unavailable = result.setdefault("unavailable_sources", {})
+    unavailable.pop("compose_inventory", None)
     result["invalid_sources"]["compose_inventory"] = reason
     result["completeness"] = "invalid"
     result["coverage"]["status"] = "invalid"
@@ -1414,31 +1440,59 @@ def collect_snapshot(args):
             after_container_ids = sorted(
                 container.get("Id", "") for container in after["containers"]
             )
-            changed = (
-                project != after["config"].get("name")
+            if (
+                scan_identity is None
+                or baseline is None
+                or database_incarnation_id is None
+                or persistent_identity is None
+            ):
+                mark_inventory_unavailable(
+                    result,
+                    "Compose or database identity was temporarily unavailable during the scan",
+                )
+            else:
+                changed = (
+                    project != after["config"].get("name")
                 or config_identity != compose_config_identity(after["config"])
                 or expected != after["expected"]
                 or before_container_ids != after_container_ids
                 or persistent_identity != after["persistent_identity"]
-                or scan_identity is None
                 or scan_identity != after_scan_identity
-                or database_incarnation_id is None
                 or database_incarnation_id
                 != after_baseline["database_incarnation_id"]
-                or baseline is None
-                or after_baseline["committed_growth_watermark"]
-                < baseline["committed_growth_watermark"]
-                or initial_plan_issues != after["issues"]
-            )
-            if changed:
-                mark_inventory_changed(
-                    result,
-                    "Compose or database identity changed during the scan",
                 )
-        except (InvalidMeasurement, SourceUnavailable, OSError, ValueError, KeyError):
+                if changed:
+                    mark_inventory_changed(
+                        result,
+                        "Compose or database identity changed during the scan",
+                    )
+                elif (
+                    after_baseline["committed_growth_watermark"]
+                    < baseline["committed_growth_watermark"]
+                ):
+                    mark_inventory_invalid(
+                        result,
+                        "PostgreSQL storage growth watermark regressed during the scan",
+                    )
+                elif initial_plan_issues != after["issues"]:
+                    mark_inventory_unavailable(
+                        result,
+                        "Compose inventory coverage changed during the scan",
+                    )
+        except InvalidMeasurement as error:
             mark_inventory_changed(
                 result,
+                str(error),
+            )
+        except (SourceUnavailable, OSError, subprocess.SubprocessError):
+            mark_inventory_unavailable(
+                result,
                 "Compose or database identity could not be verified after the scan",
+            )
+        except (ValueError, KeyError) as error:
+            mark_inventory_invalid(
+                result,
+                f"storage inventory scan was invalid ({type(error).__name__})",
             )
 
         if result["completeness"] != "complete":

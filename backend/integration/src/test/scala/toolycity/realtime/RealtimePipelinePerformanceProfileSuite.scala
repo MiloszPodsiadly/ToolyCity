@@ -1,6 +1,6 @@
 package toolycity.realtime
 
-import cats.effect.{Deferred, IO, Ref}
+import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import java.time.Instant
 import scala.concurrent.duration.*
@@ -563,11 +563,14 @@ final class RealtimePipelinePerformanceProfileSuite
 
   test("observer fibers are canceled with their Resource scope") {
     for
-      released <- Ref.of[IO, Boolean](false)
+      observerStarted <- Deferred[IO, Unit]
+      cleanupCompleted <- Deferred[IO, Unit]
+      observer = Resource
+        .make(IO.unit)(_ => cleanupCompleted.complete(()).void)
+        .use(_ => observerStarted.complete(()).void *> IO.never[Unit])
       _ <- RealtimePipelinePerformanceProfile
-        .withObserver(IO.never.guarantee(released.set(true)))(_ => IO.unit)
-      wasReleased <- released.get
-      _ <- IO(assert(wasReleased))
+        .withObserver(observer)(_ => observerStarted.get)
+      _ <- cleanupCompleted.get.timeout(1.second)
     yield ()
   }
 
