@@ -26,6 +26,8 @@ final class ScheduledStopOccurrence private (
     val scheduledAt: Instant,
     private val stopIdIsUnique: Boolean
 ):
+  def stopIdIsUniqueEvidence: Boolean = stopIdIsUnique
+
   private[domain] def matchesSourceStop(stop: SourceStopReference): Boolean =
     stop.sequence match
       case Some(sequence) =>
@@ -42,6 +44,50 @@ final class ScheduledStopOccurrence private (
       case None => sourceStopId == stopId && stopIdIsUnique
 
 object ScheduledStopOccurrence:
+  /** Rebuilds the structural evidence transported with a realtime prediction.
+    * Consumers must verify the trip, stop, timezone and scheduled instant
+    * against the currently authorized schedule before persisting it.
+    */
+  def fromEvidence(
+      tripReference: TripReference,
+      tripInstance: TripInstanceKey,
+      stopSequence: StopSequence,
+      stopId: StopId,
+      eventKind: ScheduledEventKind,
+      scheduleTimezone: ZoneId,
+      scheduledAt: Instant,
+      stopIdIsUnique: Boolean
+  ): Either[DomainError, ScheduledStopOccurrence] =
+    if tripReference == null || tripInstance == null || stopSequence == null ||
+      IdentifierValidation.isNull(stopId) || eventKind == null ||
+      scheduleTimezone == null || scheduledAt == null
+    then
+      Left(
+        InvalidObservation("scheduled stop occurrence evidence is incomplete")
+      )
+    else
+      tripReference.status match
+        case TripReferenceStatus.Resolved(key) if key == tripInstance =>
+          if tripReference.source.tripId != Some(tripInstance.trip.tripId) ||
+            tripReference.source.serviceDate != Some(tripInstance.serviceDate)
+          then Left(InconsistentReference("scheduled stop occurrence evidence"))
+          else
+            Right(
+              new ScheduledStopOccurrence(
+                tripInstance,
+                stopSequence,
+                stopId,
+                eventKind,
+                scheduleTimezone,
+                scheduledAt,
+                stopIdIsUnique
+              )
+            )
+        case _ =>
+          Left(
+            InconsistentReference("scheduled stop occurrence trip evidence")
+          )
+
   def from(
       tripReference: TripReference,
       trip: Trip,

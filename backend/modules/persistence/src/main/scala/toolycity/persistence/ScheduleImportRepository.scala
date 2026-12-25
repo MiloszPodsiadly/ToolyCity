@@ -17,8 +17,30 @@ enum ScheduleImportPhase:
   case Ready
   case Failed
 
-final class ScheduleImportFailure(val code: String, message: String)
-    extends IllegalStateException(message)
+enum StorageAdmissionFailureKind:
+  case MeasurementUnavailable
+  case MeasurementStale
+  case MeasurementIncomplete
+  case MeasurementInvalid
+  case CapacityLimited
+  case InvalidRequest
+  case IdentityMismatch
+  case IntegrityViolation
+
+  def recoverable: Boolean =
+    this match
+      case MeasurementUnavailable | MeasurementStale | MeasurementIncomplete |
+          CapacityLimited =>
+        true
+      case MeasurementInvalid | InvalidRequest | IdentityMismatch |
+          IntegrityViolation =>
+        false
+
+final class ScheduleImportFailure(
+    val code: String,
+    message: String,
+    val storageAdmissionFailure: Option[StorageAdmissionFailureKind] = None
+) extends IllegalStateException(message)
 
 final class ScheduleImportInProgress
     extends IllegalStateException(

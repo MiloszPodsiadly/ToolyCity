@@ -1,7 +1,6 @@
 package toolycity.persistence
 
 import java.sql.Connection
-import java.time.Instant
 import java.util.UUID
 import scala.util.Using
 
@@ -9,10 +8,11 @@ import scala.util.Using
 object StorageReservationGate:
   val ScheduleRowOverheadBytes = 12L
 
-  // Storage-state transactions always lock budget_state before reservations.
+  // Admission and finalization lock budget_state before reservation rows.
+  // Writers update only their reserved row; its full capacity remains charged
+  // until finalization or expiry transfers consumed bytes to the watermark.
   // Schedule lifecycle transactions first lock dataset control, then attempt,
-  // and only then enter this storage order. Storage-only paths never acquire
-  // dataset or attempt locks after taking the budget row.
+  // and only then enter this storage order.
 
   def assertActive(
       connection: Connection,
@@ -21,7 +21,6 @@ object StorageReservationGate:
       ownerId: String,
       fenceEpoch: Long
   ): Unit =
-    lockBudget(connection)
     val updated = Using.resource(
       connection.prepareStatement(
         """UPDATE toolycity.storage_reservation
@@ -42,7 +41,6 @@ object StorageReservationGate:
       throw new IllegalStateException(
         "storage reservation is missing, expired, or fenced"
       )
-    assertBudget(connection, reservationId, operationKind)
 
   def consume(
       connection: Connection,
@@ -61,7 +59,6 @@ object StorageReservationGate:
     then
       throw new IllegalArgumentException("storage reservation use is invalid")
 
-    lockBudget(connection)
     val phaseRows = s"${phase}_consumed_rows"
     val phaseBytes = s"${phase}_consumed_bytes"
     val updated = Using.resource(
@@ -100,117 +97,3 @@ object StorageReservationGate:
       throw new IllegalStateException(
         "storage reservation is missing, expired, fenced, or exhausted"
       )
-
-    val budgetUpdated = Using.resource(
-      connection.prepareStatement(
-        """UPDATE toolycity.storage_budget_state
-          |SET committed_growth_watermark = committed_growth_watermark + ?,
-          |    updated_at = clock_timestamp()
-          |WHERE singleton AND committed_growth_watermark <= ?""".stripMargin
-      )
-    ) { statement =>
-      statement.setLong(1, bytes)
-      statement.setLong(2, Long.MaxValue - bytes)
-      statement.executeUpdate()
-    }
-    if budgetUpdated != 1 then
-      throw new IllegalStateException("storage consumption state is invalid")
-    assertBudget(connection, reservationId, operationKind)
-
-  private def assertBudget(
-      connection: Connection,
-      reservationId: UUID,
-      operationKind: String
-  ): Unit =
-    val values = Using.resource(
-      connection.prepareStatement(
-        """SELECT sampled_at, observed_bytes, postgres_bytes, available_bytes,
-          |committed_growth_watermark, covered_growth_watermark,
-          |total_budget_bytes,
-          |postgres_budget_bytes, free_space_reserve_bytes,
-          |COALESCE((SELECT sum(reserved_bytes - consumed_bytes)
-          |  FROM toolycity.storage_reservation
-          |  WHERE state = 'active' AND expires_at > clock_timestamp()), 0)::numeric
-          |FROM toolycity.storage_budget_state budget
-          |WHERE singleton
-          |  AND sampled_at >= clock_timestamp() - interval '5 minutes'
-          |  AND EXISTS (
-          |    SELECT 1 FROM toolycity.storage_reservation reservation
-          |    WHERE reservation.reservation_id = ?
-          |      AND reservation.project_name = budget.project_name
-          |  )""".stripMargin
-      )
-    ) { statement =>
-      statement.setObject(1, reservationId)
-      val result = statement.executeQuery()
-      try
-        if !result.next() then
-          throw new IllegalStateException("storage measurement is stale")
-        val sampledAt = result.getTimestamp(1).toInstant
-        if sampledAt.isAfter(Instant.now()) then
-          throw new IllegalStateException("storage measurement is invalid")
-        (
-          result.getLong(2),
-          result.getLong(3),
-          result.getLong(4),
-          result.getLong(5),
-          result.getLong(6),
-          result.getLong(7),
-          result.getLong(8),
-          result.getLong(9),
-          result.getBigDecimal(10).longValueExact()
-        )
-      finally result.close()
-    }
-
-    val (
-      observed,
-      postgres,
-      available,
-      committed,
-      covered,
-      totalBudget,
-      postgresBudget,
-      freeReserve,
-      outstanding
-    ) = values
-    val uncovered = BigInt(committed) - covered
-    val projected = BigInt(observed) + uncovered + outstanding
-    val projectedPostgres = BigInt(postgres) + uncovered + outstanding
-    val freeAfter = BigInt(available) - uncovered - outstanding
-    val normalTarget = BigInt(totalBudget) * 6 / 10
-    val warningLimit = BigInt(totalBudget) * 7 / 10
-    val elevatedLimit = BigInt(totalBudget) * 8 / 10
-    val criticalLimit = BigInt(totalBudget) * 9 / 10
-    val severity =
-      if projected <= normalTarget then "normal"
-      else if projected <= warningLimit then "warning"
-      else if projected <= elevatedLimit then "elevated"
-      else if projected <= criticalLimit then "critical"
-      else "emergency"
-    val allowedPressure = operationKind match
-      case "schedule_import"  => severity == "normal" || severity == "warning"
-      case "realtime_history" =>
-        severity == "normal" || severity == "warning" || severity == "elevated"
-      case _ => false
-
-    if projected < 0 || projected >= BigInt(totalBudget) ||
-      projectedPostgres > BigInt(postgresBudget) ||
-      freeAfter < BigInt(freeReserve) || !allowedPressure
-    then
-      throw new IllegalStateException(
-        s"storage pressure denies $operationKind"
-      )
-
-  private def lockBudget(connection: Connection): Unit =
-    Using.resource(
-      connection.prepareStatement(
-        "SELECT singleton FROM toolycity.storage_budget_state WHERE singleton FOR UPDATE"
-      )
-    ) { statement =>
-      val result = statement.executeQuery()
-      try
-        if !result.next() then
-          throw new IllegalStateException("storage budget state is unavailable")
-      finally result.close()
-    }

@@ -28,7 +28,11 @@ class RuntimeSuite extends CatsEffectSuite:
         Host.fromString(kafka.getHost).get,
         Port.fromInt(kafka.getMappedPort(9092)).get
       )
-      val messaging = MessagingConfig(broker, cacheConfig)
+      val messaging = MessagingConfig(
+        broker,
+        cacheConfig,
+        realtimeProcessingEnabled = true
+      )
       val config = postgres.database
       val app = RuntimeChecks.server(config, messaging)
       val migrate = IntegrationServices.migrate(postgres)
@@ -64,12 +68,22 @@ class RuntimeSuite extends CatsEffectSuite:
       )
 
       for
+        beforeHealth <- Broker.admin(broker.toString).use(_.listTopics.names)
+        _ = assertEquals(
+          beforeHealth.intersect(KafkaTopicLifecycle.topicNames),
+          Set.empty[String]
+        )
         _ <- app.use(server =>
           RuntimeChecks
             .live(http, server) *> RuntimeChecks.awaitReady(http, server, 503)
         )
+        afterHealth <- Broker.admin(broker.toString).use(_.listTopics.names)
+        _ = assertEquals(
+          afterHealth.intersect(KafkaTopicLifecycle.topicNames),
+          KafkaTopicLifecycle.topicNames
+        )
         first <- migrate
-        _ = assertEquals(first, 22)
+        _ = assertEquals(first, 30)
         _ <- app.use { server =>
           for
             _ <- RuntimeChecks.awaitReady(http, server, 200)

@@ -11,6 +11,11 @@ import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
+trait AdvisoryLockSession:
+  def isHealthy: IO[Boolean]
+  private[toolycity] def backendPid: IO[Int]
+  private[toolycity] def withConnection[A](work: Connection => A): IO[A]
+
 enum PersistenceFailureKind:
   case ConstraintViolation
   case Authorization
@@ -76,45 +81,95 @@ final class JdbcTransactionRunner private (
       Resource.eval(
         IO.raiseError(new IllegalArgumentException("invalid advisory lock set"))
       )
+    else advisorySession(keys).map(_.acquired)
+
+  def advisoryLockSession(
+      key: String
+  ): Resource[IO, Option[AdvisoryLockSession]] =
+    if key == null || key.isEmpty then
+      Resource.eval(
+        IO.raiseError(new IllegalArgumentException("invalid advisory lock set"))
+      )
     else
-      val orderedKeys = keys.distinct.sorted
-      Resource
-        .makeFull[IO, Unit] { poll =>
-          poll {
-            lockPermits.acquire.timeoutTo(
-              JdbcTransactionRunner.AdvisoryLockWait,
-              IO.raiseError(new AdvisoryLockCapacityExceeded)
-            )
-          }.void
-        }(_ => lockPermits.release)
-        .flatMap(_ =>
-          Resource.make(
-            IO.blocking(acquireAdvisorySession(orderedKeys))
-              .flatTap(_ =>
-                IO.delay {
-                  val active = sessionLockConnections.incrementAndGet()
-                  recordTelemetry(
-                    telemetry.sessionLockSnapshot(
-                      active,
-                      JdbcTransactionRunner.AdvisoryLockConnections
-                    )
-                  )
-                }
+      advisorySession(Vector(key)).map { state =>
+        Option.when(state.acquired) {
+          new AdvisoryLockSession:
+            def isHealthy: IO[Boolean] = IO.blocking {
+              try state.connection.isValid(1)
+              catch case NonFatal(_) => false
+            }
+
+            private[toolycity] def withConnection[A](
+                work: Connection => A
+            ): IO[A] = IO.blocking(work(state.connection))
+
+            private[toolycity] def backendPid: IO[Int] = IO.blocking {
+              val statement = state.connection.prepareStatement(
+                "SELECT pg_backend_pid()"
               )
-          ) { case (connection, acquiredKeys, _) =>
-            IO.blocking(releaseAdvisorySession(connection, acquiredKeys))
-              .guarantee(IO.delay {
-                val active = sessionLockConnections.decrementAndGet()
+              try
+                val result = statement.executeQuery()
+                try
+                  if !result.next() then
+                    throw new IllegalStateException(
+                      "advisory lock session returned no backend pid"
+                    )
+                  result.getInt(1)
+                finally result.close()
+              finally statement.close()
+            }
+        }
+      }
+
+  private final case class AdvisorySessionState(
+      connection: Connection,
+      acquiredKeys: Vector[String],
+      acquired: Boolean
+  )
+
+  private def advisorySession(
+      keys: Vector[String]
+  ): Resource[IO, AdvisorySessionState] =
+    val orderedKeys = keys.distinct.sorted
+    Resource
+      .makeFull[IO, Unit] { poll =>
+        poll {
+          lockPermits.acquire.timeoutTo(
+            JdbcTransactionRunner.AdvisoryLockWait,
+            IO.raiseError(new AdvisoryLockCapacityExceeded)
+          )
+        }.void
+      }(_ => lockPermits.release)
+      .flatMap(_ =>
+        Resource.make(
+          IO.blocking(acquireAdvisorySession(orderedKeys))
+            .flatTap(_ =>
+              IO.delay {
+                val active = sessionLockConnections.incrementAndGet()
                 recordTelemetry(
                   telemetry.sessionLockSnapshot(
                     active,
                     JdbcTransactionRunner.AdvisoryLockConnections
                   )
                 )
-              })
-          }
-        )
-        .map(_._3)
+              }
+            )
+        ) { case (connection, acquiredKeys, _) =>
+          IO.blocking(releaseAdvisorySession(connection, acquiredKeys))
+            .guarantee(IO.delay {
+              val active = sessionLockConnections.decrementAndGet()
+              recordTelemetry(
+                telemetry.sessionLockSnapshot(
+                  active,
+                  JdbcTransactionRunner.AdvisoryLockConnections
+                )
+              )
+            })
+        }
+      )
+      .map { case (connection, acquiredKeys, acquired) =>
+        AdvisorySessionState(connection, acquiredKeys, acquired)
+      }
 
   private val sessionLockConnections = new AtomicInteger(0)
 
@@ -155,7 +210,20 @@ final class JdbcTransactionRunner private (
       acquiredKeys: Vector[String]
   ): Unit =
     var failure: Throwable = null
-    if acquiredKeys.nonEmpty then
+    val connectionUnavailable = (error: Throwable) =>
+      error match
+        case sql: SQLException =>
+          Option(sql.getSQLState).exists(state =>
+            state.startsWith("08") ||
+              Set("57P01", "57P02", "57P03").contains(state)
+          )
+        case _ => false
+
+    val canRelease =
+      try !connection.isClosed
+      catch case NonFatal(_) => false
+
+    if acquiredKeys.nonEmpty && canRelease then
       try
         val statement = connection.prepareStatement(
           "SELECT pg_advisory_unlock(hashtextextended(?, 0))"
@@ -173,19 +241,22 @@ final class JdbcTransactionRunner private (
               finally result.close()
             catch
               case error =>
-                if failure == null then failure = error
-                else failure.addSuppressed(error)
+                if !connectionUnavailable(error) then
+                  if failure == null then failure = error
+                  else failure.addSuppressed(error)
           }
         finally statement.close()
       catch
         case error =>
-          if failure == null then failure = error
-          else failure.addSuppressed(error)
+          if !connectionUnavailable(error) then
+            if failure == null then failure = error
+            else failure.addSuppressed(error)
     try connection.close()
     catch
       case closeError =>
-        if failure == null then failure = closeError
-        else failure.addSuppressed(closeError)
+        if !connectionUnavailable(closeError) then
+          if failure == null then failure = closeError
+          else failure.addSuppressed(closeError)
     if failure != null then throw failure
 
   def transaction[A](work: Connection => A): IO[A] =
@@ -193,7 +264,9 @@ final class JdbcTransactionRunner private (
       val operation = IO.uncancelable { _ =>
         Resource
           .make(
-            IO.blocking(pool.getConnection())
+            measuredStage("database_connection_acquire")(
+              IO.blocking(pool.getConnection())
+            )
               .flatTap(_ => IO.delay(recordPoolSnapshot()))
           )(connection =>
             IO.blocking(connection.close())
@@ -239,7 +312,9 @@ final class JdbcTransactionRunner private (
           )
         val operation = Resource
           .makeFull[IO, Connection](poll =>
-            poll(checkout).flatTap(_ => IO.delay(recordPoolSnapshot()))
+            poll(
+              measuredStage("database_connection_acquire")(checkout)
+            ).flatTap(_ => IO.delay(recordPoolSnapshot()))
           )(connection =>
             IO.blocking(connection.close())
               .guarantee(IO.delay(recordPoolSnapshot()))
@@ -293,6 +368,36 @@ final class JdbcTransactionRunner private (
     try record
     catch case NonFatal(_) => ()
 
+  private[persistence] def recordStage(
+      stage: String,
+      elapsedNanos: Long
+  ): Unit =
+    recordTelemetry(telemetry.stageCompleted(stage, math.max(0L, elapsedNanos)))
+
+  private def measuredStage[A](stage: String)(operation: IO[A]): IO[A] =
+    IO.monotonic.flatMap { started =>
+      operation.guarantee(
+        IO.monotonic.flatMap { finished =>
+          IO.delay(
+            recordTelemetry(
+              telemetry.stageCompleted(stage, (finished - started).toNanos)
+            )
+          )
+        }
+      )
+    }
+
+  private def measuredBlockingStage[A](stage: String)(operation: => A): A =
+    val started = System.nanoTime()
+    try operation
+    finally
+      recordTelemetry(
+        telemetry.stageCompleted(
+          stage,
+          math.max(0L, System.nanoTime() - started)
+        )
+      )
+
   private def runTransaction[A](
       connection: Connection,
       work: Connection => A
@@ -310,8 +415,10 @@ final class JdbcTransactionRunner private (
       originalState = Some(state)
       connection.setAutoCommit(false)
       transactionStarted = true
-      val result = work(connection)
-      connection.commit()
+      val result = measuredBlockingStage("database_transaction_execution") {
+        work(connection)
+      }
+      measuredBlockingStage("database_transaction_commit")(connection.commit())
       result
     catch
       case error =>
@@ -361,9 +468,13 @@ final class JdbcTransactionRunner private (
       deadlineNanos = System.nanoTime() + timeout.toNanos
       JdbcTransactionRunner.withReadDeadline(deadlineNanos, context) {
         JdbcTransactionRunner.applyReadDeadline(connection)
-        val result = work(connection)
+        val result = measuredBlockingStage("database_transaction_execution") {
+          work(connection)
+        }
         JdbcTransactionRunner.ensureReadDeadline()
-        connection.commit()
+        measuredBlockingStage("database_transaction_commit")(
+          connection.commit()
+        )
         result
       }
     catch

@@ -80,7 +80,7 @@ object DatabaseConfig:
       target,
       credentials("toolycity_app", "TOOLYCITY_DB_PASSWORD"),
       env("TOOLYCITY_DB_POOL_SIZE")
-        .default("4")
+        .default("16")
         .as(using intInRange(1, 32).redacted)
     ).parMapN(DatabaseConfig.apply).load[IO]
 

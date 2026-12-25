@@ -138,3 +138,93 @@ final class RuntimeMetricsKrakowSuite extends CatsEffectSuite:
       assert(!rendered.contains("veh-001"))
       assert(!rendered.contains("gtfs.ztp.krakow.pl"))
   }
+
+  test("realtime metrics use fixed labels and bounded stage histograms") {
+    for
+      snapshot <- ProbeSnapshot.create(1.minute)
+      metrics <- RuntimeMetrics.create(
+        Slf4jLogger.getLoggerFromName[IO]("toolycity-realtime-metrics-test"),
+        snapshot
+      )
+      _ = metrics.realtimeEventCompleted("vehicle", "applied")
+      _ = metrics.realtimeEventCompleted("vehicle-opaque-id", "applied")
+      _ = metrics.realtimeStageCompleted(
+        "consumer_processing",
+        75.millis.toNanos
+      )
+      _ = metrics.stageCompleted(
+        "database_transaction_commit",
+        20.millis.toNanos
+      )
+      _ = metrics.stageCompleted("unbounded-provider-label", 1.second.toNanos)
+      _ = metrics.realtimeProjectionBacklog(9L, Some(4.seconds.toNanos))
+      _ = metrics.realtimeProjectionReconciliationCompleted(7)
+      _ = metrics.realtimeProjectionWriteStarted()
+      _ = metrics.realtimeProjectionWriteStarted()
+      _ = metrics.realtimeProjectionWriteFinished()
+      _ = metrics.realtimeKafkaConsumerSnapshot(5, Some(12L))
+      _ = metrics.realtimeKafkaOffsetGapDetected()
+      rendered <- metrics.renderedMetrics
+    yield
+      assert(
+        rendered.contains(
+          "toolycity_realtime_events_total{family=\"vehicle\",outcome=\"applied\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_stage_duration_seconds_bucket{stage=\"consumer_processing\",le=\"0.1\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_stage_duration_seconds_count{stage=\"consumer_processing\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_stage_duration_seconds_count{stage=\"database_transaction_commit\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_stage_duration_seconds_count{stage=\"projection_pending_age\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_projection_pending_keys_high_water 9"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_projection_reconciliation_pages_total 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_projection_reconciliation_items_total 7"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_projection_oldest_pending_age_high_water_seconds 4.0"
+        )
+      )
+      assert(
+        rendered.contains("toolycity_realtime_projection_active_redis_writes 1")
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_projection_redis_writes_high_water 2"
+        )
+      )
+      assert(!rendered.contains("unbounded-provider-label"))
+      assert(rendered.contains("toolycity_kafka_consumer_lag_records 12"))
+      assert(
+        rendered.contains("toolycity_kafka_consumer_assigned_partitions 5")
+      )
+      assert(rendered.contains("toolycity_kafka_consumer_offset_gap 1"))
+      assert(rendered.contains("toolycity_kafka_consumer_offset_gaps_total 1"))
+      assert(!rendered.contains("vehicle-opaque-id"))
+  }

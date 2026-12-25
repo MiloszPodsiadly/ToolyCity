@@ -139,6 +139,8 @@ services:
     logging: *logs
     networks: [local]
 
+  # V27/V28/V29 projection changes need a controlled app upgrade.
+  # Use scripts/upgrade-compose.ps1; rolling mixed-version restarts are unsafe.
   backend:
     <<: *application
     restart: unless-stopped
@@ -157,12 +159,14 @@ services:
       TOOLYCITY_DB_PORT: "5432"
       TOOLYCITY_DB_NAME: ${TOOLYCITY_DB_NAME:-toolycity}
       TOOLYCITY_DB_TIMEOUT_SECONDS: "2"
-      TOOLYCITY_DB_POOL_SIZE: "4"
+      TOOLYCITY_DB_POOL_SIZE: "16"
       TOOLYCITY_DB_PASSWORD: ${TOOLYCITY_DB_PASSWORD:?Set a local PostgreSQL application password}
       TOOLYCITY_STORAGE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-toolycity}
       TOOLYCITY_STORAGE_MEASUREMENT_PATH: /run/toolycity/storage/measurement.json
       TOOLYCITY_KAFKA_HOST: kafka
       TOOLYCITY_KAFKA_PORT: "29092"
+      TOOLYCITY_KAFKA_TOPIC_REPLICATION_FACTOR: "1"
+      TOOLYCITY_REALTIME_PROCESSING_ENABLED: "true"
       TOOLYCITY_REDIS_HOST: redis
       TOOLYCITY_REDIS_PORT: "6379"
       TOOLYCITY_REDIS_PASSWORD: ${TOOLYCITY_REDIS_PASSWORD:?Set a local Redis password}

@@ -246,9 +246,9 @@ object CollectorAdmissionVerification extends IOApp.Simple:
           .map(IllegalStateException(_))
       )
       config <- DatabaseConfig.load
-      migration <- DatabaseConfig.migration
       metrics <- IntegrationServices.runtimeMetrics
-      _ <- Database.migrate(migration._1, migration._2)
+      // Compose has already migrated this database before starting the live backend.
+      // Keep that backend's projection lock intact while verifying admission.
       _ <- Database.resource(config, metrics, metrics).use { database =>
         val baseline = measurement.coveredGrowthWatermark.get
         val firstReservationId = UUID.randomUUID()

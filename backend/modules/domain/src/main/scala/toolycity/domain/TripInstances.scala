@@ -115,6 +115,23 @@ object TripInstanceKey:
                 )
       }
 
+  /** Rebuilds the structural identity carried by a serialized realtime
+    * reference. Callers must still authorize the resulting key against the
+    * currently admitted schedule before using it for persistence.
+    */
+  def fromEvidence(
+      trip: VersionedTripReference,
+      serviceDate: ServiceDate,
+      occurrence: TripOccurrence
+  ): Either[DomainError, TripInstanceKey] =
+    if trip == null || serviceDate == null || occurrence == null then
+      Left(InvalidSchedule("trip instance evidence fields must be present"))
+    else if occurrence match
+        case TripOccurrence.Frequency(startTime) => startTime == null
+        case TripOccurrence.Scheduled            => false
+    then Left(InvalidSchedule("trip instance occurrence is invalid"))
+    else Right(new TripInstanceKey(trip, serviceDate, occurrence))
+
 final class SourceReferenceValue private (val value: String):
   override def equals(other: Any): Boolean =
     other match
@@ -280,6 +297,7 @@ object TripReference:
           "ambiguous trip references require at least two candidates"
         )
       )
+
     else
       Right(
         new TripReference(
@@ -287,6 +305,37 @@ object TripReference:
           TripReferenceStatus.Ambiguous(reason, candidatesAtLeast)
         )
       )
+
+  /** Rebuilds a resolved reference from serialized identity evidence. This
+    * validates internal identity consistency, but does not prove that the
+    * schedule version or trip is currently authorized; consumers must reload
+    * and check that evidence against the active catalog.
+    */
+  def resolvedFromEvidence(
+      source: SourceTripReference,
+      key: TripInstanceKey
+  ): Either[DomainError, TripReference] =
+    if source == null || key == null then
+      Left(InvalidSchedule("resolved trip reference evidence must be present"))
+    else if source.tripId != Some(key.trip.tripId) ||
+      source.serviceDate != Some(key.serviceDate) ||
+      source.namespace != key.trip.tripId.namespace ||
+      (source.relationship match
+        case SourceTripRelationship.Scheduled |
+            SourceTripRelationship.Unscheduled |
+            SourceTripRelationship.Canceled | SourceTripRelationship.Deleted =>
+          false
+        case SourceTripRelationship.New | SourceTripRelationship.Added |
+            SourceTripRelationship.Replacement |
+            SourceTripRelationship.Duplicated |
+            SourceTripRelationship.Unknown(_) =>
+          true) ||
+      (key.occurrence match
+        case TripOccurrence.Frequency(startTime) =>
+          source.startTime != Some(startTime)
+        case TripOccurrence.Scheduled => false)
+    then Left(InconsistentReference("resolved trip reference evidence"))
+    else Right(new TripReference(source, TripReferenceStatus.Resolved(key)))
 
   def resolved(
       source: SourceTripReference,

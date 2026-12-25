@@ -9,6 +9,14 @@ import java.time.temporal.ChronoUnit
 enum MeasurementCompleteness:
   case Complete, Partial, Unavailable, Invalid
 
+enum StorageMeasurementParseKind:
+  case Invalid, Stale, Future
+
+final case class StorageMeasurementParseFailure(
+    kind: StorageMeasurementParseKind,
+    message: String
+)
+
 final case class StorageSpaceAvailability(
     status: String,
     availableBytes: Option[Long],
@@ -61,12 +69,56 @@ object StorageMeasurement:
       input: String,
       now: Instant = Instant.now()
   ): Either[String, StorageMeasurement] =
+    parseDetailed(input, now).left.map(_.message)
+
+  def parseDetailed(
+      input: String,
+      now: Instant = Instant.now()
+  ): Either[StorageMeasurementParseFailure, StorageMeasurement] =
     if input.getBytes(StandardCharsets.UTF_8).length > maxInputBytes then
-      Left("storage measurement exceeds the supported size")
+      Left(
+        StorageMeasurementParseFailure(
+          StorageMeasurementParseKind.Invalid,
+          "storage measurement exceeds the supported size"
+        )
+      )
     else
       parseJson(input).left
-        .map(_ => "storage measurement is not valid JSON")
-        .flatMap(json => decode(json, now))
+        .map(_ =>
+          StorageMeasurementParseFailure(
+            StorageMeasurementParseKind.Invalid,
+            "storage measurement is not valid JSON"
+          )
+        )
+        .flatMap { json =>
+          val sampledAt = json.hcursor
+            .get[String]("sampled_at_utc")
+            .left
+            .map(_ =>
+              StorageMeasurementParseFailure(
+                StorageMeasurementParseKind.Invalid,
+                "storage sample timestamp is missing"
+              )
+            )
+            .flatMap(
+              parseTimestamp(_).left.map(message =>
+                StorageMeasurementParseFailure(
+                  StorageMeasurementParseKind.Invalid,
+                  message
+                )
+              )
+            )
+          sampledAt
+            .flatMap(validateFreshnessDetailed(_, now))
+            .flatMap(_ =>
+              decode(json, now).left.map(message =>
+                StorageMeasurementParseFailure(
+                  StorageMeasurementParseKind.Invalid,
+                  message
+                )
+              )
+            )
+        }
 
   private def decode(
       json: Json,
@@ -255,6 +307,26 @@ object StorageMeasurement:
       Left("storage sample timestamp is in the future")
     else if Duration.between(sampledAt, now).compareTo(maxAge) > 0 then
       Left("storage measurement is stale")
+    else Right(())
+
+  private def validateFreshnessDetailed(
+      sampledAt: Instant,
+      now: Instant
+  ): Either[StorageMeasurementParseFailure, Unit] =
+    if sampledAt.isAfter(now) then
+      Left(
+        StorageMeasurementParseFailure(
+          StorageMeasurementParseKind.Future,
+          "storage sample timestamp is in the future"
+        )
+      )
+    else if Duration.between(sampledAt, now).compareTo(maxAge) > 0 then
+      Left(
+        StorageMeasurementParseFailure(
+          StorageMeasurementParseKind.Stale,
+          "storage measurement is stale"
+        )
+      )
     else Right(())
 
   private def decodeCompleteness(
