@@ -1,7 +1,6 @@
 package toolycity
 
 import cats.effect.{IO, Resource}
-import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import io.circe.{Json, JsonObject, Printer}
 import io.circe.jawn.{parse as parseJson}
@@ -12,6 +11,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
 import java.time.{Duration, Instant}
 import java.util.UUID
+import java.util.concurrent.Semaphore
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.kafka.KafkaContainer
 import org.testcontainers.postgresql.PostgreSQLContainer
@@ -37,7 +37,7 @@ object IntegrationServices:
     case MissingPostgresAllocation
     case PartialWithConflictingDatabaseIdentity
 
-  private lazy val postgresGate: IO[Semaphore[IO]] = Semaphore[IO](1)
+  private val postgresGate = new Semaphore(1)
 
   def runtimeMetrics: IO[RuntimeMetrics] =
     for
@@ -105,7 +105,10 @@ object IntegrationServices:
     )
 
   def postgres: Resource[IO, Postgres] =
-    Resource.eval(postgresGate).flatMap(_.permit) *>
+    Resource
+      .make(IO.blocking(postgresGate.acquire()))(_ =>
+        IO.blocking(postgresGate.release())
+      ) *>
       storageEvidence.flatMap { _ =>
         Resource
           .make(IO.blocking {
