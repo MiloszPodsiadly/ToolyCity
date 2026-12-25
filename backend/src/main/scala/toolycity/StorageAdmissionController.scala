@@ -1118,23 +1118,13 @@ final class StorageAdmissionController private (
         "storage measurement is older than the accepted sample",
         StorageAdmissionFailureKind.MeasurementStale
       )
-    val databaseIncarnation = measurement.databaseIncarnationId.getOrElse(
-      throw rejected("storage measurement database identity is unavailable")
-    )
-    val persistentInventory = measurement.persistentInventoryIdentity.getOrElse(
-      throw rejected("storage measurement inventory identity is unavailable")
-    )
-    if measurement.completeness != MeasurementCompleteness.Complete ||
-      measurement.inventoryStatus != "complete" ||
-      measurement.coveredGrowthWatermark.isEmpty
-    then
-      throw rejected(
-        "complete storage evidence is required for growth",
-        StorageAdmissionFailureKind.MeasurementIncomplete
-      )
     if current._2.exists(_ != measurement.projectName) ||
-      current._4.exists(_ != databaseIncarnation) ||
-      current._5.exists(_ != persistentInventory)
+      current._4.exists(existing =>
+        measurement.databaseIncarnationId.exists(_ != existing)
+      ) ||
+      current._5.exists(existing =>
+        measurement.persistentInventoryIdentity.exists(_ != existing)
+      )
     then
       throw rejected(
         "storage measurement belongs to a different storage incarnation"
@@ -1151,7 +1141,11 @@ final class StorageAdmissionController private (
         _ != measurement.storageIdentity
       )
     then throw rejected("storage measurement identity is inconsistent")
-    val covered = measurement.coveredGrowthWatermark.get
+
+    val evidence = validatedStorageEvidence(measurement)
+    val databaseIncarnation = evidence.databaseIncarnationId
+    val persistentInventory = evidence.persistentInventoryIdentity
+    val covered = evidence.coveredGrowthWatermark
     if covered < current._10 then
       throw rejected(
         "storage measurement growth coverage is stale",
@@ -1164,9 +1158,9 @@ final class StorageAdmissionController private (
         current._3 != Some(measurement.storageIdentity) ||
         current._4 != Some(databaseIncarnation) ||
         current._5 != Some(persistentInventory) ||
-        current._6 != measurement.observedAllocatedBytes ||
-        current._7 != measurement.allocatedBytesByService.get("postgres") ||
-        current._8 != measurement.spaceAvailability.availableBytes ||
+        current._6 != Some(evidence.observedAllocatedBytes) ||
+        current._7 != Some(evidence.postgresAllocatedBytes) ||
+        current._8 != Some(evidence.availableBytes) ||
         covered != current._10)
     then throw rejected("storage measurement changed without a newer sample")
 
@@ -1187,21 +1181,59 @@ final class StorageAdmissionController private (
         statement.setTimestamp(3, Timestamp.from(measurement.sampledAt))
         statement.setObject(4, UUID.fromString(databaseIncarnation))
         statement.setString(5, persistentInventory)
-        statement.setLong(6, measurement.observedAllocatedBytes.get)
-        statement.setLong(
-          7,
-          measurement.allocatedBytesByService
-            .get("postgres")
-            .getOrElse(
-              throw rejected("PostgreSQL storage allocation is unavailable")
-            )
-        )
-        statement.setLong(
-          8,
-          measurement.spaceAvailability.availableBytes.get
-        )
+        statement.setLong(6, evidence.observedAllocatedBytes)
+        statement.setLong(7, evidence.postgresAllocatedBytes)
+        statement.setLong(8, evidence.availableBytes)
         statement.setLong(9, covered)
       }
+
+  private def validatedStorageEvidence(
+      measurement: StorageMeasurement
+  ): ValidatedStorageEvidence =
+    def incomplete(reason: String): Nothing =
+      throw rejected(reason, StorageAdmissionFailureKind.MeasurementIncomplete)
+
+    val databaseIncarnation = measurement.databaseIncarnationId.getOrElse(
+      incomplete("storage measurement database identity is unavailable")
+    )
+    val persistentInventory = measurement.persistentInventoryIdentity.getOrElse(
+      incomplete("storage measurement inventory identity is unavailable")
+    )
+    if measurement.completeness != MeasurementCompleteness.Complete ||
+      measurement.inventoryStatus != "complete"
+    then incomplete("complete storage evidence is required for growth")
+
+    if measurement.spaceAvailability.status == "unavailable" then
+      throw rejected(
+        "filesystem free-space evidence is unavailable",
+        StorageAdmissionFailureKind.MeasurementUnavailable
+      )
+    if measurement.spaceAvailability.status != "available" ||
+      measurement.spaceAvailability.coveredVolumes !=
+        measurement.spaceAvailability.expectedVolumes
+    then incomplete("complete filesystem free-space evidence is required")
+
+    val observed = measurement.observedAllocatedBytes.getOrElse(
+      incomplete("complete allocated storage total is unavailable")
+    )
+    val postgres = measurement.allocatedBytesByService.getOrElse(
+      "postgres",
+      incomplete("PostgreSQL storage allocation is unavailable")
+    )
+    val available = measurement.spaceAvailability.availableBytes.getOrElse(
+      incomplete("filesystem free-space evidence is unavailable")
+    )
+    val covered = measurement.coveredGrowthWatermark.getOrElse(
+      incomplete("storage growth coverage is unavailable")
+    )
+    ValidatedStorageEvidence(
+      databaseIncarnation,
+      persistentInventory,
+      observed,
+      postgres,
+      available,
+      covered
+    )
 
   private def findReservation(
       connection: Connection,
@@ -1570,6 +1602,15 @@ final class StorageAdmissionController private (
       watermarkedBytes: Long,
       fenceEpoch: Long,
       state: String
+  )
+
+  private final case class ValidatedStorageEvidence(
+      databaseIncarnationId: String,
+      persistentInventoryIdentity: String,
+      observedAllocatedBytes: Long,
+      postgresAllocatedBytes: Long,
+      availableBytes: Long,
+      coveredGrowthWatermark: Long
   )
 
   private final case class ExpiredReservation(

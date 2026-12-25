@@ -3,6 +3,8 @@ package toolycity
 import cats.effect.{IO, Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
+import io.circe.{Json, JsonObject, Printer}
+import io.circe.jawn.{parse as parseJson}
 import ciris.Secret
 import com.comcast.ip4s.{Host, Port, SocketAddress}
 import fs2.Stream
@@ -27,6 +29,13 @@ import toolycity.provider.{
 }
 
 object IntegrationServices:
+  enum StorageEvidenceGap:
+    case PartialPhysicalWithoutIdentity
+    case UnavailableFilesystem
+    case PartialFilesystem
+    case MissingPostgresAllocation
+    case PartialWithConflictingDatabaseIdentity
+
   private lazy val postgresGate: IO[Semaphore[IO]] = Semaphore[IO](1)
 
   def runtimeMetrics: IO[RuntimeMetrics] =
@@ -165,6 +174,117 @@ object IntegrationServices:
       fixture.storageMeasurementPath,
       fixture.database
     )
+
+  def writeRecoverableStorageEvidenceGap(
+      path: Path,
+      gap: StorageEvidenceGap
+  ): IO[Unit] = IO.blocking {
+    val source = Files.readString(path, StandardCharsets.UTF_8)
+    val original = parseJson(source).fold(
+      error =>
+        throw new IllegalStateException(
+          s"storage test measurement is invalid JSON: ${error.getMessage}"
+        ),
+      identity
+    )
+    val fields = original.asObject.getOrElse(
+      throw new IllegalStateException(
+        "storage test measurement is not a JSON object"
+      )
+    )
+    def nested(name: String): JsonObject =
+      fields(name)
+        .flatMap(_.asObject)
+        .getOrElse(
+          throw new IllegalStateException(
+            s"storage test measurement has no $name object"
+          )
+        )
+
+    def updateNested(
+        current: JsonObject,
+        name: String,
+        update: JsonObject => JsonObject
+    ): JsonObject =
+      current.add(
+        name,
+        Json.fromJsonObject(update(nested(name)))
+      )
+
+    def partialPhysical(current: JsonObject): JsonObject =
+      val coverage = nested("coverage")
+        .add("status", Json.fromString("partial"))
+        .add("measured_sources", Json.fromInt(6))
+        .add("inventory_status", Json.fromString("partial"))
+      val allocated = nested("allocated_bytes").remove("kafka_logs")
+      current
+        .add("completeness", Json.fromString("partial"))
+        .add("coverage", Json.fromJsonObject(coverage))
+        .add("allocated_bytes", Json.fromJsonObject(allocated))
+        .add(
+          "unavailable_sources",
+          Json.obj("kafka_logs" -> Json.fromString("test source unavailable"))
+        )
+        .remove("database_incarnation_id")
+        .remove("persistent_inventory_identity")
+
+    val changed = gap match
+      case StorageEvidenceGap.PartialPhysicalWithoutIdentity =>
+        Json.fromJsonObject(partialPhysical(fields))
+      case StorageEvidenceGap.UnavailableFilesystem =>
+        val unavailable = nested("available_space")
+          .add("status", Json.fromString("unavailable"))
+          .add("bytes", Json.Null)
+          .add("covered_volumes", Json.fromInt(0))
+          .add("expected_volumes", Json.fromInt(1))
+          .add(
+            "unavailable_sources",
+            Json.obj(
+              "postgres_volume" -> Json
+                .fromString("test filesystem unavailable")
+            )
+          )
+        Json.fromJsonObject(
+          fields.add("available_space", Json.fromJsonObject(unavailable))
+        )
+      case StorageEvidenceGap.PartialFilesystem =>
+        val partial = nested("available_space")
+          .add("status", Json.fromString("partial"))
+          .add("covered_volumes", Json.fromInt(1))
+          .add("expected_volumes", Json.fromInt(2))
+          .add(
+            "unavailable_sources",
+            Json.obj(
+              "postgres_volume" -> Json.fromString("test volume unavailable")
+            )
+          )
+        Json.fromJsonObject(
+          fields.add("available_space", Json.fromJsonObject(partial))
+        )
+      case StorageEvidenceGap.MissingPostgresAllocation =>
+        Json.fromJsonObject(
+          updateNested(
+            fields,
+            "allocated_bytes_by_service",
+            _.remove("postgres")
+          )
+        )
+      case StorageEvidenceGap.PartialWithConflictingDatabaseIdentity =>
+        Json.fromJsonObject(
+          partialPhysical(fields).add(
+            "database_incarnation_id",
+            Json.fromString(UUID.randomUUID().toString)
+          )
+        )
+
+    val serialized = Printer.noSpaces.print(changed)
+    StorageMeasurement.parseDetailed(serialized).left.foreach { failure =>
+      throw new IllegalStateException(
+        s"storage test evidence gap is not parser-valid: ${failure.message}"
+      )
+    }
+    Files.writeString(path, serialized, StandardCharsets.UTF_8)
+  }
 
   private def refreshMeasurementIdentity(
       path: Path,

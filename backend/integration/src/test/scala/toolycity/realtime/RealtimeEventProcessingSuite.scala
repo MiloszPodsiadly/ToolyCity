@@ -422,6 +422,88 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
     }
   }
 
+  private def tryAcquireProjectionOwnerGeneration(
+      fixture: IntegrationServices.Postgres,
+      heldLock: Option[String]
+  ): IO[Either[String, Long]] = IO.blocking {
+    val source =
+      fixture.database.target.dataSource(fixture.database.credentials)
+    Using.resource(source.getConnection()) { connection =>
+      heldLock.foreach { key =>
+        Using.resource(
+          connection.prepareStatement(
+            "SELECT pg_try_advisory_lock(hashtextextended(?, 0))"
+          )
+        ) { statement =>
+          statement.setString(1, key)
+          Using.resource(statement.executeQuery()) { result =>
+            if !result.next() || !result.getBoolean(1) then
+              throw new IllegalStateException(
+                "unrelated advisory lock was not acquired"
+              )
+          }
+        }
+      }
+
+      val result =
+        try
+          Right(
+            Using.resource(
+              connection.prepareStatement(
+                "SELECT toolycity.acquire_realtime_projection_owner_generation()"
+              )
+            ) { statement =>
+              Using.resource(statement.executeQuery()) { rows =>
+                if rows.next() then rows.getLong(1)
+                else
+                  throw new IllegalStateException(
+                    "owner generation query returned no row"
+                  )
+              }
+            }
+          )
+        catch
+          case error: java.sql.SQLException =>
+            Left(Option(error.getSQLState).getOrElse("unknown"))
+
+      heldLock.foreach { key =>
+        Using.resource(
+          connection.prepareStatement(
+            "SELECT pg_advisory_unlock(hashtextextended(?, 0))"
+          )
+        ) { statement =>
+          statement.setString(1, key)
+          Using.resource(statement.executeQuery()) { rows =>
+            if !rows.next() || !rows.getBoolean(1) then
+              throw new IllegalStateException(
+                "unrelated advisory lock was not released"
+              )
+          }
+        }
+      }
+      result
+    }
+  }
+
+  private def projectionOwnerGeneration(
+      fixture: IntegrationServices.Postgres
+  ): IO[Long] = IO.blocking {
+    val source = fixture.database.target.dataSource(fixture.admin)
+    Using.resource(source.getConnection()) { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          "SELECT generation FROM toolycity.realtime_projection_owner_state WHERE singleton"
+        )
+      ) { statement =>
+        Using.resource(statement.executeQuery()) { result =>
+          if result.next() then result.getLong(1)
+          else
+            throw new IllegalStateException("projection owner state is missing")
+        }
+      }
+    }
+  }
+
   private def withDatabase[A](
       use: Database => IO[A]
   ): IO[A] =
@@ -2456,6 +2538,59 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                 for
                   _ <- awaitProjectionBacklog(database)
                   _ <- awaitHealthy(ownerA)
+                  generationBeforeRejectedCalls <-
+                    projectionOwnerGeneration(fixture)
+                  unlockedCall <- tryAcquireProjectionOwnerGeneration(
+                    fixture,
+                    None
+                  )
+                  unrelatedLockCall <- tryAcquireProjectionOwnerGeneration(
+                    fixture,
+                    Some("toolycity:unrelated-projection-worker")
+                  )
+                  generationAfterRejectedCalls <-
+                    projectionOwnerGeneration(fixture)
+                  afterRejectedCallAt = now.plusSeconds(1L)
+                  afterRejectedCall = RealtimePublisherFixtures
+                    .vehicleSnapshotAt(
+                      afterRejectedCallAt.minusSeconds(1L),
+                      afterRejectedCallAt,
+                      vehicleValue = "owner-a-after-rejected-acquisition"
+                    )
+                  ownerAOutcome <- database.realtime.processVehicleEvent(
+                    afterRejectedCall,
+                    identity(
+                      eventFor(afterRejectedCall),
+                      afterRejectedCallAt,
+                      92L
+                    )
+                  )
+                  _ <- awaitProjectionBacklog(database)
+                  generationAfterOwnerAck <- projectionOwnerGeneration(fixture)
+                  _ <- awaitHealthy(ownerA)
+                  ownerBacklog <- database.realtime.realtimeProjectionBacklog
+                  _ <- IO {
+                    assertEquals(
+                      generationBeforeRejectedCalls,
+                      ownerA.ownerGeneration
+                    )
+                    assertEquals(unlockedCall, Left("42501"))
+                    assertEquals(unrelatedLockCall, Left("42501"))
+                    assertEquals(
+                      generationAfterRejectedCalls,
+                      generationBeforeRejectedCalls
+                    )
+                    assertEquals(
+                      generationAfterOwnerAck,
+                      generationBeforeRejectedCalls
+                    )
+                    assert(
+                      ownerAOutcome.isInstanceOf[
+                        RealtimeProcessingOutcome.Applied
+                      ]
+                    )
+                    assertEquals(ownerBacklog.pendingKeys, 0L)
+                  }
                   migrationWhileOwned <- Database
                     .migrate(fixture.database.target, fixture.migrator)
                     .attempt
@@ -3701,7 +3836,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
       fiber <- RealtimeEventConsumer
         .superviseWorker(
           "consumer",
-          (markReady, _) =>
+          (markReady, _, _) =>
             attempts.updateAndGet(_ + 1).flatMap {
               case 1 => IO.raiseError(new RealtimeReceiptCapacityExceeded)
               case 2 =>
@@ -3744,7 +3879,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
       backoffFiber <- RealtimeEventConsumer
         .superviseWorker(
           "consumer",
-          (_, _) =>
+          (_, _, _) =>
             backoffAttempts.update(_ + 1) *>
               IO.raiseError(new RealtimeReceiptCapacityExceeded),
           backoffHealth,
@@ -3776,7 +3911,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
       attempts <- Ref.of[IO, Int](0)
       _ <- RealtimeEventConsumer.superviseWorker(
         "consumer",
-        (_, _) =>
+        (_, _, _) =>
           attempts.update(_ + 1) *>
             IO.raiseError(
               new IllegalArgumentException("invalid configuration")
@@ -3795,6 +3930,290 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
         assertEquals(stillHealthy, false)
       }
     yield ()
+  }
+
+  test("offset readiness requires complete stable zero-gap evidence") {
+    val partition = new TopicPartition("realtime-offset-test", 0)
+    val assigned = Set(partition)
+    val noCommit = Map.empty[TopicPartition, OffsetAndMetadata]
+
+    def observe(
+        beginning: Map[TopicPartition, Long],
+        committed: Map[TopicPartition, OffsetAndMetadata],
+        ending: Map[TopicPartition, Long],
+        after: Set[TopicPartition] = assigned
+    ): RealtimeEventConsumer.OffsetObservation =
+      RealtimeEventConsumer.offsetObservation(
+        assigned,
+        assigned,
+        after,
+        beginning,
+        committed,
+        ending
+      )
+
+    val emptyPartition =
+      observe(Map(partition -> 4L), noCommit, Map(partition -> 4L))
+    val uncommittedBacklog = observe(
+      Map(partition -> 4L),
+      noCommit,
+      Map(partition -> 6L)
+    )
+    val missingBeginning = observe(Map.empty, noCommit, Map(partition -> 4L))
+    val changedAssignment = observe(
+      Map(partition -> 4L),
+      noCommit,
+      Map(partition -> 4L),
+      Set.empty
+    )
+    val offsetGap = observe(
+      Map(partition -> 4L),
+      Map(partition -> new OffsetAndMetadata(3L)),
+      Map(partition -> 4L)
+    )
+    val futureCommit = observe(
+      Map(partition -> 4L),
+      Map(partition -> new OffsetAndMetadata(5L)),
+      Map(partition -> 4L)
+    )
+
+    IO {
+      assertEquals(emptyPartition.lag, Some(0L))
+      assert(emptyPartition.verified)
+      assertEquals(uncommittedBacklog.lag, Some(2L))
+      assert(uncommittedBacklog.verified)
+      assertEquals(missingBeginning.lag, None)
+      assert(!missingBeginning.verified)
+      assert(!changedAssignment.verified)
+      assertEquals(offsetGap.lag, Some(0L))
+      assert(offsetGap.hasGap)
+      assert(!offsetGap.verified)
+      assertEquals(futureCommit.lag, None)
+      assert(!futureCommit.verified)
+    }
+  }
+
+  test("stale idle monitor callbacks cannot restore a later worker attempt") {
+    val logger =
+      Slf4jLogger.getLoggerFromName[IO]("toolycity-realtime-stale-monitor-test")
+    val policy = RealtimeEventConsumer.SupervisorRetryPolicy(
+      1.millis,
+      2.millis,
+      0.0
+    )
+
+    for
+      healthy <- Ref.of[IO, Boolean](false)
+      attempts <- Ref.of[IO, Int](0)
+      staleCallback <- Ref.of[IO, Option[IO[Boolean] => IO[Unit]]](None)
+      staleState <- Deferred[IO, Boolean]
+      recoveredState <- Deferred[IO, Boolean]
+      recovered <- Deferred[IO, Unit]
+      fiber <- RealtimeEventConsumer
+        .superviseWorker(
+          "consumer",
+          (_, _, markIdleRecovered) =>
+            attempts.updateAndGet(_ + 1).flatMap {
+              case 1 =>
+                staleCallback.set(Some(markIdleRecovered)) *>
+                  IO.raiseError(
+                    new org.apache.kafka.common.errors.TimeoutException(
+                      "injected temporary Kafka outage"
+                    )
+                  )
+              case _ =>
+                staleCallback.get.flatMap(_.fold(IO.unit)(_(IO.pure(true)))) *>
+                  healthy.get.flatMap(staleState.complete).void *>
+                  markIdleRecovered(IO.pure(true)) *>
+                  healthy.get.flatMap(recoveredState.complete).void *>
+                  recovered.complete(()).void *> IO.never[Unit]
+            },
+          healthy,
+          logger,
+          None,
+          policy,
+          IO.sleep,
+          IO.pure(0.5)
+        )
+        .start
+      _ <- recovered.get.timeout(1.second)
+      afterStale <- staleState.get
+      afterCurrent <- recoveredState.get
+      _ <- fiber.cancel
+      _ <- IO {
+        assertEquals(afterStale, false)
+        assertEquals(afterCurrent, true)
+      }
+    yield ()
+  }
+
+  test("idle offset evidence cannot clear a temporary storage block") {
+    val logger =
+      Slf4jLogger.getLoggerFromName[IO]("toolycity-realtime-storage-idle-test")
+    val policy = RealtimeEventConsumer.SupervisorRetryPolicy(
+      1.millis,
+      2.millis,
+      0.0
+    )
+
+    for
+      healthy <- Ref.of[IO, Boolean](false)
+      attempts <- Ref.of[IO, Int](0)
+      idleState <- Deferred[IO, Boolean]
+      processedState <- Deferred[IO, Boolean]
+      fiber <- RealtimeEventConsumer
+        .superviseWorker(
+          "consumer",
+          (markReady, _, markIdleRecovered) =>
+            attempts.updateAndGet(_ + 1).flatMap {
+              case 1 =>
+                IO.raiseError(
+                  new ScheduleImportFailure(
+                    "storage_rejected",
+                    "storage evidence is temporarily unavailable",
+                    Some(StorageAdmissionFailureKind.MeasurementUnavailable)
+                  )
+                )
+              case _ =>
+                markIdleRecovered(IO.pure(true)) *>
+                  healthy.get.flatMap(idleState.complete).void *>
+                  markReady *>
+                  healthy.get.flatMap(processedState.complete).void *>
+                  IO.never[Unit]
+            },
+          healthy,
+          logger,
+          None,
+          policy,
+          IO.sleep,
+          IO.pure(0.5)
+        )
+        .start
+      afterIdle <- idleState.get.timeout(1.second)
+      afterProcessing <- processedState.get.timeout(1.second)
+      _ <- fiber.cancel
+      _ <- IO {
+        assertEquals(afterIdle, false)
+        assertEquals(afterProcessing, true)
+      }
+    yield ()
+  }
+
+  test("idle database recovery requires a successful readiness check") {
+    val logger =
+      Slf4jLogger.getLoggerFromName[IO]("toolycity-realtime-database-idle-test")
+    val policy = RealtimeEventConsumer.SupervisorRetryPolicy(
+      1.millis,
+      2.millis,
+      0.0
+    )
+
+    for
+      healthy <- Ref.of[IO, Boolean](false)
+      attempts <- Ref.of[IO, Int](0)
+      failedProbeState <- Deferred[IO, Boolean]
+      passedProbeState <- Deferred[IO, Boolean]
+      fiber <- RealtimeEventConsumer
+        .superviseWorker(
+          "consumer",
+          (_, _, markIdleRecovered) =>
+            attempts.updateAndGet(_ + 1).flatMap {
+              case 1 =>
+                IO.raiseError(
+                  new java.sql.SQLTransientConnectionException(
+                    "injected temporary database outage"
+                  )
+                )
+              case _ =>
+                markIdleRecovered(IO.pure(false)) *>
+                  healthy.get.flatMap(failedProbeState.complete).void *>
+                  markIdleRecovered(IO.pure(true)) *>
+                  healthy.get.flatMap(passedProbeState.complete).void *>
+                  IO.never[Unit]
+            },
+          healthy,
+          logger,
+          None,
+          policy,
+          IO.sleep,
+          IO.pure(0.5)
+        )
+        .start
+      afterFailedProbe <- failedProbeState.get.timeout(1.second)
+      afterPassedProbe <- passedProbeState.get.timeout(1.second)
+      _ <- fiber.cancel
+      _ <- IO {
+        assertEquals(afterFailedProbe, false)
+        assertEquals(afterPassedProbe, true)
+      }
+    yield ()
+  }
+
+  test("Kafka recovers to verified idle readiness without input records") {
+    IntegrationServices.kafka.use { kafka =>
+      withDatabaseFixture { (database, _) =>
+        val logger = Slf4jLogger.getLoggerFromName[IO](
+          "toolycity-realtime-idle-recovery-test"
+        )
+        val retryPolicy = RealtimeEventConsumer.SupervisorRetryPolicy(
+          10.millis,
+          40.millis,
+          0.0
+        )
+
+        for
+          metrics <- IntegrationServices.runtimeMetrics
+          _ <- toolycity.KafkaTopicLifecycle.initializeTopics(
+            kafka.getBootstrapServers
+          )
+          attempts <- Ref.of[IO, Int](0)
+          failInitialAttempt = attempts.updateAndGet(_ + 1).flatMap {
+            case 1 =>
+              IO.raiseError[Unit](
+                new org.apache.kafka.common.errors.TimeoutException(
+                  "injected temporary Kafka startup outage"
+                )
+              )
+            case _ => IO.unit
+          }
+          _ <- RealtimeEventConsumer
+            .resourceWithRetry(
+              kafka.getBootstrapServers,
+              database,
+              logger,
+              Some(metrics),
+              retryPolicy,
+              IO.sleep,
+              IO.pure(0.5),
+              failInitialAttempt
+            )
+            .use { consumer =>
+              for
+                _ <- awaitWorkerEvent(
+                  metrics,
+                  "consumer",
+                  "temporary_failure",
+                  1L
+                )
+                _ <- awaitConsumerHealthy(consumer)
+                recoveries <- awaitWorkerEvent(
+                  metrics,
+                  "consumer",
+                  "recovered",
+                  1L
+                )
+                actualAttempts <- attempts.get
+                durableCounts <- counts(database)
+                _ <- IO {
+                  assert(actualAttempts >= 2)
+                  assertEquals(recoveries, 1L)
+                  assertEquals(durableCounts, (0L, 0L, 0L))
+                }
+              yield ()
+            }
+        yield ()
+      }
+    }
   }
 
   test("consumer recovers after a prolonged temporary database outage") {
@@ -4000,10 +4419,9 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                   }
                 }
               }
-              _ <- IO.blocking(
-                java.nio.file.Files.deleteIfExists(
-                  fixture.storageMeasurementPath
-                )
+              _ <- IntegrationServices.writeRecoverableStorageEvidenceGap(
+                fixture.storageMeasurementPath,
+                IntegrationServices.StorageEvidenceGap.PartialPhysicalWithoutIdentity
               )
               _ <- RealtimeEventConsumer
                 .resourceWithRetry(

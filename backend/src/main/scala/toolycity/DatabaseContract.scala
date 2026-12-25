@@ -3,7 +3,7 @@ package toolycity
 private[toolycity] object DatabaseContract:
   val schemaName = "toolycity"
   val migrationRole = "toolycity_migrator"
-  val requiredSchemaVersion = "29"
+  val requiredSchemaVersion = "30"
   val realtimeProjectionAdvisoryLock = "toolycity:realtime-projection-worker"
   val requiredPostgresMajor = 19
 

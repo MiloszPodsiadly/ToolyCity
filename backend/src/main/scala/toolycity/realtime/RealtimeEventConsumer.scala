@@ -7,6 +7,7 @@ import fs2.kafka.*
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Instant
+import org.apache.kafka.clients.consumer.OffsetAndMetadata
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.errors.RetriableException
 import org.typelevel.log4cats.Logger
@@ -95,6 +96,19 @@ object RealtimeEventConsumer:
       outcome: String
   )
 
+  private[realtime] final case class OffsetObservation(
+      assignedPartitions: Int,
+      lag: Option[Long],
+      hasGap: Boolean,
+      verified: Boolean
+  )
+
+  private final case class SupervisorState(
+      attempt: Long,
+      consecutiveFailures: Int,
+      lastFailure: Option[WorkerFailureClass]
+  )
+
   def resource(
       bootstrapServers: String,
       database: Database,
@@ -118,7 +132,8 @@ object RealtimeEventConsumer:
       metrics: Option[RuntimeMetrics],
       retryPolicy: SupervisorRetryPolicy,
       sleep: FiniteDuration => IO[Unit],
-      jitter: IO[Double]
+      jitter: IO[Double],
+      beforeAttempt: IO[Unit] = IO.unit
   ): Resource[IO, RealtimeEventConsumer] =
     for
       consumerHealthy <- Resource.eval(Ref.of[IO, Boolean](false))
@@ -135,7 +150,7 @@ object RealtimeEventConsumer:
       consumeFiber <- Resource.make(
         superviseWorker(
           "consumer",
-          (markReady, markConnected) =>
+          (markReady, markConnected, markIdleRecovered) =>
             consume(
               bootstrapServers,
               database,
@@ -144,7 +159,9 @@ object RealtimeEventConsumer:
               metrics,
               consumerHealthy,
               markReady,
-              markConnected
+              markConnected,
+              markIdleRecovered,
+              beforeAttempt
             ),
           consumerHealthy,
           logger,
@@ -157,7 +174,7 @@ object RealtimeEventConsumer:
       cleanupFiber <- Resource.make(
         superviseWorker(
           "receipt_cleanup",
-          (markReady, _) => cleanup(database, markReady),
+          (markReady, _, _) => cleanup(database, markReady),
           cleanupHealthy,
           logger,
           metrics,
@@ -206,9 +223,11 @@ object RealtimeEventConsumer:
       metrics: Option[RuntimeMetrics],
       consumerHealthy: Ref[IO, Boolean],
       markReady: IO[Unit],
-      markConnected: IO[Unit]
+      markConnected: IO[Unit],
+      markIdleRecovered: IO[Boolean] => IO[Unit],
+      beforeAttempt: IO[Unit]
   ): IO[Unit] =
-    KafkaConsumer
+    beforeAttempt *> KafkaConsumer
       .resource[IO, Array[Byte], Array[Byte]](
         settings(bootstrapServers)
       )
@@ -229,7 +248,9 @@ object RealtimeEventConsumer:
                 offsetGapDetected,
                 metrics,
                 consumerHealthy,
-                markConnected
+                markConnected,
+                markIdleRecovered,
+                database.ready
               )
             )
             .compile
@@ -241,58 +262,103 @@ object RealtimeEventConsumer:
       offsetGapDetected: Ref[IO, Boolean],
       metrics: Option[RuntimeMetrics],
       consumerHealthy: Ref[IO, Boolean],
-      markConnected: IO[Unit]
+      markConnected: IO[Unit],
+      markIdleRecovered: IO[Boolean] => IO[Unit],
+      databaseReady: IO[Boolean]
   ): Stream[IO, Unit] =
     def observe: IO[Unit] =
       consumer.assignment.flatMap { assigned =>
         val partitions =
           if assigned.nonEmpty then assigned.toSet else ExpectedPartitions
         if partitions.isEmpty then
-          IO(metrics.foreach(_.realtimeKafkaConsumerSnapshot(0, Some(0L))))
+          IO(metrics.foreach(_.realtimeKafkaConsumerSnapshot(0, Some(0L)))) *>
+            consumerHealthy.set(false)
         else
           for
             beginning <- consumer.beginningOffsets(partitions)
             committed <- consumer.committed(partitions)
             ending <- consumer.endOffsets(partitions)
-            gap = partitions.exists { partition =>
-              val firstAvailable = beginning.getOrElse(partition, 0L)
-              committed
-                .get(partition)
-                .flatMap(Option(_))
-                .exists(_.offset() < firstAvailable)
-            }
-            lag = partitions.iterator.map { partition =>
-              val firstAvailable = beginning.getOrElse(partition, 0L)
-              val durableNext = committed
-                .get(partition)
-                .flatMap(Option(_))
-                .fold(firstAvailable)(_.offset())
-              val retainedNext = math.max(durableNext, firstAvailable)
-              math.max(
-                0L,
-                ending.getOrElse(partition, retainedNext) - retainedNext
-              )
-            }.sum
+            assignmentAfterQueries <- consumer.assignment
+            observation = offsetObservation(
+              assigned.toSet,
+              partitions,
+              assignmentAfterQueries.toSet,
+              beginning,
+              committed,
+              ending
+            )
             _ <- IO(
               metrics.foreach(
-                _.realtimeKafkaConsumerSnapshot(assigned.size, Some(lag))
+                _.realtimeKafkaConsumerSnapshot(
+                  observation.assignedPartitions,
+                  observation.lag
+                )
               )
             )
             firstGap <- offsetGapDetected.modify { previous =>
-              if gap && !previous then true -> true
+              if observation.hasGap && !previous then true -> true
               else previous -> false
             }
+            gapLatched <- offsetGapDetected.get
             _ <-
               if firstGap then
                 IO(metrics.foreach(_.realtimeKafkaOffsetGapDetected()))
               else IO.unit
             _ <-
-              if assigned.nonEmpty && !gap then markConnected
+              if observation.verified && !gapLatched then
+                markConnected *>
+                  (if observation.lag.contains(0L) then
+                     markIdleRecovered(databaseReady)
+                   else IO.unit)
               else consumerHealthy.set(false)
           yield ()
       }
     Stream.eval(observe).drain ++
       Stream.awakeEvery[IO](LagMonitoringInterval).evalMap(_ => observe)
+
+  private[realtime] def offsetObservation(
+      assigned: Set[TopicPartition],
+      observedPartitions: Set[TopicPartition],
+      assignmentAfterQueries: Set[TopicPartition],
+      beginning: Map[TopicPartition, Long],
+      committed: Map[TopicPartition, OffsetAndMetadata],
+      ending: Map[TopicPartition, Long]
+  ): OffsetObservation =
+    val hasGap = observedPartitions.exists { partition =>
+      beginning.get(partition).exists { firstAvailable =>
+        committed
+          .get(partition)
+          .flatMap(Option(_))
+          .exists(_.offset() < firstAvailable)
+      }
+    }
+    val lags = observedPartitions.toVector.map { partition =>
+      for
+        firstAvailable <- beginning.get(partition)
+        lastAvailable <- ending.get(partition)
+        if firstAvailable >= 0L && lastAvailable >= firstAvailable
+        durableNext = committed
+          .get(partition)
+          .flatMap(Option(_))
+          .fold(firstAvailable)(_.offset())
+        if durableNext >= 0L && durableNext <= lastAvailable
+        retainedNext = math.max(durableNext, firstAvailable)
+      yield lastAvailable - retainedNext
+    }
+    val lag =
+      if lags.forall(_.nonEmpty) then
+        try Some(lags.flatten.foldLeft(0L)(Math.addExact))
+        catch case _: ArithmeticException => None
+      else None
+    val assignmentStable = assigned == assignmentAfterQueries
+    val evidenceCoversAssignment = observedPartitions == assigned
+    OffsetObservation(
+      assigned.size,
+      lag,
+      hasGap,
+      assigned.nonEmpty && assignmentStable && evidenceCoversAssignment &&
+        lag.nonEmpty && !hasGap
+    )
 
   private def processRecord(
       database: Database,
@@ -782,7 +848,7 @@ object RealtimeEventConsumer:
 
   private[realtime] def superviseWorker(
       name: String,
-      worker: (IO[Unit], IO[Unit]) => IO[Unit],
+      worker: (IO[Unit], IO[Unit], IO[Boolean] => IO[Unit]) => IO[Unit],
       healthy: Ref[IO, Boolean],
       logger: Logger[IO],
       metrics: Option[RuntimeMetrics],
@@ -790,65 +856,141 @@ object RealtimeEventConsumer:
       sleep: FiniteDuration => IO[Unit],
       jitter: IO[Double]
   ): IO[Unit] =
-    Ref.of[IO, Int](0).flatMap { consecutiveFailures =>
-      val markReady =
-        consecutiveFailures.getAndSet(0).flatMap { failures =>
-          healthy.set(true) *>
-            (if failures <= 0 then IO.unit
-             else
-               IO(metrics.foreach(_.realtimeWorkerEvent(name, "recovered"))) *>
-                 logger.info(s"Realtime $name recovered and ready"))
+    Ref.of[IO, SupervisorState](SupervisorState(0L, 0, None)).flatMap { state =>
+      def reportRecovery(failures: Int): IO[Unit] =
+        healthy.set(true) *>
+          (if failures <= 0 then IO.unit
+           else
+             IO(metrics.foreach(_.realtimeWorkerEvent(name, "recovered"))) *>
+               logger.info(s"Realtime $name recovered and ready"))
+
+      def markReady(attempt: Long): IO[Unit] =
+        state
+          .modify { current =>
+            if current.attempt != attempt then current -> None
+            else
+              current.copy(
+                consecutiveFailures = 0,
+                lastFailure = None
+              ) -> Some(current.consecutiveFailures)
+          }
+          .flatMap(_.fold(IO.unit)(reportRecovery))
+
+      def markConnected(attempt: Long): IO[Unit] =
+        state.get.flatMap { current =>
+          if current.attempt == attempt &&
+            current.consecutiveFailures == 0 && current.lastFailure.isEmpty
+          then healthy.set(true)
+          else IO.unit
         }
 
-      val markConnected =
-        consecutiveFailures.get.flatMap { failures =>
-          if failures == 0 then healthy.set(true) else IO.unit
+      def markIdleRecovered(
+          attempt: Long,
+          databaseReady: IO[Boolean]
+      ): IO[Unit] =
+        state.get.flatMap { current =>
+          val failureClass = current.lastFailure
+          val dependencyReady =
+            if current.attempt != attempt ||
+              current.consecutiveFailures <= 0
+            then None
+            else
+              failureClass match
+                case Some(WorkerFailureClass.KafkaDependency) =>
+                  Some(IO.pure(true))
+                case Some(WorkerFailureClass.DatabaseDependency) =>
+                  Some(databaseReady.handleError(_ => false))
+                case _ => None
+          dependencyReady.fold(IO.unit) { check =>
+            check.flatMap {
+              case false => IO.unit
+              case true  =>
+                state
+                  .modify { latest =>
+                    if latest.attempt == attempt &&
+                      latest.lastFailure == failureClass &&
+                      latest.consecutiveFailures > 0
+                    then
+                      latest.copy(
+                        consecutiveFailures = 0,
+                        lastFailure = None
+                      ) -> Some(latest.consecutiveFailures)
+                    else latest -> None
+                  }
+                  .flatMap(_.fold(IO.unit)(reportRecovery))
+            }
+          }
         }
 
       def loop: IO[Unit] = IO.defer {
-        healthy.set(false) *> worker(markReady, markConnected).attempt.flatMap {
-          case Left(error) =>
-            val failureClass = classifyWorkerFailure(error)
-            val isRecoverable = failureClass != WorkerFailureClass.Fatal
-            IO(
-              metrics.foreach(
-                _.realtimeWorkerEvent(
-                  name,
-                  if isRecoverable then "temporary_failure" else "fatal_failure"
-                )
-              )
-            ) *> healthy.set(false) *>
-              (if isRecoverable then
-                 consecutiveFailures
-                   .modify(current => (current + 1, current))
-                   .flatMap { failuresBeforeThisAttempt =>
-                     jitter
-                       .map(
-                         retryPolicy.delayAfter(failuresBeforeThisAttempt, _)
-                       )
-                       .flatMap { delay =>
-                         IO(
-                           metrics
-                             .foreach(_.realtimeWorkerEvent(name, "restart"))
-                         ) *>
-                           logger.warn(
-                             s"Realtime $name failed temporarily " +
-                               s"(${failureClass.toString}, ${error.getClass.getSimpleName}); " +
-                               s"retrying in ${delay.toMillis}ms"
-                           ) *> sleep(delay) *> loop
-                       }
-                   }
-               else
-                 logger.error(
-                   s"Realtime $name stopped on a permanent failure " +
-                     s"(${error.getClass.getSimpleName})"
-                 ))
-          case Right(_) =>
+        state
+          .updateAndGet(current =>
+            current.copy(attempt = Math.addExact(current.attempt, 1L))
+          )
+          .flatMap { attemptState =>
+            val attempt = attemptState.attempt
+            val ready = markReady(attempt)
+            val connected = markConnected(attempt)
+            val idleRecovered = (databaseReady: IO[Boolean]) =>
+              markIdleRecovered(attempt, databaseReady)
             healthy.set(false) *>
-              logger.error(
-                s"Realtime $name stopped unexpectedly"
-              )
-        }
+              worker(ready, connected, idleRecovered).attempt.flatMap {
+                case Left(error) =>
+                  val failureClass = classifyWorkerFailure(error)
+                  val isRecoverable = failureClass != WorkerFailureClass.Fatal
+                  state
+                    .modify { current =>
+                      if current.attempt != attempt then
+                        current -> current.consecutiveFailures
+                      else
+                        current.copy(
+                          consecutiveFailures = current.consecutiveFailures + 1,
+                          lastFailure = Some(failureClass)
+                        ) -> current.consecutiveFailures
+                    }
+                    .flatMap { failuresBeforeThisAttempt =>
+                      IO(
+                        metrics.foreach(
+                          _.realtimeWorkerEvent(
+                            name,
+                            if isRecoverable then "temporary_failure"
+                            else "fatal_failure"
+                          )
+                        )
+                      ) *> healthy.set(false) *>
+                        (if isRecoverable then
+                           jitter
+                             .map(
+                               retryPolicy.delayAfter(
+                                 failuresBeforeThisAttempt,
+                                 _
+                               )
+                             )
+                             .flatMap { delay =>
+                               IO(
+                                 metrics.foreach(
+                                   _.realtimeWorkerEvent(name, "restart")
+                                 )
+                               ) *>
+                                 logger.warn(
+                                   s"Realtime $name failed temporarily " +
+                                     s"(${failureClass.toString}, ${error.getClass.getSimpleName}); " +
+                                     s"retrying in ${delay.toMillis}ms"
+                                 ) *> sleep(delay) *> loop
+                             }
+                         else
+                           logger.error(
+                             s"Realtime $name stopped on a permanent failure " +
+                               s"(${error.getClass.getSimpleName})"
+                           ))
+                    }
+                case Right(_) =>
+                  healthy.set(false) *>
+                    logger.error(
+                      s"Realtime $name stopped unexpectedly"
+                    )
+              }
+          }
       }
       loop
     }

@@ -83,7 +83,7 @@ class RuntimeSuite extends CatsEffectSuite:
           KafkaTopicLifecycle.topicNames
         )
         first <- migrate
-        _ = assertEquals(first, 29)
+        _ = assertEquals(first, 30)
         _ <- app.use { server =>
           for
             _ <- RuntimeChecks.awaitReady(http, server, 200)

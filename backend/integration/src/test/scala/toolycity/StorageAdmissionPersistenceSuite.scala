@@ -15,6 +15,8 @@ import toolycity.domain.*
 import toolycity.persistence.{
   AdvisoryLockCapacityExceeded,
   JdbcTransactionRunner,
+  ScheduleImportFailure,
+  StorageAdmissionFailureKind,
   StorageReservationGate
 }
 
@@ -89,6 +91,81 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
               )
             }
           }
+      yield ()
+    }
+  }
+
+  test(
+    "parser-valid incomplete storage evidence is a recoverable denial and cannot replace the accepted sample"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val dataset = right(
+        DatasetId.from(
+          right(ProviderId.from("storage-evidence-provider")),
+          "storage-evidence-dataset"
+        )
+      )
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          for
+            accepted <- db.storageAdmission.reserve(
+              UUID.randomUUID(),
+              dataset,
+              1L,
+              1000L
+            )
+            _ <- accepted.release
+            originalSample <- acceptedStorageMeasurement(db)
+            gaps = Vector(
+              IntegrationServices.StorageEvidenceGap.PartialPhysicalWithoutIdentity ->
+                StorageAdmissionFailureKind.MeasurementIncomplete,
+              IntegrationServices.StorageEvidenceGap.UnavailableFilesystem ->
+                StorageAdmissionFailureKind.MeasurementUnavailable,
+              IntegrationServices.StorageEvidenceGap.PartialFilesystem ->
+                StorageAdmissionFailureKind.MeasurementIncomplete,
+              IntegrationServices.StorageEvidenceGap.MissingPostgresAllocation ->
+                StorageAdmissionFailureKind.MeasurementIncomplete,
+              IntegrationServices.StorageEvidenceGap.PartialWithConflictingDatabaseIdentity ->
+                StorageAdmissionFailureKind.IntegrityViolation
+            )
+            _ <- gaps.traverse_ { (gap, expectedKind) =>
+              val deniedId = UUID.randomUUID()
+              for
+                _ <- IntegrationServices.restoreStorageMeasurementIdentity(
+                  fixture
+                )
+                _ <- IntegrationServices.writeRecoverableStorageEvidenceGap(
+                  fixture.storageMeasurementPath,
+                  gap
+                )
+                denied <- db.storageAdmission
+                  .reserve(deniedId, dataset, 1L, 1000L)
+                  .attempt
+                currentSample <- acceptedStorageMeasurement(db)
+                reservationCount <- storageReservationCount(db, deniedId)
+                _ <- IO {
+                  val actualKind = denied.left.toOption.collect {
+                    case failure: ScheduleImportFailure =>
+                      failure.storageAdmissionFailure
+                  }.flatten
+                  assertEquals(actualKind, Some(expectedKind))
+                  assertEquals(currentSample, originalSample)
+                  assertEquals(reservationCount, 0L)
+                }
+              yield ()
+            }
+            _ <- IntegrationServices.restoreStorageMeasurementIdentity(fixture)
+            recovered <- db.storageAdmission.reserve(
+              UUID.randomUUID(),
+              dataset,
+              1L,
+              1000L
+            )
+            _ <- recovered.release
+          yield ()
+        }
       yield ()
     }
   }
@@ -974,6 +1051,40 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
         Using.resource(statement.executeQuery()) { result =>
           if result.next() then result.getLong(1)
           else throw new IllegalStateException("storage counter is unavailable")
+        }
+      }
+    }
+
+  private def acceptedStorageMeasurement(db: Database): IO[String] =
+    db.transaction { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          """SELECT concat_ws('|', sampled_at::text, project_name,
+            |storage_identity, database_incarnation_id::text,
+            |persistent_inventory_identity, observed_bytes::text,
+            |postgres_bytes::text, available_bytes::text,
+            |covered_growth_watermark::text)
+            |FROM toolycity.storage_budget_state WHERE singleton""".stripMargin
+        )
+      ) { statement =>
+        Using.resource(statement.executeQuery()) { result =>
+          if result.next() then result.getString(1)
+          else throw new IllegalStateException("storage budget row is missing")
+        }
+      }
+    }
+
+  private def storageReservationCount(db: Database, id: UUID): IO[Long] =
+    db.transaction { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          "SELECT count(*) FROM toolycity.storage_reservation WHERE reservation_id = ?"
+        )
+      ) { statement =>
+        statement.setObject(1, id)
+        Using.resource(statement.executeQuery()) { result =>
+          if result.next() then result.getLong(1)
+          else throw new IllegalStateException("reservation count is missing")
         }
       }
     }
