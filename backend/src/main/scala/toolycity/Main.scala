@@ -13,7 +13,17 @@ import toolycity.provider.krakow.{
   KrakowValidationSessionConfig,
   KrakowValidationSessionReport
 }
-import toolycity.realtime.{RealtimeEventConsumer, RealtimeProjectionWorker}
+import toolycity.realtime.{
+  RealtimeEventConsumer,
+  RealtimeEventPublisher,
+  RealtimeProjectionWorker,
+  ProviderIngestionRuntime,
+  RealtimeKafkaStorageAdmission,
+  RealtimeSnapshotAdmission,
+  RetentionWorker,
+  TripLifecycleWorker
+}
+import toolycity.provider.warsaw.WarsawGpsProvider
 
 object Main extends IOApp:
   def server(
@@ -53,10 +63,11 @@ object Main extends IOApp:
         config <- AppConfig.load
         database <- DatabaseConfig.load
         messaging <- MessagingConfig.load
+        warsawGps <- WarsawGpsRuntimeConfig.load
         _ <- validateRuntimeDeadlines(config, database)
         code <- server(
           config,
-          metrics => dependencies(database, messaging, metrics)
+          metrics => dependencies(database, messaging, metrics, warsawGps)
         ).useForever
       yield code
     case "migrate" :: Nil =>
@@ -214,7 +225,8 @@ object Main extends IOApp:
   private[toolycity] def dependencies(
       database: DatabaseConfig,
       messaging: MessagingConfig,
-      metrics: RuntimeMetrics
+      metrics: RuntimeMetrics,
+      warsawGps: WarsawGpsRuntimeConfig = WarsawGpsRuntimeConfig.disabled
   ): Resource[IO, Map[Dependency, IO[Boolean]]] =
     for
       pool <- Database.resource(database, metrics, metrics)
@@ -250,13 +262,134 @@ object Main extends IOApp:
             )
             .map(Some(_))
         else Resource.pure[IO, Option[RealtimeEventConsumer]](None)
+      tripLifecycle <-
+        if messaging.realtimeProcessingEnabled then
+          TripLifecycleWorker
+            .resource(
+              pool,
+              Slf4jLogger.getLoggerFromName[IO]("toolycity.trip-lifecycle"),
+              Some(metrics)
+            )
+            .map(Some(_))
+        else Resource.pure[IO, Option[TripLifecycleWorker]](None)
+      retention <- RetentionWorker.resource(
+        pool,
+        Slf4jLogger.getLoggerFromName[IO]("toolycity.retention"),
+        Some(metrics)
+      )
+      _ <- warsawGpsRuntime(
+        pool,
+        messaging,
+        metrics,
+        warsawGps,
+        realtime.fold(IO.pure(false))(_.healthy),
+        projector.fold(IO.pure(false))(_.healthy)
+      )
     yield Map(
       Dependency.Postgres -> pool.ready,
       Dependency.Kafka -> kafka.describeCluster.nodes.map(_.nonEmpty),
       Dependency.Redis -> redis.ping.map(_ == "PONG"),
       Dependency.RealtimeConsumer -> realtime.fold(IO.pure(false))(_.healthy),
-      Dependency.RealtimeProjection -> projector.fold(IO.pure(false))(_.healthy)
+      Dependency.RealtimeProjection -> projector.fold(IO.pure(false))(
+        _.healthy
+      ),
+      Dependency.RealtimeTripLifecycle -> tripLifecycle
+        .fold(IO.pure(false))(_.healthy),
+      Dependency.RetentionWorker -> retention.healthy
     )
+
+  private def warsawGpsRuntime(
+      database: Database,
+      messaging: MessagingConfig,
+      metrics: RuntimeMetrics,
+      config: WarsawGpsRuntimeConfig,
+      consumerReady: IO[Boolean],
+      projectionReady: IO[Boolean]
+  ): Resource[IO, Unit] =
+    val logger = Slf4jLogger.getLoggerFromName[IO]("toolycity.provider.warsaw")
+    def awaitPipelineReadiness: IO[Unit] =
+      (consumerReady, projectionReady).mapN(_ && _).flatMap {
+        case true  => IO.unit
+        case false => IO.sleep(1.second) *> awaitPipelineReadiness
+      }
+    if !config.enabled then
+      Resource.eval(logger.info("Warsaw GPS provider status=disabled"))
+    else if !config.ready then
+      Resource.eval(
+        logger.warn(
+          s"Warsaw GPS provider status=awaiting_authorization blockers=${config.activationBlockers.mkString(",")}"
+        )
+      )
+    else if !messaging.realtimeProcessingEnabled then
+      Resource.eval(
+        logger.warn(
+          "Warsaw GPS provider status=blocked reason=realtime_pipeline_disabled"
+        )
+      )
+    else
+      config.activeApiKey match
+        case None =>
+          Resource.eval(
+            logger.warn(
+              "Warsaw GPS provider status=awaiting_authorization blockers=api_key_missing_or_invalid"
+            )
+          )
+        case Some(apiKey) =>
+          database.providerIngestionOwnership.flatMap {
+            case false =>
+              Resource.eval(
+                logger.warn(
+                  "Warsaw GPS provider status=owned_by_another_runtime"
+                )
+              )
+            case true =>
+              for
+                provider <- WarsawGpsProvider.resource(
+                  apiKey,
+                  sourceApproved = true
+                )
+                _ <- Resource.eval(
+                  WarsawProviderBootstrap.registerIfMissing(
+                    database,
+                    provider.metadata
+                  )
+                )
+                publisher <- RealtimeEventPublisher.resource(
+                  messaging.broker.toString,
+                  RealtimeSnapshotAdmission.fromCatalog(database.catalog),
+                  RealtimeKafkaStorageAdmission.fromStorageController(
+                    database.storageAdmission,
+                    messaging.topicReplicationFactor
+                  ),
+                  Some(metrics)
+                )
+                feeds <- Resource.eval(
+                  IO.fromEither(
+                    WarsawGpsIngestionFeeds
+                      .create(
+                        provider,
+                        config.enabledFeeds,
+                        config.pollIntervalSeconds.seconds
+                      )
+                      .leftMap(new IllegalArgumentException(_))
+                  )
+                )
+                _ <- Resource.eval(
+                  logger.info(
+                    s"Warsaw GPS provider status=configured mode=positions_only " +
+                      s"trip_matching=unresolved feeds=${config.enabledFeeds.map(_.suffix).sorted.mkString(",")}"
+                  )
+                )
+                _ <- ProviderIngestionRuntime.resource(
+                  feeds,
+                  publisher.publish,
+                  logger,
+                  config.pollIntervalSeconds.seconds,
+                  database.storageAdmission.verifyRealtimeEvidence,
+                  awaitPipelineReadiness
+                )
+              yield ()
+          }
 
   private def validateRuntimeDeadlines(
       config: AppConfig,

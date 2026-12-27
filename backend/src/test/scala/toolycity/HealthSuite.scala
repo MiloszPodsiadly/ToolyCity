@@ -194,6 +194,14 @@ class HealthSuite extends CatsEffectSuite:
       _ = metrics.sessionLockSnapshot(1, 2)
       _ = metrics.retentionCompleted(TelemetryOutcome.Success, 5L, 2_000_000L)
       _ = metrics.retentionCompleted(TelemetryOutcome.Failure, 0L, 1_000_000L)
+      _ = metrics.retentionWorkerCycleCompleted(
+        true,
+        3_000_000L,
+        2,
+        1,
+        1,
+        Some(45L)
+      )
       _ = metrics.importCompleted(TelemetryOutcome.Success, 3_000_000_000L)
       _ = metrics.importCompleted(TelemetryOutcome.Failure, 1_000_000L)
       _ = metrics.importPhase(ScheduleImportMetricPhase.Begun)
@@ -241,6 +249,26 @@ class HealthSuite extends CatsEffectSuite:
         )
       )
       _ = assert(body.contains("toolycity_retention_deleted_rows_total 5"))
+      _ = assert(
+        body.contains(
+          "toolycity_trip_lifecycle_retention_details_deleted_total 2"
+        )
+      )
+      _ = assert(
+        body.contains(
+          "toolycity_trip_lifecycle_retention_summaries_deleted_total 1"
+        )
+      )
+      _ = assert(
+        body.contains(
+          "toolycity_trip_lifecycle_retention_markers_deleted_total 1"
+        )
+      )
+      _ = assert(
+        body.contains(
+          "toolycity_trip_lifecycle_retention_oldest_due_age_seconds 45"
+        )
+      )
       _ = assert(
         body.contains("toolycity_schedule_imports_total{outcome=\"success\"} 1")
       )

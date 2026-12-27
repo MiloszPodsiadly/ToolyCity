@@ -28,8 +28,9 @@ final class ScheduleRepository private (
       connection,
       """INSERT INTO toolycity.schedule_version
         |  (provider_id, dataset_id, version_id, source_version_label, published_at,
-        |   retrieved_at, effective_start, effective_end, time_zone_id)
-        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
+        |   retrieved_at, effective_start, effective_end, time_zone_id,
+        |   source_uri, source_archive_sha256, attributions_csv, licenses_csv)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
     ) { statement =>
       bindVersion(statement, version.id)
       setOptionalString(statement, 4, version.sourceVersionLabel)
@@ -43,7 +44,32 @@ final class ScheduleRepository private (
           statement.setNull(7, Types.DATE)
           statement.setNull(8, Types.DATE)
       setOptionalString(statement, 9, datasetZone.map(_.getId))
+      version.sourceProvenance match
+        case Some(provenance) =>
+          setOptionalString(statement, 10, provenance.sourceUri.map(_.toString))
+          setOptionalString(statement, 11, provenance.archiveSha256)
+          setOptionalString(statement, 12, provenance.attributionsCsv)
+          setOptionalString(statement, 13, provenance.licensesCsv)
+        case None =>
+          (10 to 13).foreach(statement.setNull(_, Types.VARCHAR))
     }
+    version.sourceProvenance.foreach(_.terms.zipWithIndex.foreach {
+      case (term, index) =>
+        execute(
+          connection,
+          """INSERT INTO toolycity.schedule_version_source_terms
+          |  (provider_id, dataset_id, version_id, term_ordinal, terms_uri,
+          |   applies_to, terms_version, publisher_declared)
+          |VALUES (?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
+        ) { statement =>
+          bindVersion(statement, version.id)
+          statement.setInt(4, index)
+          statement.setString(5, term.uri.toString)
+          statement.setString(6, term.appliesTo)
+          setOptionalString(statement, 7, term.version)
+          statement.setBoolean(8, term.publisherDeclared)
+        }
+    })
 
   private[persistence] def validateVersion(
       connection: Connection,
@@ -77,7 +103,8 @@ final class ScheduleRepository private (
     query(
       connection,
       """SELECT source_version_label, published_at, retrieved_at,
-        |  effective_start, effective_end, time_zone_id
+        |  effective_start, effective_end, time_zone_id, source_uri,
+        |  source_archive_sha256, attributions_csv, licenses_csv
         |FROM toolycity.schedule_version_readable
         |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?""".stripMargin
     )(statement => bindVersion(statement, id)) { result =>
@@ -98,10 +125,56 @@ final class ScheduleRepository private (
           readInstant(result, 2),
           readInstant(result, 3),
           period,
-          storedZone
+          storedZone,
+          readSourceProvenance(
+            connection,
+            id,
+            optional(result, 7),
+            optional(result, 8),
+            optional(result, 9),
+            optional(result, 10)
+          )
         )
       )
     }.headOption
+
+  private def readSourceProvenance(
+      connection: Connection,
+      id: ScheduleVersionId,
+      sourceUri: Option[String],
+      archiveSha256: Option[String],
+      attributionsCsv: Option[String],
+      licensesCsv: Option[String]
+  ): Option[ScheduleSourceProvenance] =
+    val terms = query(
+      connection,
+      """SELECT terms_uri, applies_to, terms_version, publisher_declared
+        |FROM toolycity.schedule_version_source_terms_readable
+        |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?
+        |ORDER BY term_ordinal""".stripMargin
+    )(statement => bindVersion(statement, id)) { result =>
+      ScheduleSourceTermsReference(
+        java.net.URI.create(result.getString(1)),
+        result.getString(2),
+        optional(result, 3),
+        result.getBoolean(4)
+      )
+    }
+    if sourceUri.isEmpty && archiveSha256.isEmpty && attributionsCsv.isEmpty &&
+      licensesCsv.isEmpty && terms.isEmpty
+    then None
+    else
+      Some(
+        valid(
+          ScheduleSourceProvenance.from(
+            sourceUri.map(java.net.URI.create),
+            archiveSha256,
+            terms,
+            attributionsCsv,
+            licensesCsv
+          )
+        )
+      )
 
   private[persistence] def putAgency(
       versionId: ScheduleVersionId,

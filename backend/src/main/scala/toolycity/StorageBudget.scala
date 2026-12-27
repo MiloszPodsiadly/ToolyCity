@@ -40,6 +40,7 @@ enum StorageGrowthRejectionKind:
   case EvidenceUnavailable
   case EvidenceStale
   case EvidenceIncomplete
+  case EvidenceInvalid
   case CapacityLimited
   case InvalidRequest
   case IdentityMismatch
@@ -113,6 +114,17 @@ final class StorageBudget private (
       growthRejection(
         StorageGrowthRejectionKind.IdentityMismatch,
         "storage measurement belongs to a different Compose project"
+      )
+    else if measurement.completeness == MeasurementCompleteness.Invalid then
+      growthRejection(
+        StorageGrowthRejectionKind.EvidenceInvalid,
+        "storage measurement contains invalid evidence"
+      )
+    else if measurement.completeness == MeasurementCompleteness.Unavailable
+    then
+      growthRejection(
+        StorageGrowthRejectionKind.EvidenceUnavailable,
+        "storage evidence is unavailable"
       )
     else if measurement.completeness != MeasurementCompleteness.Complete ||
       measurement.inventoryStatus != "complete"
@@ -224,66 +236,118 @@ final class StorageBudget private (
       maximumRetainedBytes: Long,
       consumedSinceSample: Long,
       outstandingReservations: Long
-  ): Either[String, KafkaStorageGrowthProjection] =
-    if measurement == null then Left("storage evidence is unavailable")
+  ): Either[StorageGrowthRejection, KafkaStorageGrowthProjection] =
+    if measurement == null then
+      growthRejection(
+        StorageGrowthRejectionKind.EvidenceUnavailable,
+        "storage evidence is unavailable"
+      )
     else if measurement.projectName != expectedProjectName then
-      Left("storage measurement belongs to a different Compose project")
+      growthRejection(
+        StorageGrowthRejectionKind.IdentityMismatch,
+        "storage measurement belongs to a different Compose project"
+      )
+    else if measurement.completeness == MeasurementCompleteness.Invalid then
+      growthRejection(
+        StorageGrowthRejectionKind.EvidenceInvalid,
+        "storage measurement contains invalid evidence"
+      )
+    else if measurement.completeness == MeasurementCompleteness.Unavailable
+    then
+      growthRejection(
+        StorageGrowthRejectionKind.EvidenceUnavailable,
+        "storage evidence is unavailable"
+      )
     else if measurement.completeness != MeasurementCompleteness.Complete ||
       measurement.inventoryStatus != "complete"
-    then Left("complete storage evidence is required for Kafka growth")
+    then
+      growthRejection(
+        StorageGrowthRejectionKind.EvidenceIncomplete,
+        "complete storage evidence is required for Kafka growth"
+      )
     else if measurement.coveredGrowthWatermark.isEmpty then
-      Left("storage growth coverage is unavailable")
+      growthRejection(
+        StorageGrowthRejectionKind.EvidenceIncomplete,
+        "storage growth coverage is unavailable"
+      )
     else if measurement.spaceAvailability.status != "available" ||
       measurement.spaceAvailability.availableBytes.isEmpty ||
       measurement.spaceAvailability.coveredVolumes !=
         measurement.spaceAvailability.expectedVolumes
-    then Left("filesystem free-space evidence is incomplete")
-    else if maximumRetainedBytes <= 0L || consumedSinceSample < 0L ||
-      outstandingReservations < 0L
-    then Left("Kafka storage growth estimate is invalid")
+    then
+      growthRejection(
+        StorageGrowthRejectionKind.EvidenceIncomplete,
+        "filesystem free-space evidence is incomplete"
+      )
+    else if maximumRetainedBytes <= 0L then
+      growthRejection(
+        StorageGrowthRejectionKind.InvalidRequest,
+        "Kafka storage growth estimate is invalid"
+      )
+    else if consumedSinceSample < 0L || outstandingReservations < 0L then
+      growthRejection(
+        StorageGrowthRejectionKind.IntegrityViolation,
+        "stored storage reservations are invalid"
+      )
     else
       val projected = for
         current <- measurement.observedAllocatedBytes.toRight(
-          "complete allocated storage total is unavailable"
+          StorageGrowthRejection(
+            StorageGrowthRejectionKind.EvidenceIncomplete,
+            "complete allocated storage total is unavailable"
+          )
         )
         kafka <- measurement.allocatedBytesByService
           .get("kafka")
           .toRight(
-            "Kafka storage allocation is unavailable"
+            StorageGrowthRejection(
+              StorageGrowthRejectionKind.EvidenceIncomplete,
+              "Kafka storage allocation is unavailable"
+            )
           )
         available <- measurement.spaceAvailability.availableBytes.toRight(
-          "filesystem free-space evidence is unavailable"
+          StorageGrowthRejection(
+            StorageGrowthRejectionKind.EvidenceIncomplete,
+            "filesystem free-space evidence is unavailable"
+          )
         )
         total <- checkedSum(
           current,
           consumedSinceSample,
           outstandingReservations,
           maximumRetainedBytes
-        ).left.map(_.message)
-        kafkaTotal <- checkedSum(kafka, maximumRetainedBytes).left.map(
-          _.message
         )
+        kafkaTotal <- checkedSum(kafka, maximumRetainedBytes)
         pendingAndGrowth <- checkedSum(
           consumedSinceSample,
           outstandingReservations,
           maximumRetainedBytes
-        ).left.map(_.message)
+        )
         freeAfter = available - pendingAndGrowth
         projectedStatus = status(Some(total))
         _ <- Either.cond(
           freeAfter >= allocation.reserve,
           (),
-          "filesystem free-space reserve would be breached"
+          StorageGrowthRejection(
+            StorageGrowthRejectionKind.CapacityLimited,
+            "filesystem free-space reserve would be breached"
+          )
         )
         _ <- Either.cond(
           kafkaTotal <= allocation.kafka,
           (),
-          "Kafka storage allocation would be exceeded"
+          StorageGrowthRejection(
+            StorageGrowthRejectionKind.CapacityLimited,
+            "Kafka storage allocation would be exceeded"
+          )
         )
         _ <- Either.cond(
           allowedStatus(StorageGrowthKind.KafkaRetention, projectedStatus),
           (),
-          "projected storage pressure denies Kafka growth"
+          StorageGrowthRejection(
+            StorageGrowthRejectionKind.CapacityLimited,
+            "projected storage pressure denies Kafka growth"
+          )
         )
       yield KafkaStorageGrowthProjection(
         total,

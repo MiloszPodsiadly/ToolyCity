@@ -94,10 +94,12 @@ final class ScheduleImportRepository private (
     transactions: JdbcTransactionRunner,
     schedules: ScheduleRepository
 ):
-  private val CurrentContentIdentityVersion = 2
+  private val CurrentContentIdentityVersion = 3
   private val PreAccessibilityContentIdentityVersion = 1
+  private val PreProvenanceContentIdentityVersion = 2
   private val SupportedContentIdentityVersions = Set(
     PreAccessibilityContentIdentityVersion,
+    PreProvenanceContentIdentityVersion,
     CurrentContentIdentityVersion
   )
 
@@ -515,14 +517,20 @@ final class ScheduleImportRepository private (
               "limit_exceeded",
               "concurrent schedule import limit reached"
             )
+          val sourceTermsRows = version.sourceProvenance.fold(0L)(
+            _.terms.size.toLong
+          )
+          val sourceProvenanceBytes = version.sourceProvenance.fold(0L)(
+            _.estimatedStorageBytes
+          )
           StorageReservationGate.consume(
             connection,
             reservationId,
             "schedule_import",
             attemptId.toString,
             fenceEpoch,
-            1L,
-            8192L
+            Math.addExact(1L, sourceTermsRows),
+            Math.addExact(8192L, sourceProvenanceBytes)
           )
           insertAttempt(connection, attemptId, owner, version)
           schedules.putVersion(connection, version)
@@ -1718,8 +1726,17 @@ final class ScheduleImportRepository private (
     val digest = MessageDigest.getInstance("SHA-256")
     val metadata = queryOne(
       connection,
-      """SELECT provider_id, dataset_id, source_version_label, effective_start,
-        |effective_end, time_zone_id FROM toolycity.schedule_import_attempt WHERE attempt_id = ?""".stripMargin
+      """SELECT attempt.provider_id, attempt.dataset_id,
+        |attempt.source_version_label, attempt.effective_start,
+        |attempt.effective_end, attempt.time_zone_id,
+        |version.source_uri, version.attributions_csv,
+        |version.licenses_csv
+        |FROM toolycity.schedule_import_attempt AS attempt
+        |JOIN toolycity.schedule_version AS version
+        |  ON version.provider_id = attempt.provider_id
+        | AND version.dataset_id = attempt.dataset_id
+        | AND version.version_id = attempt.requested_version_id
+        |WHERE attempt.attempt_id = ?""".stripMargin
     )(_.setObject(1, attemptId))(result =>
       Vector(
         Option(result.getString(1)),
@@ -1727,7 +1744,10 @@ final class ScheduleImportRepository private (
         Option(result.getString(3)),
         Option(result.getObject(4, classOf[LocalDate])).map(_.toString),
         Option(result.getObject(5, classOf[LocalDate])).map(_.toString),
-        Option(result.getString(6))
+        Option(result.getString(6)),
+        Option(result.getString(7)),
+        Option(result.getString(8)),
+        Option(result.getString(9))
       )
     ).getOrElse(
       throw ScheduleImportFailure(
@@ -1736,6 +1756,39 @@ final class ScheduleImportRepository private (
       )
     )
     metadata.foreach(value => updateDigest(digest, value.getOrElse("")))
+    val terms = Using.resource(
+      connection.prepareStatement(
+        """SELECT terms.terms_uri, terms.applies_to, terms.terms_version,
+          |terms.publisher_declared
+          |FROM toolycity.schedule_version_source_terms AS terms
+          |JOIN toolycity.schedule_import_attempt AS attempt
+          |  ON attempt.provider_id = terms.provider_id
+          | AND attempt.dataset_id = terms.dataset_id
+          | AND attempt.requested_version_id = terms.version_id
+          |WHERE attempt.attempt_id = ? ORDER BY terms.term_ordinal""".stripMargin
+      )
+    ) { statement =>
+      statement.setObject(1, attemptId)
+      Using.resource(statement.executeQuery()) { result =>
+        val values =
+          Vector.newBuilder[(String, String, Option[String], Boolean)]
+        while result.next() do
+          values += ((
+            result.getString(1),
+            result.getString(2),
+            Option(result.getString(3)),
+            result.getBoolean(4)
+          ))
+        values.result()
+      }
+    }
+    updateDigest(digest, terms.size.toString)
+    terms.foreach { case (uri, appliesTo, version, publisherDeclared) =>
+      updateDigest(digest, uri)
+      updateDigest(digest, appliesTo)
+      updateDigest(digest, version.getOrElse(""))
+      updateDigest(digest, publisherDeclared.toString)
+    }
     Using.resource(
       connection.prepareStatement(
         """SELECT record_kind, source_id, record_identity
@@ -1785,7 +1838,7 @@ final class ScheduleImportRepository private (
         | admission_purpose, source_version_label, published_at, retrieved_at,
         | effective_start, effective_end, time_zone_id,
         | content_identity_version, state, phase, region_id, network_id)
-        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2, 'staging', 'staging', ?, ?)""".stripMargin
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 3, 'staging', 'staging', ?, ?)""".stripMargin
     ) { statement =>
       statement.setObject(1, attemptId)
       statement.setString(2, owner.providerId.value)

@@ -1,0 +1,20 @@
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${TOOLYCITY_DB_PORT:?Set a local PostgreSQL verification port}:5432"
+  kafka:
+    environment:
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_LISTENERS: INTERNAL://:29092,CONTROLLER://:29093,HOST://:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,HOST://127.0.0.1:${TOOLYCITY_KAFKA_PORT:?Set a local Kafka verification port}
+    ports:
+      - "127.0.0.1:${TOOLYCITY_KAFKA_PORT:?Set a local Kafka verification port}:9094"
+  redis:
+    ports:
+      - "127.0.0.1:${TOOLYCITY_REDIS_PORT:?Set a local Redis verification port}:6379"
+  backend:
+    volumes:
+      - "${TOOLYCITY_TEST_STORAGE_PATH:?Set an isolated storage path}:/run/toolycity/storage:ro"
+    secrets: !reset []
+    environment:
+      TOOLYCITY_WARSAW_GPS_API_KEY_FILE: ""

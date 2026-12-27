@@ -3833,6 +3833,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
       healthy <- Ref.of[IO, Boolean](false)
       attempts <- Ref.of[IO, Int](0)
       delays <- Ref.of[IO, Vector[FiniteDuration]](Vector.empty)
+      ready <- Deferred[IO, Unit]
       fiber <- RealtimeEventConsumer
         .superviseWorker(
           "consumer",
@@ -3841,7 +3842,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
               case 1 => IO.raiseError(new RealtimeReceiptCapacityExceeded)
               case 2 =>
                 markReady *> IO.raiseError(new RealtimeReceiptCapacityExceeded)
-              case _ => markReady *> IO.never
+              case _ => markReady *> ready.complete(()).void *> IO.never
             },
           healthy,
           logger,
@@ -3851,23 +3852,10 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
           IO.pure(0.5)
         )
         .start
-      _ <- {
-        def awaitReady(remaining: Int): IO[Unit] =
-          (attempts.get, healthy.get)
-            .mapN((count, value) => count >= 3 && value)
-            .flatMap {
-              case true                   => IO.unit
-              case false if remaining > 0 =>
-                IO.cede *> awaitReady(remaining - 1)
-              case false =>
-                IO.raiseError(
-                  new java.util.concurrent.TimeoutException(
-                    "fake consumer did not reach ready state"
-                  )
-                )
-            }
-        awaitReady(10000)
-      }
+      _ <- ready.get
+      isHealthy <- healthy.get
+      attemptCount <- attempts.get
+      _ <- IO(assert(isHealthy && attemptCount >= 3))
       recordedDelays <- delays.get
       _ <- fiber.cancel
       _ <- IO {
@@ -4419,7 +4407,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
                   }
                 }
               }
-              _ <- IntegrationServices.writeRecoverableStorageEvidenceGap(
+              _ <- IntegrationServices.writeStorageEvidenceGap(
                 fixture.storageMeasurementPath,
                 IntegrationServices.StorageEvidenceGap.PartialPhysicalWithoutIdentityChangedComposite
               )

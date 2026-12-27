@@ -267,6 +267,24 @@ final class ScheduleImportService private (
             metadata.foreach(value =>
               updateContentIdentity(digest, value.getOrElse(""))
             )
+            val provenance = version.sourceProvenance
+            Vector(
+              provenance.flatMap(_.sourceUri).map(_.toString),
+              provenance.flatMap(_.attributionsCsv),
+              provenance.flatMap(_.licensesCsv)
+            ).foreach(value =>
+              updateContentIdentity(digest, value.getOrElse(""))
+            )
+            val terms = provenance.fold(
+              Vector.empty[ScheduleSourceTermsReference]
+            )(_.terms)
+            updateContentIdentity(digest, terms.size.toString)
+            terms.foreach { term =>
+              updateContentIdentity(digest, term.uri.toString)
+              updateContentIdentity(digest, term.appliesTo)
+              updateContentIdentity(digest, term.version.getOrElse(""))
+              updateContentIdentity(digest, term.publisherDeclared.toString)
+            }
             val ordered = unique.iterator.toVector.sortWith {
               case (
                     ((leftKind, leftId), _),
@@ -295,7 +313,12 @@ final class ScheduleImportService private (
     if request == null || version == null || acquisition == null ||
       archiveFingerprint == null || normalizedContentIdentity == null ||
       normalizedContentIdentity.length != 32 ||
-      !GtfsArchiveIdentity.matches(request, version.id, archiveFingerprint) ||
+      !GtfsArchiveIdentity.matches(
+        request,
+        version.id,
+        archiveFingerprint,
+        version.sourceProvenance
+      ) ||
       !request.sourceScope.isEntireDeclaredCoverageSelection
     then
       IO.raiseError(
@@ -422,8 +445,16 @@ final class ScheduleImportService private (
             request.sourceScope.region,
             request.sourceScope.network
           )
-          val reserveRows =
-            Math.addExact(Math.multiplyExact(limits.maxTotalSqlRows, 2L), 1L)
+          val provenanceRows = version.sourceProvenance.fold(0L)(
+            _.terms.size.toLong
+          )
+          val provenanceBytes = version.sourceProvenance.fold(0L)(
+            _.estimatedStorageBytes
+          )
+          val reserveRows = Math.addExact(
+            Math.addExact(Math.multiplyExact(limits.maxTotalSqlRows, 2L), 1L),
+            provenanceRows
+          )
           val reserveBytes = Math.addExact(
             Math.addExact(
               Math.multiplyExact(limits.maxTotalBytes, 2L),
@@ -435,7 +466,7 @@ final class ScheduleImportService private (
                 )
               )
             ),
-            8192L
+            Math.addExact(8192L, provenanceBytes)
           )
           val ownerLock =
             if contentAddressedLocksHeld then Resource.pure[IO, Boolean](true)

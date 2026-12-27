@@ -337,7 +337,8 @@ final class ScheduleVersion private (
     val publishedAt: Option[Instant],
     val retrievedAt: Option[Instant],
     val effectivePeriod: Option[EffectivePeriod],
-    val timeZone: Option[ZoneId]
+    val timeZone: Option[ZoneId],
+    val sourceProvenance: Option[ScheduleSourceProvenance]
 ):
   def datasetId: DatasetId = id.datasetId
 
@@ -354,11 +355,12 @@ object ScheduleVersion:
       publishedAt: Option[Instant],
       retrievedAt: Option[Instant],
       effectivePeriod: Option[EffectivePeriod],
-      timeZone: Option[ZoneId] = None
+      timeZone: Option[ZoneId] = None,
+      sourceProvenance: Option[ScheduleSourceProvenance] = None
   ): Either[DomainError, ScheduleVersion] =
-    if id == null || sourceVersionLabel == null || publishedAt == null || retrievedAt == null || effectivePeriod == null || timeZone == null
+    if id == null || sourceVersionLabel == null || publishedAt == null || retrievedAt == null || effectivePeriod == null || timeZone == null || sourceProvenance == null
     then Left(InvalidSchedule("schedule version fields must be present"))
-    else if sourceVersionLabel.exists(
+    else if sourceProvenance.exists(_ == null) || sourceVersionLabel.exists(
         IdentifierValidation.isNull
       ) || publishedAt.exists(IdentifierValidation.isNull) || retrievedAt
         .exists(IdentifierValidation.isNull) || effectivePeriod.exists(
@@ -374,6 +376,7 @@ object ScheduleVersion:
           publishedAt,
           retrievedAt,
           effectivePeriod,
-          timeZone
+          timeZone,
+          sourceProvenance
         )
       )

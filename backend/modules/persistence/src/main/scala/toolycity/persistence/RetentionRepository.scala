@@ -72,18 +72,36 @@ final class RetentionRepository private (
           IO.raiseError(new RetentionRejected("retention policy is invalid"))
         case Right(_) =>
           transactions.transaction { connection =>
+            val unmatchedCutoff = now.minusMillis(
+              policy.unmatchedObservationAge.toMillis
+            )
             val unmatched = scalarInt(
               connection,
               "SELECT toolycity.cleanup_unmatched_vehicle_observations(?, ?)"
             ) { statement =>
               statement.setObject(
                 1,
-                now
-                  .minusMillis(policy.unmatchedObservationAge.toMillis)
-                  .atOffset(ZoneOffset.UTC)
+                unmatchedCutoff.atOffset(ZoneOffset.UTC)
               )
               statement.setInt(2, policy.batchRows)
             }
+            val unmatchedRemains = scalarBoolean(
+              connection,
+              """SELECT EXISTS (
+                |  SELECT 1
+                |  FROM toolycity.realtime_vehicle_observations AS observation
+                |  WHERE observation.received_at < ?
+                |    AND observation.trip_instance_id IS NULL
+                |    AND NOT EXISTS (
+                |      SELECT 1
+                |      FROM toolycity.realtime_latest_vehicle_state AS latest
+                |      WHERE (latest.position_received_at, latest.position_observation_id) =
+                |            (observation.received_at, observation.observation_id)
+                |         OR (latest.status_received_at, latest.status_observation_id) =
+                |            (observation.received_at, observation.observation_id)
+                |    )
+                |)""".stripMargin
+            )(_.setObject(1, unmatchedCutoff.atOffset(ZoneOffset.UTC)))
             val attempts = queryOne(
               connection,
               """SELECT rows_deleted, attempts_deleted, abandoned_marked, work_remains
@@ -195,7 +213,7 @@ final class RetentionRepository private (
               scheduleVersionsDeleted = versions._5,
               completedStagingRowsDeleted = completedStaging._1,
               realtimePartitionsDeleted = emptyPartitions._1,
-              workRemains = unmatched >= policy.batchRows || attempts._4 ||
+              workRemains = unmatchedRemains || attempts._4 ||
                 completedStaging._2 || emptyPartitions._2 || versions._6
             )
           }
@@ -212,6 +230,21 @@ final class RetentionRepository private (
       else
         throw new IllegalStateException(
           "retention operation returned no result"
+        )
+    }.get
+
+  private def scalarBoolean(
+      connection: Connection,
+      sql: String
+  )(bind: java.sql.PreparedStatement => Unit): Boolean =
+    Using.Manager { use =>
+      val statement = use(connection.prepareStatement(sql))
+      bind(statement)
+      val result = use(statement.executeQuery())
+      if result.next() then result.getBoolean(1)
+      else
+        throw new IllegalStateException(
+          "retention work check returned no result"
         )
     }.get
 

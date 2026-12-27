@@ -281,6 +281,7 @@ class StorageBudgetSuite extends ScalaCheckSuite:
     )
     val good = admissionMeasurement(1_000_000L)
     val partial = good.copy(completeness = MeasurementCompleteness.Partial)
+    val invalid = good.copy(completeness = MeasurementCompleteness.Invalid)
     val noSpace = good.copy(
       spaceAvailability = good.spaceAvailability.copy(
         availableBytes = Some(20_000_001_023L)
@@ -299,6 +300,14 @@ class StorageBudgetSuite extends ScalaCheckSuite:
         .toOption
         .map(_.kind),
       Some(StorageGrowthRejectionKind.EvidenceIncomplete)
+    )
+    assertEquals(
+      StorageBudget.initial
+        .projectGrowth(invalid, "toolycity", request, 0L, 0L)
+        .left
+        .toOption
+        .map(_.kind),
+      Some(StorageGrowthRejectionKind.EvidenceInvalid)
     )
     assert(
       StorageBudget.initial
@@ -378,8 +387,17 @@ class StorageBudgetSuite extends ScalaCheckSuite:
         availableBytes = Some(20_000_000_000L + footprint - 1L)
       )
     )
+    val invalid = good.copy(completeness = MeasurementCompleteness.Invalid)
 
     assertEquals(admitted.kafkaBytes, 1_000_000L + footprint)
+    assertEquals(
+      StorageBudget.initial
+        .projectKafkaRetention(invalid, "toolycity", footprint, 0L, 0L)
+        .left
+        .toOption
+        .map(_.kind),
+      Some(StorageGrowthRejectionKind.EvidenceInvalid)
+    )
     assert(
       StorageBudget.initial
         .projectKafkaRetention(

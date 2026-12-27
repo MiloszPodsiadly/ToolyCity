@@ -39,6 +39,12 @@ final class RuntimeMetrics private (
   private val retentionCounts = outcomeCounters()
   private val retentionDuration = new DurationCounter
   private val retentionDeletedRows = new LongAdder
+  private val retentionWorkerCycles = new LongAdder
+  private val retentionWorkerWorkRemains = new AtomicInteger(-1)
+  private val tripLifecycleRetentionDetailsDeleted = new LongAdder
+  private val tripLifecycleRetentionSummariesDeleted = new LongAdder
+  private val tripLifecycleRetentionMarkersDeleted = new LongAdder
+  private val tripLifecycleRetentionOldestDueAgeSeconds = new AtomicLong(-1L)
 
   private val importCounts = outcomeCounters()
   private val importDuration = new DurationCounter
@@ -82,6 +88,12 @@ final class RuntimeMetrics private (
       event <- RuntimeMetrics.RealtimeWorkerEvents
     yield (worker -> event) -> new LongAdder
   )
+  private val tripLifecycleCycles = new LongAdder
+  private val tripLifecycleMarkedStale = new LongAdder
+  private val tripLifecycleExpired = new LongAdder
+  private val tripLifecycleFinalized = new LongAdder
+  private val tripLifecycleWorkRemains = new AtomicInteger(0)
+  private val tripLifecycleOldestDueAgeSeconds = new AtomicLong(-1L)
 
   private val admissionCounts = Map.from(
     for
@@ -166,6 +178,26 @@ final class RuntimeMetrics private (
     retentionDuration.record(elapsedNanos)
     if outcome == TelemetryOutcome.Success then
       retentionDeletedRows.add(nonNegative(deletedRows))
+
+  def retentionWorkerCycleCompleted(
+      workRemains: Boolean,
+      elapsedNanos: Long,
+      detailsDeleted: Int,
+      summariesDeleted: Int,
+      markersDeleted: Int,
+      oldestDueAgeSeconds: Option[Long]
+  ): Unit =
+    retentionWorkerCycles.increment()
+    retentionWorkerWorkRemains.set(if workRemains then 1 else 0)
+    tripLifecycleRetentionDetailsDeleted.add(nonNegative(detailsDeleted.toLong))
+    tripLifecycleRetentionSummariesDeleted.add(
+      nonNegative(summariesDeleted.toLong)
+    )
+    tripLifecycleRetentionMarkersDeleted.add(nonNegative(markersDeleted.toLong))
+    tripLifecycleRetentionOldestDueAgeSeconds.set(
+      oldestDueAgeSeconds.fold(-1L)(nonNegative)
+    )
+    realtimeStageCompleted("retention_cleanup", elapsedNanos)
 
   def importCompleted(
       outcome: TelemetryOutcome,
@@ -254,6 +286,24 @@ final class RuntimeMetrics private (
       safeEvent <- RuntimeMetrics.RealtimeWorkerEvents.find(_ == event)
       counter <- realtimeWorkerEvents.get(safeWorker -> safeEvent)
     do counter.increment()
+
+  def tripLifecycleCycleCompleted(
+      markedStale: Int,
+      expired: Int,
+      finalized: Int,
+      workRemains: Boolean,
+      oldestDueAgeSeconds: Option[Long],
+      elapsedNanos: Long
+  ): Unit =
+    tripLifecycleCycles.increment()
+    tripLifecycleMarkedStale.add(nonNegative(markedStale.toLong))
+    tripLifecycleExpired.add(nonNegative(expired.toLong))
+    tripLifecycleFinalized.add(nonNegative(finalized.toLong))
+    tripLifecycleWorkRemains.set(if workRemains then 1 else 0)
+    tripLifecycleOldestDueAgeSeconds.set(
+      oldestDueAgeSeconds.fold(-1L)(nonNegative)
+    )
+    realtimeStageCompleted("trip_lifecycle_finalization", elapsedNanos)
 
   def recordKrakowValidation(report: KrakowValidationSessionReport): Unit =
     if report != null then
@@ -471,7 +521,13 @@ final class RuntimeMetrics private (
       "toolycity_retention_duration_seconds",
       retentionDuration
     ) ++ List(
-      s"toolycity_retention_deleted_rows_total ${retentionDeletedRows.sum()}"
+      s"toolycity_retention_deleted_rows_total ${retentionDeletedRows.sum()}",
+      s"toolycity_retention_worker_cycles_total ${retentionWorkerCycles.sum()}",
+      s"toolycity_retention_worker_work_remains ${retentionWorkerWorkRemains.get()}",
+      s"toolycity_trip_lifecycle_retention_details_deleted_total ${tripLifecycleRetentionDetailsDeleted.sum()}",
+      s"toolycity_trip_lifecycle_retention_summaries_deleted_total ${tripLifecycleRetentionSummariesDeleted.sum()}",
+      s"toolycity_trip_lifecycle_retention_markers_deleted_total ${tripLifecycleRetentionMarkersDeleted.sum()}",
+      s"toolycity_trip_lifecycle_retention_oldest_due_age_seconds ${tripLifecycleRetentionOldestDueAgeSeconds.get()}"
     )
     val imports = outcomeMetrics(
       "toolycity_schedule_imports_total",
@@ -514,6 +570,14 @@ final class RuntimeMetrics private (
         s"toolycity_realtime_worker_events_total{worker=\"$worker\",event=\"$event\"} ${realtimeWorkerEvents(worker -> event).sum()}"
       }
     }
+    val tripLifecycle = List(
+      s"toolycity_trip_lifecycle_cycles_total ${tripLifecycleCycles.sum()}",
+      s"toolycity_trip_lifecycle_marked_stale_total ${tripLifecycleMarkedStale.sum()}",
+      s"toolycity_trip_lifecycle_expired_total ${tripLifecycleExpired.sum()}",
+      s"toolycity_trip_lifecycle_finalized_total ${tripLifecycleFinalized.sum()}",
+      s"toolycity_trip_lifecycle_work_remains ${tripLifecycleWorkRemains.get()}",
+      s"toolycity_trip_lifecycle_oldest_due_age_seconds ${tripLifecycleOldestDueAgeSeconds.get()}"
+    )
     val realtimeStages = RuntimeMetrics.RealtimeStageNames.flatMap { stage =>
       this
         .realtimeStageDurations(stage)
@@ -535,7 +599,7 @@ final class RuntimeMetrics private (
     }
     val storageMetrics = storage.get().render(Instant.now())
     val providerMetrics = renderKrakowProviderMetrics.linesIterator.toList
-    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ realtimeProjection ++ realtimeEvents ++ realtimeKafka ++ realtimeWorkers ++ realtimeStages ++ admissions ++ storageMetrics ++ providerMetrics)
+    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ realtimeProjection ++ realtimeEvents ++ realtimeKafka ++ realtimeWorkers ++ tripLifecycle ++ realtimeStages ++ admissions ++ storageMetrics ++ providerMetrics)
       .mkString("", "\n", "\n")
 
   private def outcomeMetrics(
@@ -620,7 +684,12 @@ object RuntimeMetrics:
     "expired_replay",
     "retried"
   )
-  private val RealtimeWorkerNames = List("consumer", "receipt_cleanup")
+  private val RealtimeWorkerNames = List(
+    "consumer",
+    "receipt_cleanup",
+    "trip_lifecycle",
+    "retention"
+  )
   private val RealtimeWorkerEvents = List(
     "temporary_failure",
     "fatal_failure",
@@ -651,6 +720,8 @@ object RuntimeMetrics:
     "realtime_logical_identity_insert",
     "realtime_vehicle_snapshot_write",
     "realtime_receipt_insert",
+    "trip_lifecycle_finalization",
+    "retention_cleanup",
     "projection_read_batch",
     "projection_pending_age",
     "redis_lua_write",

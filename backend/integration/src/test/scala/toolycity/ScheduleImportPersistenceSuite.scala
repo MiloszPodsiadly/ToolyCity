@@ -75,11 +75,11 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         _ = assertEquals(throughV8, 7)
         _ <- IO.blocking(insertExistingRegion(admin))
         finalMigrations <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(finalMigrations, 22)
+        _ = assertEquals(finalMigrations, 28)
         identityVersionDefault <- IO.blocking(
           contentIdentityVersionDefault(admin)
         )
-        _ = assert(identityVersionDefault.startsWith("2"))
+        _ = assert(identityVersionDefault.startsWith("3"))
         upgradedChecksum <- IO.blocking(migrationChecksum(admin, "1"))
         _ = assertEquals(upgradedChecksum, originalChecksum)
         regionPreserved <- IO.blocking(
@@ -147,6 +147,135 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
           versionId
         )
         _ = assertEquals(afterMigration, Some(completedAt))
+      yield ()
+    }
+  }
+
+  test(
+    "schedule versions retain source terms and attribution across activation"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, request, _, datasetId, namespace) = scopeFixture()
+      val terms = Vector(
+        ScheduleSourceTermsReference(
+          java.net.URI.create("https://terms.example.test/schedule"),
+          "GTFS schedule data",
+          Some("2026-12"),
+          publisherDeclared = true
+        ),
+        ScheduleSourceTermsReference(
+          java.net.URI.create("https://opendatacommons.org/licenses/odbl/"),
+          "shapes.txt",
+          None,
+          publisherDeclared = true
+        )
+      )
+      val firstAttribution =
+        "organization_name,is_producer,is_operator,is_authority\n" +
+          "Community publisher,1,0,0\n"
+      val firstLicense =
+        "licensed_table_name,license_spdx_id,custom_license_url\n" +
+          "shapes,ODbL-1.0,\n"
+      val firstProvenance = right(
+        ScheduleSourceProvenance.from(
+          Some(
+            java.net.URI.create("https://publisher.example.test/warsaw.zip")
+          ),
+          Some("a" * 64),
+          terms,
+          Some(firstAttribution),
+          Some(firstLicense)
+        )
+      )
+      val secondProvenance = right(
+        ScheduleSourceProvenance.from(
+          Some(
+            java.net.URI.create("https://publisher.example.test/warsaw.zip")
+          ),
+          Some("b" * 64),
+          terms.updated(0, terms.head.copy(version = Some("2027-01"))),
+          Some(
+            firstAttribution.replace("Community publisher", "Updated publisher")
+          ),
+          Some(firstLicense)
+        )
+      )
+      val first = right(
+        ScheduleVersion.from(
+          right(ScheduleVersionId.from(datasetId, "provenance-first")),
+          Some("warsaw-2026-12"),
+          None,
+          Some(Instant.parse("2026-12-01T00:00:00Z")),
+          Some(effective),
+          Some(zone),
+          Some(firstProvenance)
+        )
+      )
+      val second = right(
+        ScheduleVersion.from(
+          right(ScheduleVersionId.from(datasetId, "provenance-second")),
+          Some("warsaw-2026-12"),
+          None,
+          Some(Instant.parse("2026-12-02T00:00:00Z")),
+          Some(effective),
+          Some(zone),
+          Some(secondProvenance)
+        )
+      )
+      val firstRecords = scheduleRecords(first, namespace, "Transit")
+      val secondRecords = scheduleRecords(second, namespace, "Transit")
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          db.catalog.registerProviderMetadata(metadata) *>
+            IntegrationServices
+              .importSchedule(db, request, first, firstRecords)
+              .flatMap { importedFirst =>
+                val service = ScheduleImportService(
+                  db.scheduleImports,
+                  db.storageAdmission,
+                  ScheduleImportLimits(maxTotalBytes =
+                    3L * 1024L * 1024L * 1024L
+                  )
+                )
+                for
+                  _ <- service.activate(importedFirst, activationDate)
+                  importedSecond <- IntegrationServices.importSchedule(
+                    db,
+                    request,
+                    second,
+                    secondRecords
+                  )
+                  _ = assertNotEquals(importedFirst, importedSecond)
+                  _ <- service.activate(importedSecond, activationDate)
+                  stored <- db.schedules.findVersion(importedSecond)
+                  provenance = stored.flatMap(_.sourceProvenance)
+                  _ = assertEquals(
+                    provenance.flatMap(_.sourceUri).map(_.toString),
+                    secondProvenance.sourceUri.map(_.toString)
+                  )
+                  _ = assertEquals(
+                    provenance.flatMap(_.archiveSha256),
+                    secondProvenance.archiveSha256
+                  )
+                  _ = assertEquals(
+                    provenance.flatMap(_.attributionsCsv),
+                    secondProvenance.attributionsCsv
+                  )
+                  _ = assertEquals(
+                    provenance.flatMap(_.licensesCsv),
+                    secondProvenance.licensesCsv
+                  )
+                  _ = assertEquals(
+                    provenance.map(_.terms),
+                    Some(secondProvenance.terms)
+                  )
+                  active <- service.activeVersion(datasetId, activationDate)
+                  _ = assertEquals(active, Some(importedSecond))
+                yield ()
+              }
+        }
       yield ()
     }
   }
@@ -2981,8 +3110,8 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       )
 
       for
-        migratedToV30 <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(migratedToV30, 30)
+        migratedToV36 <- IntegrationServices.migrate(fixture)
+        _ = assertEquals(migratedToV36, 36)
         _ <- IntegrationServices.restoreStorageMeasurementIdentity(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           db.catalog.registerProviderMetadata(metadata) *>
@@ -4144,7 +4273,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
                     explicitOverride.flatMap(_.wheelchairBoarding),
                     Some(AccessibilityStatus.NotAccessible)
                   )
-                  assertEquals(identityVersion, 2L)
+                  assertEquals(identityVersion, 3L)
               }
         }
       yield ()
@@ -6191,7 +6320,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         | AND receipt.provider_id = ? AND receipt.dataset_id = ?
         | AND receipt.feed_id = ? AND receipt.admission_purpose = ?
         | AND receipt.requested_version_id = ?
-        | AND receipt.content_identity_version = 2
+        | AND receipt.content_identity_version = 3
         | AND receipt.content_identity = source.content_identity
         | AND receipt.content_version_id = ? AND receipt.completed_at IS NOT NULL
         | AND receipt.record_count = 0 AND receipt.sql_row_count = 0

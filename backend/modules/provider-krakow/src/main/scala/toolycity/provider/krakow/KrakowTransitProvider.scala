@@ -94,7 +94,11 @@ final class KrakowTransitProvider private[krakow] (
                                               payload.toArray,
                                               retrievedAt,
                                               limits,
-                                              ownership
+                                              ownership,
+                                              Some(
+                                                KrakowTransitProvider
+                                                  .sourceProvenance(feed)
+                                              )
                                             )
                                         },
                                         IO.raiseError(
@@ -255,7 +259,14 @@ final class KrakowTransitProvider private[krakow] (
                                           identity
                                         )
                                       val input = GtfsScheduleInput
-                                        .from(request, source)
+                                        .from(
+                                          request,
+                                          source,
+                                          Some(
+                                            KrakowTransitProvider
+                                              .sourceProvenance(feed)
+                                          )
+                                        )
                                         .fold(
                                           _ =>
                                             throw new IllegalStateException(
@@ -666,6 +677,22 @@ final class KrakowTransitProvider private[krakow] (
     KrakowHttpStatistics(Vector.empty, scala.concurrent.duration.Duration.Zero)
 
 object KrakowTransitProvider:
+  private[krakow] def sourceProvenance(
+      feed: KrakowFeed
+  ): ScheduleSourceProvenance =
+    ScheduleSourceProvenance
+      .from(
+        Some(java.net.URI.create(feed.endpoint.renderString)),
+        None,
+        Vector.empty,
+        None,
+        None
+      )
+      .fold(
+        _ => throw new IllegalStateException("invalid GTFS source provenance"),
+        identity
+      )
+
   def resource(
       limits: GtfsLimits = GtfsLimits.defaults,
       configurationGeneration: String = "krakow-catalog-v1"

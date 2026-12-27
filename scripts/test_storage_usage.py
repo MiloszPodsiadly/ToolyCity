@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import stat
 import subprocess
 import sys
@@ -101,6 +102,324 @@ class StorageMeasurementTests(unittest.TestCase):
                 self.assertNotEqual(payload["storage_identity"], complete_identity)
                 self.assertNotIn("covered_growth_watermark", payload)
 
+    def test_collect_snapshot_classifies_unavailable_and_changed_inventory(self):
+        project = "custom-project"
+        database_identity = "00000000-0000-4000-8000-000000000001"
+        inventory_identity = "a" * 64
+        container = {
+            "Id": "postgres-container",
+            "State": {"Running": True},
+        }
+        source = "volume_1234567890abcdef"
+        expected = (source,)
+        mounts = {
+            "persistent": [
+                {
+                    "source": source,
+                    "kind": "volume",
+                    "service": "postgres",
+                    "target": "/var/lib/postgresql",
+                }
+            ],
+            "ram_backed": [],
+            "excluded": [],
+            "unexpected_persistent": [],
+        }
+        plan = (
+            expected,
+            {source: lambda: 10},
+            mounts,
+            [],
+            ["storage-volume"],
+            {"postgres": [container]},
+            {},
+            {"storage-volume": {"Name": "storage-volume"}},
+        )
+        config = {
+            "name": project,
+            "services": {
+                "postgres": {"volumes": [], "tmpfs": []},
+                "backend": {"volumes": [], "tmpfs": []},
+            },
+        }
+        baseline = {
+            "database_incarnation_id": database_identity,
+            "committed_growth_watermark": 42,
+        }
+        available = {
+            "status": "available",
+            "bytes": 1_000_000,
+            "covered_volumes": 1,
+            "expected_volumes": 1,
+            "unavailable_sources": {},
+        }
+        diagnostics = {
+            "bytes": {},
+            "unavailable": {},
+            "invalid": {},
+            "estimates": {},
+        }
+
+        def collect(output, inventory_results):
+            args = SimpleNamespace(
+                env_file=Path("test.env"),
+                project_name=project,
+                compose_override=[],
+                output=output,
+                classify=False,
+                reconcile_legacy_identity=False,
+            )
+            with (
+                patch.object(
+                    storage_usage,
+                    "compose_configuration",
+                    return_value=(config, project),
+                ),
+                patch.object(
+                    storage_usage,
+                    "inspect_containers",
+                    return_value=[container],
+                ),
+                patch.object(
+                    storage_usage,
+                    "build_plan",
+                    side_effect=[
+                        plan[:3] + (list(plan[3]),) + plan[4:],
+                        plan[:3] + (list(plan[3]),) + plan[4:],
+                    ],
+                ),
+                patch.object(
+                    storage_usage,
+                    "persistent_inventory_identity",
+                    side_effect=inventory_results,
+                ),
+                patch.object(
+                    storage_usage,
+                    "storage_measurement_baseline",
+                    side_effect=[baseline, baseline],
+                ),
+                patch.object(storage_usage, "available_space", return_value=available),
+                patch.object(storage_usage, "diagnostics", return_value=diagnostics),
+                patch.object(
+                    storage_usage,
+                    "relation_growth",
+                    return_value={"status": "baseline", "method": "test"},
+                ),
+                patch.object(storage_usage, "command", return_value="test-engine"),
+            ):
+                return storage_usage.collect_snapshot(args)
+
+        with tempfile.TemporaryDirectory() as directory:
+            partial_path = Path(directory) / "partial.json"
+            partial = collect(
+                partial_path,
+                [
+                    storage_usage.SourceUnavailable("volume inspect timed out"),
+                    inventory_identity,
+                ],
+            )
+            complete_identity = storage_usage.docker_storage_identity(
+                project,
+                ["storage-volume"],
+                expected,
+                database_identity,
+                inventory_identity,
+            )
+            self.assertEqual(partial["completeness"], "partial")
+            self.assertEqual(partial["coverage"]["inventory_status"], "partial")
+            self.assertIn("compose_inventory", partial["unavailable_sources"])
+            self.assertNotIn("compose_inventory", partial["invalid_sources"])
+            self.assertNotIn("persistent_inventory_identity", partial)
+            self.assertNotIn("covered_growth_watermark", partial)
+            self.assertFalse(partial["legacy_identity_reconciliation"])
+            self.assertNotEqual(partial["storage_identity"], complete_identity)
+
+            changed_path = Path(directory) / "changed.json"
+            changed = collect(changed_path, ["b" * 64, "c" * 64])
+            self.assertEqual(changed["completeness"], "invalid")
+            self.assertIn("compose_inventory", changed["invalid_sources"])
+            self.assertNotIn("compose_inventory", changed["unavailable_sources"])
+
+    def test_collect_snapshot_does_not_trust_a_subset_missing_an_orphan_volume(self):
+        project = "custom-project"
+        database_identity = "00000000-0000-4000-8000-000000000001"
+        attached_name = "attached-volume"
+        orphan_name = "orphan-volume"
+        attached_source = storage_usage.mount_source_id("volume", attached_name)
+        orphan_source = storage_usage.mount_source_id("volume", orphan_name)
+        expected = (attached_source, orphan_source)
+        container = {
+            "Id": "postgres-container",
+            "State": {"Running": True},
+        }
+        config = {
+            "name": project,
+            "services": {"postgres": {"volumes": [], "tmpfs": []}},
+        }
+        mounts = {
+            "persistent": [
+                {
+                    "source": attached_source,
+                    "kind": "volume",
+                    "service": "postgres",
+                    "target": "/var/lib/postgresql",
+                },
+                {
+                    "source": orphan_source,
+                    "kind": "orphan_volume",
+                    "service": "",
+                    "target": "",
+                },
+            ],
+            "ram_backed": [],
+            "excluded": [],
+            "unexpected_persistent": [],
+        }
+
+        def volume(name):
+            return {
+                "Name": name,
+                "CreatedAt": "2026-12-25T00:00:00Z",
+                "Driver": "local",
+                "Scope": "local",
+                "Mountpoint": f"/var/lib/docker/volumes/{name}/_data",
+                "Options": {},
+                "Labels": {},
+            }
+
+        def make_plan(details, issues, orphan_reader):
+            readers = {
+                attached_source: lambda: 10,
+                orphan_source: orphan_reader,
+            }
+            return (
+                expected,
+                readers,
+                mounts,
+                issues,
+                [attached_name, orphan_name],
+                {"postgres": [container]},
+                {},
+                details,
+            )
+
+        incomplete_plan = make_plan(
+            {attached_name: volume(attached_name), orphan_name: None},
+            ["A project volume could not be inspected"],
+            self.unavailable,
+        )
+        complete_plan = make_plan(
+            {
+                attached_name: volume(attached_name),
+                orphan_name: volume(orphan_name),
+            },
+            [],
+            lambda: 10,
+        )
+        baseline = {
+            "database_incarnation_id": database_identity,
+            "committed_growth_watermark": 42,
+        }
+        available = {
+            "status": "available",
+            "bytes": 1_000_000,
+            "covered_volumes": 2,
+            "expected_volumes": 2,
+            "unavailable_sources": {},
+        }
+        diagnostics = {"bytes": {}, "unavailable": {}, "invalid": {}, "estimates": {}}
+        args = SimpleNamespace(
+            env_file=Path("test.env"),
+            project_name=project,
+            compose_override=[],
+            output=None,
+            classify=False,
+            reconcile_legacy_identity=False,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            args.output = Path(directory) / "measurement.json"
+            with (
+                patch.object(
+                    storage_usage,
+                    "compose_configuration",
+                    return_value=(config, project),
+                ),
+                patch.object(
+                    storage_usage,
+                    "inspect_containers",
+                    return_value=[container],
+                ),
+                patch.object(
+                    storage_usage,
+                    "build_plan",
+                    side_effect=[incomplete_plan, incomplete_plan, complete_plan, complete_plan],
+                ),
+                patch.object(
+                    storage_usage,
+                    "storage_measurement_baseline",
+                    side_effect=[baseline, baseline, baseline, baseline],
+                ),
+                patch.object(storage_usage, "available_space", return_value=available),
+                patch.object(storage_usage, "diagnostics", return_value=diagnostics),
+                patch.object(
+                    storage_usage,
+                    "relation_growth",
+                    return_value={"status": "baseline", "method": "test"},
+                ),
+                patch.object(storage_usage, "command", return_value="test-engine"),
+            ):
+                partial = storage_usage.collect_snapshot(args)
+                complete = storage_usage.collect_snapshot(args)
+
+        complete_inventory_identity = storage_usage.persistent_inventory_identity(
+            mounts,
+            {
+                attached_name: volume(attached_name),
+                orphan_name: volume(orphan_name),
+            },
+        )
+        with self.assertRaises(storage_usage.SourceUnavailable):
+            storage_usage.persistent_inventory_identity(
+                mounts,
+                {attached_name: volume(attached_name), orphan_name: None},
+            )
+        with self.assertRaises(storage_usage.InvalidMeasurement):
+            storage_usage.persistent_inventory_identity(
+                mounts,
+                {
+                    attached_name: volume(attached_name),
+                    orphan_name: {**volume(orphan_name), "Name": "foreign-volume"},
+                },
+            )
+        with self.assertRaises(storage_usage.InvalidMeasurement):
+            storage_usage.persistent_inventory_identity(
+                mounts,
+                {
+                    attached_name: volume(attached_name),
+                    orphan_name: {**volume(orphan_name), "Options": []},
+                },
+            )
+        complete_composite_identity = storage_usage.docker_storage_identity(
+            project,
+            [attached_name, orphan_name],
+            expected,
+            database_identity,
+            complete_inventory_identity,
+        )
+        self.assertEqual(partial["completeness"], "partial")
+        self.assertEqual(partial["coverage"]["inventory_status"], "partial")
+        self.assertIn("compose_inventory", partial["unavailable_sources"])
+        self.assertNotIn("compose_inventory", partial["invalid_sources"])
+        self.assertNotIn("persistent_inventory_identity", partial)
+        self.assertNotIn("covered_growth_watermark", partial)
+        self.assertNotEqual(partial["storage_identity"], complete_composite_identity)
+        self.assertEqual(complete["completeness"], "complete")
+        self.assertEqual(
+            complete["persistent_inventory_identity"], complete_inventory_identity
+        )
+        self.assertEqual(complete["storage_identity"], complete_composite_identity)
+
     def test_inventory_unavailable_and_verified_change_are_exclusive(self):
         expected = ("postgres_volume",)
         payload = storage_usage.measurement(
@@ -120,7 +439,7 @@ class StorageMeasurementTests(unittest.TestCase):
         self.assertEqual(payload["coverage"]["status"], "partial")
         self.assertNotIn("covered_growth_watermark", payload)
 
-        storage_usage.mark_inventory_changed(payload, "inventory changed during scan")
+        storage_usage.mark_inventory_invalid(payload, "inventory changed during scan")
         self.assertNotIn("compose_inventory", payload["unavailable_sources"])
         self.assertIn("compose_inventory", payload["invalid_sources"])
         self.assertEqual(payload["completeness"], "invalid")
@@ -295,6 +614,53 @@ class StorageMeasurementTests(unittest.TestCase):
             entries = storage_usage._privileged_engine_log_entries(path)
         self.assertEqual(entries, [((8, 10), 4), ((8, 11), 6)])
         self.assertEqual(run_command.call_args.args[:3], ("sudo", "-n", "find"))
+
+    def test_docker_desktop_host_path_matches_the_windows_configuration_path(self):
+        configured = (
+            r"C:\Users\runner\ToolyCity\infrastructure\docker\postgres"
+            r"\20-toolycity-roles.sh"
+        )
+        docker_reported = (
+            "/run/desktop/mnt/host/c/Users/runner/ToolyCity/"
+            "infrastructure/docker/postgres/20-toolycity-roles.sh"
+        )
+        self.assertEqual(
+            storage_usage.normalized_host_path(configured),
+            storage_usage.normalized_host_path(docker_reported),
+        )
+        with patch.object(
+            storage_usage,
+            "KNOWN_CONFIGURATION_BIND",
+            (
+                "postgres",
+                "/docker-entrypoint-initdb.d/20-toolycity-roles.sh",
+                Path(configured),
+            ),
+        ):
+            self.assertTrue(
+                storage_usage.is_known_configuration_bind(
+                    "postgres",
+                    "/docker-entrypoint-initdb.d/20-toolycity-roles.sh",
+                    docker_reported,
+                    True,
+                )
+            )
+
+    def test_docker_desktop_host_path_stays_inside_collector_storage_scope(self):
+        with patch.object(
+            storage_usage, "ROOT", Path(r"C:\Users\runner\ToolyCity")
+        ):
+            self.assertTrue(
+                storage_usage.is_collector_storage_path(
+                    "/run/desktop/mnt/host/c/Users/runner/ToolyCity/"
+                    ".local/storage/measurement.json"
+                )
+            )
+            self.assertFalse(
+                storage_usage.is_collector_storage_path(
+                    "/run/desktop/mnt/host/c/Users/runner/other/measurement.json"
+                )
+            )
 
     def test_bind_mount_counts_allocated_blocks_without_following_symlinks(self):
         with tempfile.TemporaryDirectory() as directory:
