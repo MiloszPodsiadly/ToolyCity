@@ -386,8 +386,15 @@ object ProviderIngestionRuntime:
                       observationCount
                     )
                   case ProviderError.InvalidPayload(_, _, _) =>
-                    blocked(
+                    val nextFailures = failures + 1
+                    retry(
+                      nextFailures,
                       "invalid_payload",
+                      lastSuccess = lastSuccess,
+                      lastSignal = lastSignal,
+                      observationCount = observationCount
+                    ) *> loop(
+                      nextFailures,
                       lastSuccess,
                       lastSignal,
                       observationCount

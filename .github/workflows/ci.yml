@@ -53,7 +53,7 @@ jobs:
           disk-cache: 'false'
       - name: Check formatting, compile, and run unit tests
         if: matrix.job.id == 'unit'
-        run: sbt "set root / scalafmtCheckAll / aggregate := false ; set root / Compile / compile / aggregate := false ; set root / Test / testFull / aggregate := false ; scalafmtSbtCheck ; root/scalafmtCheckAll ; domain/scalafmtCheckAll ; providerSpi/scalafmtCheckAll ; persistence/scalafmtCheckAll ; gtfs/scalafmtCheckAll ; krakowProvider/scalafmtCheckAll ; integration/scalafmtCheckAll ; domain/compile ; domain/testFull ; providerSpi/compile ; providerSpi/testFull ; persistence/compile ; persistence/testFull ; gtfs/compile ; gtfs/testFull ; krakowProvider/compile ; krakowProvider/testFull ; root/compile ; root/testFull"
+        run: sbt "set root / scalafmtCheckAll / aggregate := false ; set root / Compile / compile / aggregate := false ; set root / Test / testFull / aggregate := false ; scalafmtSbtCheck ; root/scalafmtCheckAll ; domain/scalafmtCheckAll ; providerSpi/scalafmtCheckAll ; persistence/scalafmtCheckAll ; gtfs/scalafmtCheckAll ; krakowProvider/scalafmtCheckAll ; warsawProvider/scalafmtCheckAll ; integration/scalafmtCheckAll ; domain/compile ; domain/testFull ; providerSpi/compile ; providerSpi/testFull ; persistence/compile ; persistence/testFull ; gtfs/compile ; gtfs/testFull ; krakowProvider/compile ; krakowProvider/testFull ; warsawProvider/compile ; warsawProvider/testFull ; root/compile ; root/testFull"
       - name: Run storage script unit tests
         if: matrix.job.id == 'unit'
         working-directory: .
@@ -74,6 +74,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          umask 077
           project="toolycity-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           env_file="$RUNNER_TEMP/${project}.env"
           storage_dir="$GITHUB_WORKSPACE/.local/ci-storage/$project"
@@ -109,12 +110,27 @@ jobs:
             printf '::add-mask::%s\n' "$value"
             printf '%s=%s\n' "$name" "$value" >> "$env_file"
           done
+          chmod 600 "$env_file"
       - name: Build and verify isolated Compose runtime
         if: matrix.job.id == 'integration'
         working-directory: .
         shell: bash
         run: |
           set -euo pipefail
+          expected_env_file="$RUNNER_TEMP/${TOOLYCITY_CI_PROJECT}.env"
+          test "$TOOLYCITY_CI_ENV_FILE" = "$expected_env_file"
+          test -f "$TOOLYCITY_CI_ENV_FILE" && test -r "$TOOLYCITY_CI_ENV_FILE"
+          test "$(stat -c '%a' "$TOOLYCITY_CI_ENV_FILE")" = "600"
+          # This file was created by the preceding workflow step and contains only
+          # generated CI values. Keep the credentials out of GITHUB_ENV and logs.
+          source "$TOOLYCITY_CI_ENV_FILE"
+          export TOOLYCITY_DB_NAME TOOLYCITY_HTTP_PORT TOOLYCITY_DB_PORT
+          export TOOLYCITY_KAFKA_PORT TOOLYCITY_REDIS_PORT TOOLYCITY_TEST_STORAGE_PATH
+          for name in TOOLYCITY_HTTP_PORT TOOLYCITY_DB_PORT TOOLYCITY_KAFKA_PORT TOOLYCITY_REDIS_PORT; do
+            value="${!name}"
+            [[ "$value" =~ ^[0-9]{4,5}$ ]] || { printf 'Invalid generated port in %s\n' "$name" >&2; exit 1; }
+            (( value <= 65535 )) || { printf 'Invalid generated port in %s\n' "$name" >&2; exit 1; }
+          done
           compose=(docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file "$GITHUB_WORKSPACE/infrastructure/docker/images.env" --env-file "$TOOLYCITY_CI_ENV_FILE" --file "$GITHUB_WORKSPACE/compose.yaml" --file "$GITHUB_WORKSPACE/backend/integration/compose.host-verification.yaml")
           "${compose[@]}" config --quiet
           "${compose[@]}" pull postgres kafka redis
@@ -174,6 +190,69 @@ jobs:
             done
           )
 
+          # Allocate the published ports after image work so the interval between
+          # checking availability and Docker binding them stays short.
+          readarray -t host_ports < <(python3 - <<'PY'
+          import socket
+
+          listeners = []
+          try:
+              for _ in range(4):
+                  listener = socket.socket()
+                  listener.bind(("127.0.0.1", 0))
+                  listeners.append(listener)
+              print("\n".join(str(listener.getsockname()[1]) for listener in listeners))
+          finally:
+              for listener in listeners:
+                  listener.close()
+          PY
+          )
+          test "${#host_ports[@]}" = 4
+          python3 - "$TOOLYCITY_CI_ENV_FILE" "${host_ports[@]}" <<'PY'
+          import os
+          import sys
+          import tempfile
+
+          path, *ports = sys.argv[1:]
+          names = (
+              "TOOLYCITY_HTTP_PORT",
+              "TOOLYCITY_DB_PORT",
+              "TOOLYCITY_KAFKA_PORT",
+              "TOOLYCITY_REDIS_PORT",
+          )
+          replacements = dict(zip(names, ports, strict=True))
+          with open(path, "r", encoding="utf-8") as source:
+              lines = source.readlines()
+          output = []
+          seen = set()
+          for line in lines:
+              name, separator, _ = line.partition("=")
+              if separator and name in replacements:
+                  output.append(f"{name}={replacements[name]}\n")
+                  seen.add(name)
+              else:
+                  output.append(line)
+          if seen != set(names):
+              raise SystemExit("Generated Compose environment is incomplete")
+          descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(path))
+          try:
+              os.fchmod(descriptor, 0o600)
+              with os.fdopen(descriptor, "w", encoding="utf-8") as target:
+                  target.writelines(output)
+              os.replace(temporary, path)
+          finally:
+              if os.path.exists(temporary):
+                  os.unlink(temporary)
+          PY
+          source "$TOOLYCITY_CI_ENV_FILE"
+          export TOOLYCITY_DB_NAME TOOLYCITY_HTTP_PORT TOOLYCITY_DB_PORT
+          export TOOLYCITY_KAFKA_PORT TOOLYCITY_REDIS_PORT TOOLYCITY_TEST_STORAGE_PATH
+          for name in TOOLYCITY_HTTP_PORT TOOLYCITY_DB_PORT TOOLYCITY_KAFKA_PORT TOOLYCITY_REDIS_PORT; do
+            value="${!name}"
+            [[ "$value" =~ ^[0-9]{4,5}$ ]] || { printf 'Invalid generated port in %s\n' "$name" >&2; exit 1; }
+            (( value <= 65535 )) || { printf 'Invalid generated port in %s\n' "$name" >&2; exit 1; }
+          done
+          "${compose[@]}" config --quiet
           "${compose[@]}" up --detach --no-build
 
           migration_id="$("${compose[@]}" ps --all --quiet migrate)"
@@ -313,7 +392,7 @@ jobs:
           down_status=0
           if [[ -n "${TOOLYCITY_CI_ENV_FILE:-}" && -n "${TOOLYCITY_CI_PROJECT:-}" && -f "$TOOLYCITY_CI_ENV_FILE" ]]; then
             set +e
-          docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file "$GITHUB_WORKSPACE/infrastructure/docker/images.env" --env-file "$TOOLYCITY_CI_ENV_FILE" --file "$GITHUB_WORKSPACE/compose.yaml" --file "$GITHUB_WORKSPACE/backend/integration/compose.host-verification.yaml" down --volumes --remove-orphans
+          docker compose --project-name "$TOOLYCITY_CI_PROJECT" --env-file "$GITHUB_WORKSPACE/infrastructure/docker/images.env" --env-file "$TOOLYCITY_CI_ENV_FILE" --file "$GITHUB_WORKSPACE/compose.yaml" --file "$GITHUB_WORKSPACE/backend/integration/compose.host-verification.yaml" down --remove-orphans
             down_status=$?
             rm -f -- "$TOOLYCITY_CI_ENV_FILE"
             remove_status=$?

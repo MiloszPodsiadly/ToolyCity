@@ -7,7 +7,7 @@ import org.typelevel.log4cats.slf4j.Slf4jLogger
 import scala.concurrent.duration.*
 import toolycity.WarsawGpsRuntimeConfig
 import toolycity.domain.*
-import toolycity.provider.ProviderError
+import toolycity.provider.{PayloadProblem, ProviderError}
 import toolycity.provider.RealtimeFeedScope
 import toolycity.provider.krakow.{
   KrakowDatasetCode,
@@ -321,4 +321,63 @@ final class ProviderIngestionRuntimeSuite extends munit.CatsEffectSuite:
     yield
       assertEquals(checks, 2)
       assertEquals(polls, 1)
+  }
+
+  test(
+    "temporary invalid payload backs off then recovers in the same runtime"
+  ) {
+    val snapshot = unchanged(warsawScope)
+    for
+      calls <- Ref.of[IO, Int](0)
+      sleeps <- Ref.of[IO, Int](0)
+      retryDelay <- Deferred[IO, FiniteDuration]
+      successfulPollPaused <- Deferred[IO, Unit]
+      feed = ProviderIngestionFeed(
+        "warsaw-bus",
+        Duration.Zero,
+        calls
+          .modify(value => (value + 1, value + 1))
+          .map {
+            case 1 =>
+              Left(
+                ProviderError.InvalidPayload(
+                  WarsawGpsProviderCatalog.providerId,
+                  WarsawGpsFeed.Bus.feedId,
+                  PayloadProblem.Malformed
+                )
+              )
+            case _ => Right(snapshot)
+          }
+      )
+      sleep = (delay: FiniteDuration) =>
+        if delay <= Duration.Zero then IO.unit
+        else
+          sleeps
+            .modify(value => (value + 1, value + 1))
+            .flatMap {
+              case 1 => retryDelay.complete(delay).void
+              case _ => successfulPollPaused.complete(()).void *> IO.never
+            }
+      runtimeStatuses <- ProviderIngestionRuntime
+        .resourceWith(
+          Vector(feed),
+          _ => IO.pure(unchangedOutcome),
+          logger,
+          settings,
+          sleep,
+          IO.pure(0.5)
+        )
+        .use(runtime => successfulPollPaused.get *> runtime.feedStatuses)
+      attempts <- calls.get
+      firstDelay <- retryDelay.get
+    yield
+      assertEquals(attempts, 2)
+      assert(firstDelay >= settings.pollInterval)
+      assertEquals(
+        runtimeStatuses("warsaw-bus").state,
+        ProviderIngestionFeedState.Unchanged
+      )
+      assertEquals(runtimeStatuses("warsaw-bus").consecutiveFailures, 0)
+      assertEquals(runtimeStatuses("warsaw-bus").reason, None)
+      assert(runtimeStatuses("warsaw-bus").lastSuccessfulPoll.nonEmpty)
   }

@@ -15,6 +15,5 @@ services:
   backend:
     volumes:
       - "${TOOLYCITY_TEST_STORAGE_PATH:?Set an isolated storage path}:/run/toolycity/storage:ro"
-    secrets: !reset []
     environment:
       TOOLYCITY_WARSAW_GPS_API_KEY_FILE: ""

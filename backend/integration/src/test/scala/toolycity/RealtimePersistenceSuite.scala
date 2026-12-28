@@ -79,7 +79,8 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
               south <- IO.pure(right(RegionId.from("south")))
               _ <- db.catalog.putRegion(right(Region.from(north, None)))
               _ <- db.catalog.putRegion(right(Region.from(south, None)))
-              firstResult <- db.realtime.writeSnapshot(firstSnapshot)
+              firstResult <- RealtimePersistenceTestSupport
+                .processVehicleSnapshot(db, firstSnapshot)
               _ = assertEquals(firstResult.storedObservations, 1)
               _ = assertEquals(firstResult.latestPositionsApplied, 1)
               firstStored <- readStoredObservation(db, "source-main")
@@ -114,7 +115,8 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 None,
                 now
               )
-              statusResult <- db.realtime.writeSnapshot(statusSnapshot)
+              statusResult <- RealtimePersistenceTestSupport
+                .processVehicleSnapshot(db, statusSnapshot)
               _ = assertEquals(statusResult.latestStatusesApplied, 1)
               stateAfterStatus <- readLatestState(
                 db,
@@ -158,7 +160,8 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                   now.plusSeconds(1)
                 )
               )
-              olderResult <- db.realtime.writeSnapshot(olderSnapshot)
+              olderResult <- RealtimePersistenceTestSupport
+                .processVehicleSnapshot(db, olderSnapshot)
               _ = assertEquals(olderResult.latestPositionsApplied, 0)
               _ = assertEquals(olderResult.olderOrConflictingLatestWrites, 1)
               stateAfterOlder <- readLatestState(
@@ -230,7 +233,12 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                   now.plusSeconds(4)
                 )
               )
-              _ <- concurrent.map(db.realtime.writeSnapshot).parSequence
+              _ <- concurrent
+                .map(snapshot =>
+                  RealtimePersistenceTestSupport
+                    .processVehicleSnapshot(db, snapshot)
+                )
+                .parSequence
               stateAfterConcurrent <- readLatestState(
                 db,
                 providerId,
@@ -260,7 +268,8 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 None,
                 now
               )
-              anonymousResult <- db.realtime.writeSnapshot(anonymousSnapshot)
+              anonymousResult <- RealtimePersistenceTestSupport
+                .processVehicleSnapshot(db, anonymousSnapshot)
               _ = assertEquals(anonymousResult.anonymousObservations, 1)
               anonymousIdentityCount <- db.transaction(connection =>
                 queryLong(
@@ -298,9 +307,11 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 None,
                 now
               )
-              unknownClockResult <- db.realtime.writeSnapshot(
-                unknownClockSnapshot
-              )
+              unknownClockResult <- RealtimePersistenceTestSupport
+                .processVehicleSnapshot(
+                  db,
+                  unknownClockSnapshot
+                )
               _ = assertEquals(unknownClockResult.orderingUnavailable, 1)
               unknownClockState <- latestStateExists(
                 db,
@@ -343,7 +354,9 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 None,
                 now
               )
-              controlledResult <- db.realtime.writeSnapshot(controlled).attempt
+              controlledResult <- RealtimePersistenceTestSupport
+                .processVehicleSnapshot(db, controlled)
+                .attempt
               _ = assertEquals(
                 controlledResult.left.toOption.collect {
                   case error: RealtimePersistenceRejected => error.kind
@@ -452,8 +465,14 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 None,
                 now
               )
-              _ <- db.realtime.writeSnapshot(northSelectorSnapshot)
-              _ <- db.realtime.writeSnapshot(southSelectorSnapshot)
+              _ <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+                db,
+                northSelectorSnapshot
+              )
+              _ <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+                db,
+                southSelectorSnapshot
+              )
               selectorEvidence <- db.transaction(connection =>
                 queryLong(
                   connection,
@@ -557,11 +576,19 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 None,
                 now
               )
-              _ <- db.realtime.writeSnapshot(namespaceBSnapshot)
-              _ <- db.realtime.writeSnapshot(authoritySnapshot)
-              crossNamespaceWrite <- db.realtime.writeSnapshot(
-                crossNamespaceSnapshot
+              _ <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+                db,
+                namespaceBSnapshot
               )
+              _ <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+                db,
+                authoritySnapshot
+              )
+              crossNamespaceWrite <- RealtimePersistenceTestSupport
+                .processVehicleSnapshot(
+                  db,
+                  crossNamespaceSnapshot
+                )
               _ = assertEquals(crossNamespaceWrite.storedObservations, 1)
               identityCollisions <- db.transaction(connection =>
                 queryLong(
@@ -614,8 +641,14 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 None,
                 now
               )
-              _ <- db.realtime.writeSnapshot(priorBoundarySnapshot)
-              _ <- db.realtime.writeSnapshot(todayBoundarySnapshot)
+              _ <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+                db,
+                priorBoundarySnapshot
+              )
+              _ <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+                db,
+                todayBoundarySnapshot
+              )
               outOfRangeSnapshot = snapshot(
                 mainScope,
                 datasetId,
@@ -636,8 +669,11 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 None,
                 now
               )
-              outOfRangeResult <- db.realtime
-                .writeSnapshot(outOfRangeSnapshot)
+              outOfRangeResult <- RealtimePersistenceTestSupport
+                .processVehicleSnapshot(
+                  db,
+                  outOfRangeSnapshot
+                )
                 .attempt
               _ = assertEquals(
                 outOfRangeResult.left.toOption.collect {
@@ -728,7 +764,9 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 }
               }
             }
-            write <- db.realtime.writeSnapshot(staleSnapshot).attempt
+            write <- RealtimePersistenceTestSupport
+              .processVehicleSnapshot(db, staleSnapshot)
+              .attempt
             observations <- db.transaction(connection =>
               queryLong(
                 connection,
@@ -780,8 +818,11 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 }
               }
               .use { case (revocation, revokerPid) =>
-                db.realtime.writeSnapshot(candidate).attempt.start.flatMap {
-                  writer =>
+                RealtimePersistenceTestSupport
+                  .processVehicleSnapshot(db, candidate)
+                  .attempt
+                  .start
+                  .flatMap { writer =>
                     val coordinated = for
                       blockedWriter <- awaitAppBlockedBy(
                         fixture,
@@ -818,7 +859,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                       IO.blocking(revocation.rollback()) *>
                         writer.join.attempt.void
                     )
-                }
+                  }
               }
         }
       yield ()
@@ -882,8 +923,8 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                       IO.blocking(releaseBarrierLock(connection, lockKey))
                   }
                   .use { barrier =>
-                    db.realtime
-                      .writeSnapshot(firstWrite)
+                    RealtimePersistenceTestSupport
+                      .processVehicleSnapshot(db, firstWrite)
                       .attempt
                       .start
                       .flatMap { writer =>
@@ -938,8 +979,11 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                                 "write-wins-vehicle",
                                 "write-wins-first-entity"
                               )
-                              staleResult <- db.realtime
-                                .writeSnapshot(staleWrite)
+                              staleResult <- RealtimePersistenceTestSupport
+                                .processVehicleSnapshot(
+                                  db,
+                                  staleWrite
+                                )
                                 .attempt
                               afterStale <- authorizationPersistenceState(
                                 db,
@@ -1058,7 +1102,9 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 }
               }
             }
-            write <- db.realtime.writeSnapshot(candidate).attempt
+            write <- RealtimePersistenceTestSupport
+              .processVehicleSnapshot(db, candidate)
+              .attempt
             observations <- db.transaction(connection =>
               queryLong(
                 connection,
@@ -1145,11 +1191,18 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         _ <- Database.resource(fixture.database).use { db =>
           for
             _ <- db.catalog.registerProviderMetadata(metadata)
-            emptyWrite <- db.realtime.writeSnapshot(emptySnapshot).attempt
-            diagnosticWrite <- db.realtime
-              .writeSnapshot(diagnosticSnapshot)
+            emptyWrite <- RealtimePersistenceTestSupport
+              .processVehicleSnapshot(db, emptySnapshot)
               .attempt
-            removalWrite <- db.realtime.writeSnapshot(removalSnapshot).attempt
+            diagnosticWrite <- RealtimePersistenceTestSupport
+              .processVehicleSnapshot(
+                db,
+                diagnosticSnapshot
+              )
+              .attempt
+            removalWrite <- RealtimePersistenceTestSupport
+              .processVehicleSnapshot(db, removalSnapshot)
+              .attempt
             reservationRows <- db.transaction(connection =>
               queryLong(
                 connection,
@@ -1438,9 +1491,8 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
           records
         )
       )
-      val snapshot =
+      val resolvedSnapshot =
         right(FeedSnapshot.vehiclePositions(scope, batch, None, now))
-
       for
         _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database).use { db =>
@@ -1477,7 +1529,10 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 }
               }
             }
-            result <- db.realtime.writeSnapshot(snapshot)
+            result <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+              db,
+              resolvedSnapshot
+            )
             _ = assertEquals(result.storedObservations, 4)
             offGridInstance <- insertFrequencyTripInstance(
               db,
@@ -1753,6 +1808,20 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                   Some(terminalReceivedAt)
                 )
               )
+            )
+            _ <- RealtimePersistenceTestSupport.verifyLateHistoricalEvidence(
+              db,
+              scope,
+              providerId,
+              datasetId,
+              feedId,
+              namespace,
+              lifecycleVehicle,
+              scheduledReference,
+              lifecycleObservedAt,
+              terminalReceivedAt,
+              position,
+              terminalObservedAt
             )
             completedLifecycle <- db.transaction { connection =>
               Using.Manager { use =>
@@ -2287,7 +2356,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 "terminal",
                 "completed",
                 "ordered_terminal_stop_progression",
-                2L,
+                3L,
                 2L
               )
             )
@@ -2326,7 +2395,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
               finalizedSummary._6,
               "ordered_terminal_stop_progression"
             )
-            _ = assertEquals(finalizedSummary._7, 2L)
+            _ = assertEquals(finalizedSummary._7, 3L)
             _ = assertEquals(finalizedSummary._8, 10_000_000L)
             _ = assertEquals(
               finalizedSummary._9,
@@ -2945,7 +3014,9 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         _ <- Database.resource(fixture.database).use { db =>
           for
             _ <- db.catalog.registerProviderMetadata(metadata)
-            _ <- observations.traverse_(db.realtime.writeSnapshot)
+            _ <- observations.traverse_(
+              RealtimePersistenceTestSupport.processVehicleSnapshot(db, _)
+            )
             first <- db.retention.cleanup(RetentionPolicy(batchRows = 1), now)
             _ = assertEquals(first.unmatchedObservationsDeleted, 1)
             _ = assert(first.workRemains)
@@ -3003,7 +3074,10 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
               None,
               now
             )
-            _ <- db.realtime.writeSnapshot(workerSnapshot)
+            _ <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+              db,
+              workerSnapshot
+            )
             lifecycleRetentionWithoutDueWork <- db.realtime
               .cleanupTripLifecycleRetention(100)
             _ = assertEquals(
@@ -3413,8 +3487,9 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
               val position = right(
                 GeoPosition.from(52.21, 21.01).toEither.left.map(_.head)
               )
-              db.realtime
-                .writeSnapshot(
+              RealtimePersistenceTestSupport
+                .processVehicleSnapshot(
+                  db,
                   snapshot(
                     admittedScope(metadata, feedId, datasetId, namespace),
                     datasetId,
@@ -4355,7 +4430,10 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
             )
             _ = assertEquals(race._2.scheduleVersionsDeleted, 0)
             _ = assert(race._2.workRemains)
-            _ <- db.realtime.writeSnapshot(matchedOldObservation)
+            _ <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+              db,
+              matchedOldObservation
+            )
             result <- db.retention.cleanup(RetentionPolicy(), now)
             _ = assertEquals(result.scheduleVersionsDeleted, 1)
             versions <- db.transaction { connection =>
