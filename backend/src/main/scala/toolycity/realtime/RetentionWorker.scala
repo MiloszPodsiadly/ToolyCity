@@ -131,6 +131,7 @@ object RetentionWorker:
           _.retentionWorkerCycleCompleted(
             workRemains,
             elapsed.toNanos,
+            lifecycle.vehicleStateReferencesExpired,
             lifecycle.detailRowsDeleted,
             lifecycle.summariesDeleted,
             lifecycle.markersDeleted,
@@ -140,10 +141,12 @@ object RetentionWorker:
       ) *>
         IO.whenA(
           lifecycle.detailRowsDeleted > 0 ||
+            lifecycle.vehicleStateReferencesExpired > 0 ||
             lifecycle.summariesDeleted > 0 || lifecycle.markersDeleted > 0
         )(
           logger.info(
-            s"Trip lifecycle retention removed details=${lifecycle.detailRowsDeleted}, " +
+            s"Trip lifecycle retention expired vehicle references=${lifecycle.vehicleStateReferencesExpired}, " +
+              s"removed details=${lifecycle.detailRowsDeleted}, " +
               s"summaries=${lifecycle.summariesDeleted}, markers=${lifecycle.markersDeleted}"
           )
         )

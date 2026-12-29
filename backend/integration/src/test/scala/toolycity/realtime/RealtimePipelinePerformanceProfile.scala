@@ -2344,7 +2344,12 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       result.mixedLifecycleRetentionCheck.fold(
         "mixed_lifecycle_retention=not_run"
       ) { mixed =>
-        s"mixed_lifecycle_retention passed=${mixed.passed} due_finalized=${mixed.check.dueSummaryCount}/${mixed.fixture.dueLifecycleCount} due_remaining=${mixed.check.dueLifecycleRemaining} retention_rows_remaining=${mixed.check.retentionLifecycleRemaining} retention_summaries_remaining=${mixed.check.retentionSummaryRemaining} protected_overnight=${mixed.check.protectedOvernightCount} replay_fence=${mixed.check.protectedReplayCount} replay_summary=${mixed.check.protectedReplaySummaryCount}"
+        s"mixed_lifecycle_retention passed=${mixed.passed} due_finalized=${mixed.check.dueSummaryCount}/${mixed.fixture.dueLifecycleCount} due_lifecycle_remaining=${mixed.check.dueLifecycleRemaining} due_detail_rows_deleted=${mixed.fixture.dueDetailRows - mixed.check.dueDetailRowsRemaining}/${mixed.fixture.dueDetailRows} due_detail_rows_remaining=${mixed.check.dueDetailRowsRemaining} due_detail_deleted_during_traffic=${mixed.check.dueDetailsDeletedDuringTraffic} region_details_deleted_during_traffic=${mixed.fixture.regionDueDetailsDeletedDuringTraffic.mkString(",")} unmatched_deleted_during_traffic=${mixed.check.unmatchedDeletedDuringTraffic}/${mixed.fixture.unmatchedObservationCount} finalized_during_traffic=${mixed.check.dueLifecyclesFinalizedDuringTraffic} retention_rows_remaining=${mixed.check.retentionLifecycleRemaining} retention_summaries_remaining=${mixed.check.retentionSummaryRemaining} protected_current=${mixed.check.protectedCurrentTripDetails}/${mixed.check.protectedCurrentLifecycleCount} protected_grace=${mixed.check.protectedGraceCount} active_schedule_versions=${mixed.check.activeScheduleVersionCount} protected_overnight=${mixed.check.protectedOvernightCount} replay_fence=${mixed.check.protectedReplayCount} replay_summary=${mixed.check.protectedReplaySummaryCount} region_due_summaries=${mixed.check.regionDueSummaryCounts.mkString(",")}"
+          .prependedAll(
+            "retention_candidate_explain_analyze_buffers=" +
+              mixed.fixture.retentionCandidatePlan.mkString(" | ") +
+              "\n"
+          )
       },
       s"postgres_database_bytes_before=${result.databaseBytesBefore} after=${result.databaseBytesAfter} delta=${result.databaseBytesAfter - result.databaseBytesBefore}",
       s"postgres_volume_bytes_before=${result.postgresVolumeBytesBefore} after=${result.postgresVolumeBytesAfter} kafka_volume_bytes_before=${result.kafkaVolumeBytesBefore} after=${result.kafkaVolumeBytesAfter}",

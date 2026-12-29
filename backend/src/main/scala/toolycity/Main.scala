@@ -313,37 +313,53 @@ object Main extends IOApp:
         case false => IO.sleep(1.second) *> awaitPipelineReadiness
       }
     if !config.enabled then
-      Resource.eval(logger.info("Warsaw GPS provider status=disabled"))
+      Resource.eval(
+        IO.delay(metrics.warsawProviderOperationalState("disabled")) *>
+          logger.info("Warsaw GPS provider status=disabled")
+      )
     else if !config.ready then
       Resource.eval(
-        logger.warn(
-          s"Warsaw GPS provider status=awaiting_authorization blockers=${config.activationBlockers.mkString(",")}"
-        )
+        IO.delay(
+          metrics.warsawProviderOperationalState("awaiting_authorization")
+        ) *>
+          logger.warn(
+            s"Warsaw GPS provider status=awaiting_authorization blockers=${config.activationBlockers.mkString(",")}"
+          )
       )
     else if !messaging.realtimeProcessingEnabled then
       Resource.eval(
-        logger.warn(
-          "Warsaw GPS provider status=blocked reason=realtime_pipeline_disabled"
-        )
+        IO.delay(metrics.warsawProviderOperationalState("pipeline_disabled")) *>
+          logger.warn(
+            "Warsaw GPS provider status=blocked reason=realtime_pipeline_disabled"
+          )
       )
     else
       config.activeApiKey match
         case None =>
           Resource.eval(
-            logger.warn(
-              "Warsaw GPS provider status=awaiting_authorization blockers=api_key_missing_or_invalid"
-            )
+            IO.delay(
+              metrics.warsawProviderOperationalState("awaiting_authorization")
+            ) *>
+              logger.warn(
+                "Warsaw GPS provider status=awaiting_authorization blockers=api_key_missing_or_invalid"
+              )
           )
         case Some(apiKey) =>
           database.providerIngestionOwnership.flatMap {
             case false =>
               Resource.eval(
-                logger.warn(
-                  "Warsaw GPS provider status=owned_by_another_runtime"
-                )
+                IO.delay(
+                  metrics.warsawProviderOperationalState("owned_elsewhere")
+                ) *>
+                  logger.warn(
+                    "Warsaw GPS provider status=owned_by_another_runtime"
+                  )
               )
             case true =>
               for
+                _ <- Resource.eval(
+                  IO.delay(metrics.warsawProviderOperationalState("starting"))
+                )
                 provider <- WarsawGpsProvider.resource(
                   apiKey,
                   sourceApproved = true
@@ -380,13 +396,18 @@ object Main extends IOApp:
                       s"trip_matching=unresolved feeds=${config.enabledFeeds.map(_.suffix).sorted.mkString(",")}"
                   )
                 )
-                _ <- ProviderIngestionRuntime.resource(
+                _ <- ProviderIngestionRuntime.resourceWithStatus(
                   feeds,
                   publisher.publish,
                   logger,
                   config.pollIntervalSeconds.seconds,
                   database.storageAdmission.verifyRealtimeEvidence,
-                  awaitPipelineReadiness
+                  awaitPipelineReadiness,
+                  (feedId, status) =>
+                    IO.delay(metrics.warsawFeedStatus(feedId, status))
+                )
+                _ <- Resource.eval(
+                  IO.delay(metrics.warsawProviderOperationalState("running"))
                 )
               yield ()
           }

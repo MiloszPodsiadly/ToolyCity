@@ -5,6 +5,7 @@ import cats.syntax.all.*
 import java.time.Instant
 import org.typelevel.log4cats.slf4j.Slf4jLogger
 import scala.concurrent.duration.*
+import toolycity.{ProbeSnapshot, RuntimeMetrics}
 import toolycity.WarsawGpsRuntimeConfig
 import toolycity.domain.*
 import toolycity.provider.{PayloadProblem, ProviderError}
@@ -186,6 +187,8 @@ final class ProviderIngestionRuntimeSuite extends munit.CatsEffectSuite:
       readinessReached <- Deferred[IO, Unit]
       runtimeReady <- Deferred[IO, Unit]
       published <- Deferred[IO, Unit]
+      interPollDelayReached <- Deferred[IO, Unit]
+      interPollDelayCancelled <- Deferred[IO, Unit]
       pollCount <- Ref.of[IO, Int](0)
       feed = ProviderIngestionFeed(
         "warsaw-bus",
@@ -195,22 +198,30 @@ final class ProviderIngestionRuntimeSuite extends munit.CatsEffectSuite:
       awaitReadiness = readinessReached.complete(()).void *> runtimeReady.get
       publish = (_: FeedSnapshot[?]) =>
         published.complete(()).void.as(unchangedOutcome)
+      sleep = (delay: FiniteDuration) =>
+        if delay <= Duration.Zero then IO.unit
+        else
+          interPollDelayReached.complete(()).void *>
+            IO.never.onCancel(interPollDelayCancelled.complete(()).void)
       _ <- ProviderIngestionRuntime
         .resourceWith(
           Vector(feed),
           publish,
           logger,
           settings,
-          _ => IO.unit,
+          sleep,
           IO.pure(0.5),
           awaitReadiness = awaitReadiness
         )
         .use { _ =>
           readinessReached.get *> pollCount.get.flatMap { beforeReady =>
             IO(assertEquals(beforeReady, 0)) *> runtimeReady.complete(()) *>
-              published.get
+              published.get *> interPollDelayReached.get *>
+              pollCount.get
+                .map(afterFirstPoll => assertEquals(afterFirstPoll, 1))
           }
         }
+      _ <- interPollDelayCancelled.get
       finalPollCount <- pollCount.get
     yield assertEquals(finalPollCount, 1)
   }
@@ -269,6 +280,101 @@ final class ProviderIngestionRuntimeSuite extends munit.CatsEffectSuite:
     yield
       assertEquals(attempts, 2)
       assert(delay.exists(_ >= 19.seconds))
+  }
+
+  test("permanent authorization failure blocks the feed after one poll") {
+    for
+      calls <- Ref.of[IO, Int](0)
+      blocked <- Deferred[IO, ProviderIngestionFeedStatus]
+      feed = ProviderIngestionFeed(
+        "warsaw-bus",
+        Duration.Zero,
+        calls
+          .update(_ + 1)
+          .as(
+            Left(
+              ProviderError.Unauthorized(
+                WarsawGpsProviderCatalog.providerId,
+                WarsawGpsFeed.Bus.feedId
+              )
+            )
+          )
+      )
+      sleep = (delay: FiniteDuration) =>
+        if delay <= Duration.Zero then IO.unit else IO.never
+      status <- ProviderIngestionRuntime
+        .resourceWith(
+          Vector(feed),
+          _ => IO.pure(unchangedOutcome),
+          logger,
+          settings,
+          sleep,
+          IO.pure(0.5),
+          statusChanged = (_, value) =>
+            Option
+              .when(value.state == ProviderIngestionFeedState.Blocked)(
+                blocked.complete(value).void
+              )
+              .getOrElse(IO.unit)
+        )
+        .use(_ => blocked.get)
+      attempts <- calls.get
+    yield
+      assertEquals(status.state, ProviderIngestionFeedState.Blocked)
+      assertEquals(status.reason, Some("unauthorized"))
+      assertEquals(status.totalPolls, 1L)
+      assertEquals(attempts, 1)
+  }
+
+  test("consecutive provider retries stay within the configured cap") {
+    val cappedSettings = settings.copy(
+      initialBackoff = 10.seconds,
+      maximumBackoff = 20.seconds
+    )
+    for
+      calls <- Ref.of[IO, Int](0)
+      delays <- Ref.of[IO, Vector[FiniteDuration]](Vector.empty)
+      fourthRetry <- Deferred[IO, Unit]
+      feed = ProviderIngestionFeed(
+        "warsaw-bus",
+        Duration.Zero,
+        calls
+          .update(_ + 1)
+          .as(
+            Left(
+              ProviderError.Unavailable(
+                WarsawGpsProviderCatalog.providerId,
+                WarsawGpsFeed.Bus.feedId
+              )
+            )
+          )
+      )
+      sleep = (delay: FiniteDuration) =>
+        if delay <= Duration.Zero then IO.unit
+        else
+          delays
+            .update(_ :+ delay) *> delays.get.flatMap { recorded =>
+            if recorded.size >= 4 then fourthRetry.complete(()).void *> IO.never
+            else IO.unit
+          }
+      _ <- ProviderIngestionRuntime
+        .resourceWith(
+          Vector(feed),
+          _ => IO.pure(unchangedOutcome),
+          logger,
+          cappedSettings,
+          sleep,
+          IO.pure(0.5)
+        )
+        .use(_ => fourthRetry.get)
+      recordedDelays <- delays.get
+      attempts <- calls.get
+    yield
+      assertEquals(attempts, 4)
+      assertEquals(
+        recordedDelays,
+        Vector(10.seconds, 20.seconds, 20.seconds, 20.seconds)
+      )
   }
 
   test("temporary storage evidence refusal pauses polling and recovers") {
@@ -381,3 +487,236 @@ final class ProviderIngestionRuntimeSuite extends munit.CatsEffectSuite:
       assertEquals(runtimeStatuses("warsaw-bus").reason, None)
       assert(runtimeStatuses("warsaw-bus").lastSuccessfulPoll.nonEmpty)
   }
+
+  test("an older source signal never moves feed freshness backwards") {
+    val firstSignal = receivedAt.minusSeconds(10L)
+    val olderSignal = receivedAt.minusSeconds(20L)
+    val snapshots = Vector(
+      signalSnapshot(firstSignal),
+      signalSnapshot(olderSignal)
+    )
+    for
+      calls <- Ref.of[IO, Int](0)
+      pauses <- Ref.of[IO, Int](0)
+      secondPollPaused <- Deferred[IO, Unit]
+      feed = ProviderIngestionFeed(
+        "warsaw-bus",
+        Duration.Zero,
+        calls
+          .modify(value => (value + 1, value))
+          .map(index => Right(snapshots(index.min(1))))
+      )
+      sleep = (delay: FiniteDuration) =>
+        if delay <= Duration.Zero then IO.unit
+        else
+          pauses.modify(value => (value + 1, value + 1)).flatMap {
+            case 1 => IO.unit
+            case _ => secondPollPaused.complete(()).void *> IO.never
+          }
+      statuses <- ProviderIngestionRuntime
+        .resourceWith(
+          Vector(feed),
+          _ => IO.pure(unchangedOutcome),
+          logger,
+          settings,
+          sleep,
+          IO.pure(0.5)
+        )
+        .use(runtime => secondPollPaused.get *> runtime.feedStatuses)
+    yield
+      val status = statuses("warsaw-bus")
+      assertEquals(status.state, ProviderIngestionFeedState.Unchanged)
+      assertEquals(status.lastSourceSignal, Some(firstSignal))
+      assert(status.lastSourceSignalOutOfOrder)
+      assertEquals(status.reason, Some("source_signal_older"))
+      assert(status.lastSuccessfulPoll.nonEmpty)
+      assertEquals(status.lastValidObservationCount, 1)
+      assertEquals(status.lastRejectedObservationCount, 0L)
+      assertEquals(status.lastOmittedObservationCount, 0L)
+      assert(!status.lastPartial)
+  }
+
+  test("Warsaw feed status is visible through bounded runtime metrics") {
+    val snapshot = signalSnapshot(Instant.now().minusSeconds(10L))
+    for
+      metricsSnapshot <- ProbeSnapshot.create(1.minute)
+      metrics <- RuntimeMetrics.create(logger, metricsSnapshot)
+      calls <- Ref.of[IO, Int](0)
+      sleeps <- Ref.of[IO, Int](0)
+      successfulPollPaused <- Deferred[IO, Unit]
+      feed = ProviderIngestionFeed(
+        "warsaw-bus",
+        Duration.Zero,
+        calls
+          .modify(value => (value + 1, value + 1))
+          .map {
+            case 1 =>
+              Left(
+                ProviderError.InvalidPayload(
+                  WarsawGpsProviderCatalog.providerId,
+                  WarsawGpsFeed.Bus.feedId,
+                  PayloadProblem.Malformed
+                )
+              )
+            case _ => Right(snapshot)
+          }
+      )
+      sleep = (delay: FiniteDuration) =>
+        if delay <= Duration.Zero then IO.unit
+        else
+          sleeps
+            .modify(value => (value + 1, value + 1))
+            .flatMap {
+              case 1 => IO.unit
+              case _ => successfulPollPaused.complete(()).void *> IO.never
+            }
+      _ = metrics.warsawProviderOperationalState("running")
+      rendered <- ProviderIngestionRuntime
+        .resourceWith(
+          Vector(feed),
+          _ => IO.pure(unchangedOutcome),
+          logger,
+          settings,
+          sleep,
+          IO.pure(0.5),
+          statusChanged = (feedId, status) =>
+            IO.delay(metrics.warsawFeedStatus(feedId, status))
+        )
+        .use(_ => successfulPollPaused.get *> metrics.renderedMetrics)
+    yield
+      assert(
+        rendered.contains(
+          "provider_runtime_state{provider=\"warsaw_gps\",state=\"running\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "provider_ingestion_feed_state{provider=\"warsaw_gps\",feed=\"bus\",state=\"unchanged\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "provider_ingestion_feed_polls_total{provider=\"warsaw_gps\",feed=\"bus\"} 2"
+        )
+      )
+      assert(
+        rendered.contains(
+          "provider_ingestion_feed_retries_total{provider=\"warsaw_gps\",feed=\"bus\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "provider_ingestion_feed_unchanged_snapshots_total{provider=\"warsaw_gps\",feed=\"bus\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "provider_ingestion_feed_valid_observations_total{provider=\"warsaw_gps\",feed=\"bus\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "provider_ingestion_feed_last_publication_result{provider=\"warsaw_gps\",feed=\"bus\",result=\"unchanged\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "provider_ingestion_feed_source_signal_age_seconds{provider=\"warsaw_gps\",feed=\"bus\"} "
+        )
+      )
+      assert(!rendered.contains("signal-test"))
+  }
+
+  test("far-future source signals do not advance feed freshness") {
+    val futureSignal = Instant.now().plusSeconds(10.minutes.toSeconds)
+    val snapshot = signalSnapshot(futureSignal)
+    for
+      pollPaused <- Deferred[IO, Unit]
+      feed = ProviderIngestionFeed(
+        "warsaw-bus",
+        Duration.Zero,
+        IO.pure(Right(snapshot))
+      )
+      sleep = (delay: FiniteDuration) =>
+        if delay <= Duration.Zero then IO.unit
+        else pollPaused.complete(()).void *> IO.never
+      status <- ProviderIngestionRuntime
+        .resourceWith(
+          Vector(feed),
+          _ => IO.pure(unchangedOutcome),
+          logger,
+          settings,
+          sleep,
+          IO.pure(0.5)
+        )
+        .use(runtime =>
+          pollPaused.get *> runtime.feedStatuses.map(_("warsaw-bus"))
+        )
+    yield
+      assertEquals(status.lastSourceSignal, None)
+      assert(status.lastSourceSignalFuture)
+      assertEquals(status.reason, Some("source_signal_future"))
+      assert(status.lastSuccessfulPoll.nonEmpty)
+  }
+
+  private def signalSnapshot(
+      sourceSignal: Instant
+  ): FeedSnapshot[VehicleObservation] =
+    val received = receivedAt
+    val source = right(
+      RealtimeSourceContext.from(
+        WarsawGpsFeed.Bus.datasetId,
+        WarsawGpsFeed.Bus.namespace,
+        WarsawGpsFeed.Bus.feedId
+      )
+    )
+    val metadata = right(
+      ObservationMetadata.from(
+        source,
+        ObservationIdentityEvidence.NoStableId,
+        Some(sourceSignal),
+        None,
+        None,
+        received
+      )
+    )
+    val position = right(
+      GeoPosition.from(52.1, 21.1).toEither.left.map(_.head)
+    )
+    val vehicle = right(
+      VehicleId.from(WarsawGpsFeed.Bus.namespace, "signal-test")
+    )
+    val observation = right(
+      PositionedVehicleObservation.from(
+        metadata,
+        position,
+        PositionEvidence.Observed,
+        Some(vehicle),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None
+      )
+    )
+    val scope = right(FeedSnapshotScope.from(warsawScope.sourceScope))
+    val entity = right(
+      FeedEntityId.from(WarsawGpsFeed.Bus.feedId, "signal-test")
+    )
+    val record = right(
+      FeedRecord.from(
+        Some(right(FeedEntityKey.from(scope, entity))),
+        observation
+      )
+    )
+    val result = right(
+      FeedSnapshotResult.records(
+        SnapshotUpdateMode.Full,
+        SnapshotCompleteness.Complete,
+        Vector(record)
+      )
+    )
+    right(FeedSnapshot.vehiclePositions(scope, result, None, received))

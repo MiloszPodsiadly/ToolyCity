@@ -53,7 +53,7 @@ class PostgresSuite extends CatsEffectSuite:
             _ <- executeAsAdmin(admin, "CREATE EXTENSION postgis")
             first <- IntegrationServices.migrate(fixture)
             second <- IntegrationServices.migrate(fixture)
-            _ = assertEquals((first, second), (36, 0))
+            _ = assertEquals((first, second), (37, 0))
             after <- database.ready
             _ = assertEquals(after, true)
             _ <- Database
@@ -96,7 +96,7 @@ class PostgresSuite extends CatsEffectSuite:
         )
         _ = assertEquals(throughV13, 13)
         afterV13 <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(afterV13, 23)
+        _ = assertEquals(afterV13, 24)
         ready <- Database.resource(fixture.database).use(_.ready)
         _ = assert(ready)
       yield ()
@@ -111,7 +111,7 @@ class PostgresSuite extends CatsEffectSuite:
         )
         _ = assertEquals(throughV25, 25)
         afterV25 <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(afterV25, 11)
+        _ = assertEquals(afterV25, 12)
         ready <- Database.resource(fixture.database).use(_.ready)
         budget <- Database
           .resource(fixture.database)
@@ -196,8 +196,8 @@ class PostgresSuite extends CatsEffectSuite:
           migrateToVersion(fixture.database.target, fixture.migrator, "30")
         )
         _ = assertEquals(ownerLockMigration, 1)
-        throughV36 <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(throughV36, 6)
+        throughV37 <- IntegrationServices.migrate(fixture)
+        _ = assertEquals(throughV37, 7)
         _ <- IntegrationServices.restoreStorageMeasurementIdentity(fixture)
         _ <- Database.resource(fixture.database).use { database =>
           for

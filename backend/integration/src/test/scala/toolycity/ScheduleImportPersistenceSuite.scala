@@ -75,7 +75,7 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
         _ = assertEquals(throughV8, 7)
         _ <- IO.blocking(insertExistingRegion(admin))
         finalMigrations <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(finalMigrations, 28)
+        _ = assertEquals(finalMigrations, 29)
         identityVersionDefault <- IO.blocking(
           contentIdentityVersionDefault(admin)
         )
@@ -3110,8 +3110,8 @@ class ScheduleImportPersistenceSuite extends CatsEffectSuite:
       )
 
       for
-        migratedToV36 <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(migratedToV36, 36)
+        migratedToV37 <- IntegrationServices.migrate(fixture)
+        _ = assertEquals(migratedToV37, 37)
         _ <- IntegrationServices.restoreStorageMeasurementIdentity(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           db.catalog.registerProviderMetadata(metadata) *>

@@ -23,13 +23,33 @@ enum ProviderIngestionFeedState:
   case Backoff
   case Blocked
 
+enum ProviderIngestionPublicationResult:
+  case Published
+  case Unchanged
+
 final case class ProviderIngestionFeedStatus(
     state: ProviderIngestionFeedState,
     consecutiveFailures: Int,
     lastSuccessfulPoll: Option[Instant],
     lastSourceSignal: Option[Instant],
     lastValidObservationCount: Int,
-    reason: Option[String]
+    reason: Option[String],
+    lastRejectedObservationCount: Long = 0L,
+    lastOmittedObservationCount: Long = 0L,
+    lastPartial: Boolean = false,
+    lastSourceSignalOutOfOrder: Boolean = false,
+    lastSourceSignalFuture: Boolean = false,
+    lastPublicationResult: Option[ProviderIngestionPublicationResult] = None,
+    lastPublishedEventCount: Int = 0,
+    totalPolls: Long = 0L,
+    totalRetries: Long = 0L,
+    totalPublishedSnapshots: Long = 0L,
+    totalUnchangedSnapshots: Long = 0L,
+    totalValidObservations: Long = 0L,
+    totalRejectedObservations: Long = 0L,
+    totalOmittedObservations: Long = 0L,
+    totalPartialSnapshots: Long = 0L,
+    totalPublishedEvents: Long = 0L
 )
 
 final case class ProviderIngestionFeed(
@@ -71,6 +91,25 @@ object ProviderIngestionRuntime:
       beforePoll: IO[Unit] = IO.unit,
       awaitReadiness: IO[Unit] = IO.unit
   ): Resource[IO, ProviderIngestionRuntime] =
+    resourceWithStatus(
+      feeds,
+      publish,
+      logger,
+      pollInterval,
+      beforePoll,
+      awaitReadiness,
+      (_, _) => IO.unit
+    )
+
+  private[toolycity] def resourceWithStatus(
+      feeds: Vector[ProviderIngestionFeed],
+      publish: FeedSnapshot[?] => IO[RealtimePublicationOutcome],
+      logger: Logger[IO],
+      pollInterval: FiniteDuration,
+      beforePoll: IO[Unit],
+      awaitReadiness: IO[Unit],
+      statusChanged: (String, ProviderIngestionFeedStatus) => IO[Unit]
+  ): Resource[IO, ProviderIngestionRuntime] =
     if pollInterval < 10.seconds || pollInterval > 300.seconds then
       Resource.eval(
         IO.raiseError(
@@ -88,7 +127,8 @@ object ProviderIngestionRuntime:
         IO.sleep,
         IO.delay(java.util.concurrent.ThreadLocalRandom.current().nextDouble()),
         beforePoll,
-        awaitReadiness
+        awaitReadiness,
+        statusChanged
       )
 
   private[toolycity] def resourceWith(
@@ -99,12 +139,14 @@ object ProviderIngestionRuntime:
       sleep: FiniteDuration => IO[Unit],
       jitter: IO[Double],
       beforePoll: IO[Unit] = IO.unit,
-      awaitReadiness: IO[Unit] = IO.unit
+      awaitReadiness: IO[Unit] = IO.unit,
+      statusChanged: (String, ProviderIngestionFeedStatus) => IO[Unit] =
+        (_, _) => IO.unit
   ): Resource[IO, ProviderIngestionRuntime] =
     val invalid =
       feeds == null || publish == null || logger == null || settings == null ||
         sleep == null || jitter == null || beforePoll == null ||
-        awaitReadiness == null || feeds.isEmpty ||
+        awaitReadiness == null || statusChanged == null || feeds.isEmpty ||
         feeds.size > MaximumFeeds || feeds.exists(feed =>
           feed == null || feed.id == null ||
             !feed.id.matches("[a-z0-9][a-z0-9-]{0,62}") ||
@@ -153,7 +195,8 @@ object ProviderIngestionRuntime:
               sleep,
               jitter,
               beforePoll,
-              awaitReadiness
+              awaitReadiness,
+              statusChanged
             ).start
           )
         )(_.traverse_(_.cancel))
@@ -175,7 +218,8 @@ object ProviderIngestionRuntime:
       sleep: FiniteDuration => IO[Unit],
       jitter: IO[Double],
       beforePoll: IO[Unit],
-      awaitReadiness: IO[Unit]
+      awaitReadiness: IO[Unit],
+      statusChanged: (String, ProviderIngestionFeedStatus) => IO[Unit]
   ): IO[Unit] =
     def update(
         state: ProviderIngestionFeedState,
@@ -183,21 +227,78 @@ object ProviderIngestionRuntime:
         lastSuccess: Option[Instant],
         lastSignal: Option[Instant],
         observationCount: Int,
-        reason: Option[String]
+        reason: Option[String],
+        summary: Option[SnapshotSummary] = None,
+        sourceSignalOutOfOrder: Boolean = false,
+        sourceSignalFuture: Boolean = false,
+        pollAttempt: Boolean = false,
+        publishedEventCount: Int = 0
     ): IO[Unit] =
-      statuses.update(
-        _.updated(
-          feed.id,
-          ProviderIngestionFeedStatus(
-            state,
-            failures,
-            lastSuccess,
-            lastSignal,
-            observationCount,
-            reason
+      statuses
+        .modify { current =>
+          val previous = current(feed.id)
+          val publicationResult = summary.map(_ =>
+            state match
+              case ProviderIngestionFeedState.Published =>
+                ProviderIngestionPublicationResult.Published
+              case _ => ProviderIngestionPublicationResult.Unchanged
           )
-        )
-      )
+          val next = ProviderIngestionFeedStatus(
+            state = state,
+            consecutiveFailures = failures,
+            lastSuccessfulPoll = lastSuccess,
+            lastSourceSignal = lastSignal,
+            lastValidObservationCount = observationCount,
+            reason = reason,
+            lastRejectedObservationCount = summary
+              .map(_.rejectedObservationCount)
+              .getOrElse(previous.lastRejectedObservationCount),
+            lastOmittedObservationCount = summary
+              .map(_.omittedObservationCount)
+              .getOrElse(previous.lastOmittedObservationCount),
+            lastPartial =
+              summary.map(_.partial).getOrElse(previous.lastPartial),
+            lastSourceSignalOutOfOrder = summary
+              .map(_ => sourceSignalOutOfOrder)
+              .getOrElse(previous.lastSourceSignalOutOfOrder),
+            lastSourceSignalFuture = summary
+              .map(_ => sourceSignalFuture)
+              .getOrElse(previous.lastSourceSignalFuture),
+            lastPublicationResult = publicationResult.orElse(
+              previous.lastPublicationResult
+            ),
+            lastPublishedEventCount = summary.fold(
+              previous.lastPublishedEventCount
+            )(_ => publishedEventCount.max(0)),
+            totalPolls = previous.totalPolls + (if pollAttempt then 1L else 0L),
+            totalRetries = previous.totalRetries +
+              (if state == ProviderIngestionFeedState.Backoff then 1L else 0L),
+            totalPublishedSnapshots = previous.totalPublishedSnapshots +
+              (if publicationResult.contains(
+                   ProviderIngestionPublicationResult.Published
+                 )
+               then 1L
+               else 0L),
+            totalUnchangedSnapshots = previous.totalUnchangedSnapshots +
+              (if publicationResult.contains(
+                   ProviderIngestionPublicationResult.Unchanged
+                 )
+               then 1L
+               else 0L),
+            totalValidObservations = previous.totalValidObservations +
+              summary.fold(0L)(_.validObservationCount.toLong),
+            totalRejectedObservations = previous.totalRejectedObservations +
+              summary.fold(0L)(_.rejectedObservationCount),
+            totalOmittedObservations = previous.totalOmittedObservations +
+              summary.fold(0L)(_.omittedObservationCount),
+            totalPartialSnapshots = previous.totalPartialSnapshots +
+              (if summary.exists(_.partial) then 1L else 0L),
+            totalPublishedEvents = previous.totalPublishedEvents +
+              summary.fold(0L)(_ => publishedEventCount.max(0).toLong)
+          )
+          current.updated(feed.id, next) -> next
+        }
+        .flatMap(status => statusChanged(feed.id, status).attempt.void)
 
     def blocked(
         reason: String,
@@ -312,162 +413,203 @@ object ProviderIngestionRuntime:
               observationCount
             )
           case Right(_) =>
-            concurrency.permit.use(_ => feed.poll).attempt.flatMap {
-              case Left(_) =>
-                val nextFailures = failures + 1
-                retry(
-                  nextFailures,
-                  "poll_failed",
-                  lastSuccess = lastSuccess,
-                  lastSignal = lastSignal,
-                  observationCount = observationCount
-                ) *>
-                  loop(nextFailures, lastSuccess, lastSignal, observationCount)
-              case Right(Left(error)) =>
-                error match
-                  case ProviderError.Unavailable(_, _) |
-                      ProviderError.Timeout(_, _) =>
-                    val nextFailures = failures + 1
-                    retry(
+            concurrency.permit
+              .use { _ =>
+                update(
+                  ProviderIngestionFeedState.Polling,
+                  failures,
+                  lastSuccess,
+                  lastSignal,
+                  observationCount,
+                  None,
+                  pollAttempt = true
+                ) *> feed.poll
+              }
+              .attempt
+              .flatMap {
+                case Left(_) =>
+                  val nextFailures = failures + 1
+                  retry(
+                    nextFailures,
+                    "poll_failed",
+                    lastSuccess = lastSuccess,
+                    lastSignal = lastSignal,
+                    observationCount = observationCount
+                  ) *>
+                    loop(
                       nextFailures,
-                      "source_unavailable",
-                      lastSuccess = lastSuccess,
-                      lastSignal = lastSignal,
-                      observationCount = observationCount
-                    ) *>
-                      loop(
+                      lastSuccess,
+                      lastSignal,
+                      observationCount
+                    )
+                case Right(Left(error)) =>
+                  error match
+                    case ProviderError.Unavailable(_, _) |
+                        ProviderError.Timeout(_, _) =>
+                      val nextFailures = failures + 1
+                      retry(
                         nextFailures,
-                        lastSuccess,
-                        lastSignal,
-                        observationCount
-                      )
-                  case ProviderError.RateLimited(_, _, retryAfter) =>
-                    val nextFailures = failures + 1
-                    retry(
-                      nextFailures,
-                      "rate_limited",
-                      retryAfter,
-                      lastSuccess,
-                      lastSignal,
-                      observationCount
-                    ) *>
-                      loop(
-                        nextFailures,
-                        lastSuccess,
-                        lastSignal,
-                        observationCount
-                      )
-                  case ProviderError.Unauthorized(_, _) =>
-                    blocked(
-                      "unauthorized",
-                      lastSuccess,
-                      lastSignal,
-                      observationCount
-                    )
-                  case ProviderError.Forbidden(_, _) =>
-                    blocked(
-                      "forbidden",
-                      lastSuccess,
-                      lastSignal,
-                      observationCount
-                    )
-                  case ProviderError.CapabilityUnverified(_, _, _) =>
-                    blocked(
-                      "capability_unverified",
-                      lastSuccess,
-                      lastSignal,
-                      observationCount
-                    )
-                  case ProviderError.UnsupportedCapability(_, _, _) =>
-                    blocked(
-                      "unsupported_capability",
-                      lastSuccess,
-                      lastSignal,
-                      observationCount
-                    )
-                  case ProviderError.InvalidPayload(_, _, _) =>
-                    val nextFailures = failures + 1
-                    retry(
-                      nextFailures,
-                      "invalid_payload",
-                      lastSuccess = lastSuccess,
-                      lastSignal = lastSignal,
-                      observationCount = observationCount
-                    ) *> loop(
-                      nextFailures,
-                      lastSuccess,
-                      lastSignal,
-                      observationCount
-                    )
-                  case ProviderError.UnsupportedFeedSemantics(_, _) =>
-                    blocked(
-                      "unsupported_feed_semantics",
-                      lastSuccess,
-                      lastSignal,
-                      observationCount
-                    )
-              case Right(Right(snapshot)) =>
-                publish(snapshot).attempt.flatMap {
-                  case Left(failure: RealtimePublicationFailure)
-                      if isPermanentPublicationFailure(failure.kind) =>
-                    blocked(
-                      failure.kind.toString.toLowerCase(java.util.Locale.ROOT),
-                      lastSuccess,
-                      lastSignal,
-                      observationCount
-                    )
-                  case Left(_) =>
-                    val nextFailures = failures + 1
-                    retry(
-                      nextFailures,
-                      "publication_unavailable",
-                      lastSuccess = lastSuccess,
-                      lastSignal = lastSignal,
-                      observationCount = observationCount
-                    ) *>
-                      loop(
-                        nextFailures,
-                        lastSuccess,
-                        lastSignal,
-                        observationCount
-                      )
-                  case Right(outcome) =>
-                    Clock[IO].realTimeInstant.flatMap { now =>
-                      val summary = summarize(snapshot)
-                      val nextSignal =
-                        summary.latestSourceSignal.orElse(lastSignal)
-                      val state = outcome.state match
-                        case RealtimePublicationState.Unchanged |
-                            RealtimePublicationState.EmptyComplete |
-                            RealtimePublicationState.EmptyPartial =>
-                          ProviderIngestionFeedState.Unchanged
-                        case _ => ProviderIngestionFeedState.Published
-                      update(
-                        state,
-                        0,
-                        Some(now),
-                        nextSignal,
-                        summary.validObservationCount,
-                        None
+                        "source_unavailable",
+                        lastSuccess = lastSuccess,
+                        lastSignal = lastSignal,
+                        observationCount = observationCount
                       ) *>
-                        logger.info(
-                          s"Provider feed poll feed=${feed.id} state=${state.toString.toLowerCase(java.util.Locale.ROOT)} " +
-                            s"valid_observations=${summary.validObservationCount} " +
-                            s"rejected_observations=${summary.rejectedObservationCount} " +
-                            s"omitted_observations=${summary.omittedObservationCount} " +
-                            s"partial=${summary.partial} published_events=${outcome.events.size} " +
-                            s"source_signal_age_seconds=${nextSignal.map(signal => java.time.Duration.between(signal, now).toSeconds.max(0L)).fold("unknown")(_.toString)}"
-                        ) *>
-                        sleep(settings.pollInterval) *>
                         loop(
+                          nextFailures,
+                          lastSuccess,
+                          lastSignal,
+                          observationCount
+                        )
+                    case ProviderError.RateLimited(_, _, retryAfter) =>
+                      val nextFailures = failures + 1
+                      retry(
+                        nextFailures,
+                        "rate_limited",
+                        retryAfter,
+                        lastSuccess,
+                        lastSignal,
+                        observationCount
+                      ) *>
+                        loop(
+                          nextFailures,
+                          lastSuccess,
+                          lastSignal,
+                          observationCount
+                        )
+                    case ProviderError.Unauthorized(_, _) =>
+                      blocked(
+                        "unauthorized",
+                        lastSuccess,
+                        lastSignal,
+                        observationCount
+                      )
+                    case ProviderError.Forbidden(_, _) =>
+                      blocked(
+                        "forbidden",
+                        lastSuccess,
+                        lastSignal,
+                        observationCount
+                      )
+                    case ProviderError.CapabilityUnverified(_, _, _) =>
+                      blocked(
+                        "capability_unverified",
+                        lastSuccess,
+                        lastSignal,
+                        observationCount
+                      )
+                    case ProviderError.UnsupportedCapability(_, _, _) =>
+                      blocked(
+                        "unsupported_capability",
+                        lastSuccess,
+                        lastSignal,
+                        observationCount
+                      )
+                    case ProviderError.InvalidPayload(_, _, _) =>
+                      val nextFailures = failures + 1
+                      retry(
+                        nextFailures,
+                        "invalid_payload",
+                        lastSuccess = lastSuccess,
+                        lastSignal = lastSignal,
+                        observationCount = observationCount
+                      ) *> loop(
+                        nextFailures,
+                        lastSuccess,
+                        lastSignal,
+                        observationCount
+                      )
+                    case ProviderError.UnsupportedFeedSemantics(_, _) =>
+                      blocked(
+                        "unsupported_feed_semantics",
+                        lastSuccess,
+                        lastSignal,
+                        observationCount
+                      )
+                case Right(Right(snapshot)) =>
+                  publish(snapshot).attempt.flatMap {
+                    case Left(failure: RealtimePublicationFailure)
+                        if isPermanentPublicationFailure(failure.kind) =>
+                      blocked(
+                        failure.kind.toString
+                          .toLowerCase(java.util.Locale.ROOT),
+                        lastSuccess,
+                        lastSignal,
+                        observationCount
+                      )
+                    case Left(_) =>
+                      val nextFailures = failures + 1
+                      retry(
+                        nextFailures,
+                        "publication_unavailable",
+                        lastSuccess = lastSuccess,
+                        lastSignal = lastSignal,
+                        observationCount = observationCount
+                      ) *>
+                        loop(
+                          nextFailures,
+                          lastSuccess,
+                          lastSignal,
+                          observationCount
+                        )
+                    case Right(outcome) =>
+                      Clock[IO].realTimeInstant.flatMap { now =>
+                        val summary = summarize(snapshot, now)
+                        val sourceSignal = summary.latestSourceSignal
+                        val sourceSignalOutOfOrder = sourceSignal.exists(
+                          current => lastSignal.exists(current.isBefore)
+                        )
+                        val nextSignal = sourceSignal.fold(lastSignal) {
+                          current =>
+                            Some(
+                              lastSignal.fold(current) { previous =>
+                                if current.isAfter(previous) then current
+                                else previous
+                              }
+                            )
+                        }
+                        val signalReason =
+                          if summary.sourceSignalFutureSeen then
+                            Some("source_signal_future")
+                          else
+                            Option.when(sourceSignalOutOfOrder)(
+                              "source_signal_older"
+                            )
+                        val state = outcome.state match
+                          case RealtimePublicationState.Unchanged |
+                              RealtimePublicationState.EmptyComplete |
+                              RealtimePublicationState.EmptyPartial =>
+                            ProviderIngestionFeedState.Unchanged
+                          case _ => ProviderIngestionFeedState.Published
+                        update(
+                          state,
                           0,
                           Some(now),
                           nextSignal,
-                          summary.validObservationCount
-                        )
-                    }
-                }
-            }
+                          summary.validObservationCount,
+                          signalReason,
+                          Some(summary),
+                          sourceSignalOutOfOrder,
+                          summary.sourceSignalFutureSeen,
+                          publishedEventCount = outcome.events.size
+                        ) *>
+                          logger.info(
+                            s"Provider feed poll feed=${feed.id} state=${state.toString.toLowerCase(java.util.Locale.ROOT)} " +
+                              s"valid_observations=${summary.validObservationCount} " +
+                              s"rejected_observations=${summary.rejectedObservationCount} " +
+                              s"omitted_observations=${summary.omittedObservationCount} " +
+                              s"partial=${summary.partial} published_events=${outcome.events.size} " +
+                              s"source_signal_age_seconds=${nextSignal.map(signal => java.time.Duration.between(signal, now).toSeconds.max(0L)).fold("unknown")(_.toString)}"
+                          ) *>
+                          sleep(settings.pollInterval) *>
+                          loop(
+                            0,
+                            Some(now),
+                            nextSignal,
+                            summary.validObservationCount
+                          )
+                      }
+                  }
+              }
         }
 
     sleep(feed.initialDelay) *> loop(0, None, None, 0)
@@ -477,21 +619,39 @@ object ProviderIngestionRuntime:
       rejectedObservationCount: Long,
       omittedObservationCount: Long,
       partial: Boolean,
-      latestSourceSignal: Option[Instant]
+      latestSourceSignal: Option[Instant],
+      sourceSignalFutureSeen: Boolean
   )
 
-  private def summarize(snapshot: FeedSnapshot[?]): SnapshotSummary =
+  private val MaximumSourceSignalFutureSkew = JavaDuration.ofMinutes(2L)
+
+  private def summarize(
+      snapshot: FeedSnapshot[?],
+      now: Instant
+  ): SnapshotSummary =
     snapshot.result match
       case records: AdmittedFeedSnapshotResult.Records[?] =>
+        val sourceSignals = records.upserts.flatMap(
+          _.value.metadata.observedAt
+        )
+        val latestAllowedSignal =
+          try Some(now.plus(MaximumSourceSignalFutureSkew))
+          catch case _: java.time.DateTimeException => None
+        val trustworthySignals = sourceSignals.filter(signal =>
+          latestAllowedSignal.forall(allowed => !signal.isAfter(allowed))
+        )
         SnapshotSummary(
           records.upserts.size,
           records.diagnostics.flatMap(_.rejectedRecordCount).getOrElse(0L),
           records.diagnostics.flatMap(_.omittedRecordCount).getOrElse(0L),
           records.completeness == SnapshotCompleteness.Partial,
-          records.upserts.flatMap(_.value.metadata.observedAt).maxOption
+          trustworthySignals.maxOption,
+          sourceSignals.exists(signal =>
+            latestAllowedSignal.exists(signal.isAfter)
+          )
         )
       case AdmittedFeedSnapshotResult.Unchanged =>
-        SnapshotSummary(0, 0L, 0L, false, None)
+        SnapshotSummary(0, 0L, 0L, false, None, false)
 
   private def isPermanentPublicationFailure(
       kind: RealtimePublicationFailureKind

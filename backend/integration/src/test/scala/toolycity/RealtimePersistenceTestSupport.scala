@@ -11,10 +11,15 @@ import toolycity.realtime.RealtimeEventV1
 
 private[toolycity] object RealtimePersistenceTestSupport:
   private val snapshotEventOffset = new AtomicLong(100000L)
+  private val tripUpdateEventOffset = new AtomicLong(200000L)
+
+  def lifecycleReceivedAt(now: Instant, index: Int): Instant =
+    now.minusSeconds(if index < 2 then 10L * 60L else 5L)
 
   def processVehicleSnapshot(
       db: Database,
-      snapshot: FeedSnapshot[VehicleObservation]
+      snapshot: FeedSnapshot[VehicleObservation],
+      brokerAppendedAt: Option[Instant] = None
   ): IO[RealtimeWriteResult] =
     snapshot.result match
       case AdmittedFeedSnapshotResult.Unchanged =>
@@ -67,7 +72,7 @@ private[toolycity] object RealtimePersistenceTestSupport:
                 "toolycity.vehicle.observed.v1",
                 0,
                 snapshotEventOffset.getAndIncrement(),
-                Some(snapshot.receivedAt)
+                Some(brokerAppendedAt.getOrElse(Instant.now()))
               )
             )
             db.realtime.processVehicleEvent(singleSnapshot, identity).map {
@@ -80,10 +85,18 @@ private[toolycity] object RealtimePersistenceTestSupport:
                 throw new RealtimePersistenceRejected(
                   RealtimePersistenceRejectionKind.InvalidStoredData
                 )
-              case RealtimeProcessingOutcome.ExpiredReplay |
-                  RealtimeProcessingOutcome.PermanentlyRejected =>
-                throw new RealtimePersistenceRejected(
-                  RealtimePersistenceRejectionKind.TripEvidenceUnavailable
+              case RealtimeProcessingOutcome.ExpiredReplay =>
+                throw new IllegalStateException(
+                  s"test fixture reached expired replay: event=${event.eventId}, " +
+                    s"snapshotReceivedAt=${snapshot.receivedAt}, " +
+                    s"brokerAppendedAt=${identity.position.appendedAt}"
+                )
+              case RealtimeProcessingOutcome.PermanentlyRejected =>
+                throw new IllegalStateException(
+                  s"test fixture was permanently rejected: event=${event.eventId}, " +
+                    s"snapshotReceivedAt=${snapshot.receivedAt}, " +
+                    s"brokerAppendedAt=${identity.position.appendedAt}, " +
+                    s"tripReference=${record.value.tripReference}"
                 )
               case RealtimeProcessingOutcome.AppliedSnapshot(_) =>
                 throw new IllegalStateException(
@@ -111,7 +124,7 @@ private[toolycity] object RealtimePersistenceTestSupport:
             "toolycity.vehicle.observed.v1",
             0,
             snapshotEventOffset.getAndIncrement(),
-            Some(snapshot.receivedAt)
+            Some(brokerAppendedAt.getOrElse(Instant.now()))
           )
         )
         db.realtime.processVehicleEvent(snapshot, identity).map {
@@ -120,17 +133,55 @@ private[toolycity] object RealtimePersistenceTestSupport:
             RealtimeWriteResult(1, 0, 0, 1, 0, 0)
           case RealtimeProcessingOutcome.Duplicate =>
             RealtimeWriteResult(0, 0, 0, 0, 0, 0)
-          case RealtimeProcessingOutcome.Conflict |
-              RealtimeProcessingOutcome.ExpiredReplay |
-              RealtimeProcessingOutcome.PermanentlyRejected =>
-            throw new RealtimePersistenceRejected(
-              RealtimePersistenceRejectionKind.UnsupportedSnapshotMutation
+          case outcome: RealtimeProcessingOutcome.Conflict.type =>
+            throw new IllegalStateException(
+              s"unexpected test fixture outcome: $outcome"
+            )
+          case outcome: RealtimeProcessingOutcome.ExpiredReplay.type =>
+            throw new IllegalStateException(
+              s"unexpected test fixture outcome: $outcome, " +
+                s"snapshotReceivedAt=${snapshot.receivedAt}, " +
+                s"brokerAppendedAt=${identity.position.appendedAt}"
+            )
+          case outcome: RealtimeProcessingOutcome.PermanentlyRejected.type =>
+            throw new IllegalStateException(
+              s"unexpected test fixture outcome: $outcome, " +
+                s"snapshotReceivedAt=${snapshot.receivedAt}, " +
+                s"brokerAppendedAt=${identity.position.appendedAt}"
             )
           case RealtimeProcessingOutcome.AppliedSnapshot(_) =>
             throw new IllegalStateException(
               "vehicle event returned a typed snapshot outcome"
             )
         }
+
+  def processTripUpdateSnapshot(
+      db: Database,
+      snapshot: FeedSnapshot[TripUpdate]
+  ): IO[RealtimeProcessingOutcome] =
+    val event = RealtimeEventV1
+      .fromSnapshot(snapshot)
+      .fold(
+        rejection =>
+          throw new IllegalStateException(
+            s"could not build trip update test event: $rejection"
+          ),
+        _.head
+      )
+    db.realtime.processTripUpdateEvent(
+      snapshot,
+      RealtimeEventIdentity(
+        event.eventId,
+        event.logicalMeasurementId,
+        event.logicalEvidenceFingerprint,
+        RealtimeBrokerPosition(
+          "toolycity.trip.updated.v1",
+          0,
+          tripUpdateEventOffset.getAndIncrement(),
+          Some(Instant.now())
+        )
+      )
+    )
 
   def verifyLateHistoricalEvidence(
       db: Database,

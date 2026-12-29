@@ -17,6 +17,8 @@ import java.util.concurrent.atomic.{
 import scala.concurrent.duration.FiniteDuration
 import toolycity.persistence.*
 import toolycity.provider.krakow.*
+import toolycity.provider.warsaw.WarsawGpsFeed
+import toolycity.realtime.*
 
 final class RuntimeMetrics private (
     state: Ref[IO, RuntimeMetrics.State],
@@ -41,6 +43,7 @@ final class RuntimeMetrics private (
   private val retentionDeletedRows = new LongAdder
   private val retentionWorkerCycles = new LongAdder
   private val retentionWorkerWorkRemains = new AtomicInteger(-1)
+  private val tripLifecycleVehicleStateReferencesExpired = new LongAdder
   private val tripLifecycleRetentionDetailsDeleted = new LongAdder
   private val tripLifecycleRetentionSummariesDeleted = new LongAdder
   private val tripLifecycleRetentionMarkersDeleted = new LongAdder
@@ -114,6 +117,10 @@ final class RuntimeMetrics private (
       feedKind <- KrakowFeedKind.values.toList
     yield KrakowFeedMetricKey(dataset, feedKind) -> new KrakowFeedMetrics
   )
+  private val warsawProviderState = new AtomicReference[String]("disabled")
+  private val warsawFeedMetrics = Map.from(
+    WarsawGpsFeed.values.map(feed => feed.suffix -> new WarsawFeedMetrics)
+  )
 
   def probes(samples: List[ProbeSample]): IO[Unit] =
     state
@@ -182,6 +189,7 @@ final class RuntimeMetrics private (
   def retentionWorkerCycleCompleted(
       workRemains: Boolean,
       elapsedNanos: Long,
+      vehicleStateReferencesExpired: Int,
       detailsDeleted: Int,
       summariesDeleted: Int,
       markersDeleted: Int,
@@ -189,6 +197,9 @@ final class RuntimeMetrics private (
   ): Unit =
     retentionWorkerCycles.increment()
     retentionWorkerWorkRemains.set(if workRemains then 1 else 0)
+    tripLifecycleVehicleStateReferencesExpired.add(
+      nonNegative(vehicleStateReferencesExpired.toLong)
+    )
     tripLifecycleRetentionDetailsDeleted.add(nonNegative(detailsDeleted.toLong))
     tripLifecycleRetentionSummariesDeleted.add(
       nonNegative(summariesDeleted.toLong)
@@ -348,6 +359,22 @@ final class RuntimeMetrics private (
           state.resolutionDuration
             .foreach(value => metrics.resolutionDuration.record(value.toNanos))
         }
+      }
+
+  def warsawProviderOperationalState(state: String): Unit =
+    val safeState = RuntimeMetrics.WarsawProviderOperationalStates
+      .find(_ == state)
+      .getOrElse("other")
+    warsawProviderState.set(safeState)
+
+  def warsawFeedStatus(
+      feedId: String,
+      status: ProviderIngestionFeedStatus
+  ): Unit =
+    if feedId != null && status != null then
+      warsawFeedMetrics.get(feedId.stripPrefix("warsaw-")).foreach { metrics =>
+        metrics.status.set(Some(status))
+        metrics.observed.set(1)
       }
 
   def renderKrakowProviderMetrics: String =
@@ -524,6 +551,7 @@ final class RuntimeMetrics private (
       s"toolycity_retention_deleted_rows_total ${retentionDeletedRows.sum()}",
       s"toolycity_retention_worker_cycles_total ${retentionWorkerCycles.sum()}",
       s"toolycity_retention_worker_work_remains ${retentionWorkerWorkRemains.get()}",
+      s"toolycity_trip_lifecycle_vehicle_state_references_expired_total ${tripLifecycleVehicleStateReferencesExpired.sum()}",
       s"toolycity_trip_lifecycle_retention_details_deleted_total ${tripLifecycleRetentionDetailsDeleted.sum()}",
       s"toolycity_trip_lifecycle_retention_summaries_deleted_total ${tripLifecycleRetentionSummariesDeleted.sum()}",
       s"toolycity_trip_lifecycle_retention_markers_deleted_total ${tripLifecycleRetentionMarkersDeleted.sum()}",
@@ -599,8 +627,76 @@ final class RuntimeMetrics private (
     }
     val storageMetrics = storage.get().render(Instant.now())
     val providerMetrics = renderKrakowProviderMetrics.linesIterator.toList
-    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ realtimeProjection ++ realtimeEvents ++ realtimeKafka ++ realtimeWorkers ++ tripLifecycle ++ realtimeStages ++ admissions ++ storageMetrics ++ providerMetrics)
+    val warsawMetrics = renderWarsawProviderMetrics(Instant.now())
+    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ realtimeProjection ++ realtimeEvents ++ realtimeKafka ++ realtimeWorkers ++ tripLifecycle ++ realtimeStages ++ admissions ++ storageMetrics ++ providerMetrics ++ warsawMetrics)
       .mkString("", "\n", "\n")
+
+  private def renderWarsawProviderMetrics(now: Instant): List[String] =
+    val overall = RuntimeMetrics.WarsawProviderOperationalStates.map { state =>
+      s"toolycity_provider_runtime_state{provider=\"warsaw_gps\",state=\"$state\"} ${
+          if warsawProviderState.get() == state then 1 else 0
+        }"
+    }
+    val feeds = WarsawGpsFeed.values.toList.sortBy(_.suffix).flatMap { feed =>
+      warsawFeedMetrics(feed.suffix).status.get().toList.flatMap { status =>
+        val labels =
+          s"provider=\"warsaw_gps\",feed=\"${feed.suffix}\""
+        val state = ProviderIngestionFeedState.values.toList.map { value =>
+          val label = value.toString.toLowerCase(Locale.ROOT)
+          s"toolycity_provider_ingestion_feed_state{$labels,state=\"$label\"} ${
+              if status.state == value then 1 else 0
+            }"
+        }
+        val publicationResults = List(
+          "none",
+          "published",
+          "unchanged"
+        ).map { value =>
+          val current = status.lastPublicationResult
+            .exists(result => result.toString.toLowerCase(Locale.ROOT) == value)
+          s"toolycity_provider_ingestion_feed_last_publication_result{$labels,result=\"$value\"} ${
+              if current then 1 else 0
+            }"
+        }
+        state ++ publicationResults ++ List(
+          s"toolycity_provider_ingestion_feed_consecutive_failures{$labels} ${status.consecutiveFailures}",
+          s"toolycity_provider_ingestion_feed_polls_total{$labels} ${status.totalPolls}",
+          s"toolycity_provider_ingestion_feed_retries_total{$labels} ${status.totalRetries}",
+          s"toolycity_provider_ingestion_feed_published_snapshots_total{$labels} ${status.totalPublishedSnapshots}",
+          s"toolycity_provider_ingestion_feed_unchanged_snapshots_total{$labels} ${status.totalUnchangedSnapshots}",
+          s"toolycity_provider_ingestion_feed_valid_observations_total{$labels} ${status.totalValidObservations}",
+          s"toolycity_provider_ingestion_feed_rejected_observations_total{$labels} ${status.totalRejectedObservations}",
+          s"toolycity_provider_ingestion_feed_omitted_observations_total{$labels} ${status.totalOmittedObservations}",
+          s"toolycity_provider_ingestion_feed_partial_snapshots_total{$labels} ${status.totalPartialSnapshots}",
+          s"toolycity_provider_ingestion_feed_published_events_total{$labels} ${status.totalPublishedEvents}",
+          s"toolycity_provider_ingestion_feed_last_published_events{$labels} ${status.lastPublishedEventCount}",
+          s"toolycity_provider_ingestion_feed_last_valid_observations{$labels} ${status.lastValidObservationCount}",
+          s"toolycity_provider_ingestion_feed_last_rejected_observations{$labels} ${status.lastRejectedObservationCount}",
+          s"toolycity_provider_ingestion_feed_last_omitted_observations{$labels} ${status.lastOmittedObservationCount}",
+          s"toolycity_provider_ingestion_feed_last_partial{$labels} ${
+              if status.lastPartial then 1 else 0
+            }",
+          s"toolycity_provider_ingestion_feed_source_signal_out_of_order{$labels} ${
+              if status.lastSourceSignalOutOfOrder then 1 else 0
+            }",
+          s"toolycity_provider_ingestion_feed_source_signal_future{$labels} ${
+              if status.lastSourceSignalFuture then 1 else 0
+            }",
+          s"toolycity_provider_ingestion_feed_last_success_age_seconds{$labels} ${instantAgeSeconds(status.lastSuccessfulPoll, now)}",
+          s"toolycity_provider_ingestion_feed_source_signal_age_seconds{$labels} ${instantAgeSeconds(status.lastSourceSignal, now)}"
+        )
+      }
+    }
+    overall ++ feeds
+
+  private def instantAgeSeconds(value: Option[Instant], now: Instant): Double =
+    value.fold(Double.NaN) { instant =>
+      try
+        math
+          .max(0L, java.time.Duration.between(instant, now).toSeconds)
+          .toDouble
+      catch case _: ArithmeticException => Double.NaN
+    }
 
   private def outcomeMetrics(
       name: String,
@@ -668,6 +764,15 @@ final class RuntimeMetrics private (
     if nanos < 0L then -1.0 else nanos.toDouble / 1e9
 
 object RuntimeMetrics:
+  private val WarsawProviderOperationalStates = List(
+    "disabled",
+    "awaiting_authorization",
+    "pipeline_disabled",
+    "owned_elsewhere",
+    "starting",
+    "running",
+    "other"
+  )
   private val RealtimeFamilies =
     List("vehicle", "trip_update", "service_alert", "unknown")
   private val RealtimeEventOutcomes = List(
@@ -773,6 +878,10 @@ object RuntimeMetrics:
     val lastEntityAgeSeconds = new AtomicReference[Double](Double.NaN)
     val lastSourceAgeSeconds = new AtomicReference[Double](Double.NaN)
     val lastHttpStatus = new AtomicReference[String]("none")
+    val observed = new AtomicInteger(0)
+
+  private final class WarsawFeedMetrics:
+    val status = new AtomicReference[Option[ProviderIngestionFeedStatus]](None)
     val observed = new AtomicInteger(0)
 
   private val OperationOutcomes = KrakowOperationOutcomes

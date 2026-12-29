@@ -197,6 +197,7 @@ class HealthSuite extends CatsEffectSuite:
       _ = metrics.retentionWorkerCycleCompleted(
         true,
         3_000_000L,
+        0,
         2,
         1,
         1,

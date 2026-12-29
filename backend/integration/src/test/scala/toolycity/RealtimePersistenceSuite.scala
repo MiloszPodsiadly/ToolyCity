@@ -654,7 +654,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 datasetId,
                 feedId,
                 namespace,
-                None,
+                Some(right(VehicleId.from(namespace, "out-of-range-vehicle"))),
                 None,
                 None,
                 now.minus(10, ChronoUnit.DAYS),
@@ -665,7 +665,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 None,
                 None,
                 None,
-                None,
+                Some("out-of-range"),
                 None,
                 now
               )
@@ -1006,9 +1006,9 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                               )
                               _ = assertEquals(
                                 beforeStale,
-                                (1L, 1L, 0L, 1L, 1L)
+                                (1L, 1L, 0L, 8L, 1L)
                               )
-                              _ = assertEquals(afterStale, (0L, 0L, 0L, 1L, 0L))
+                              _ = assertEquals(afterStale, (0L, 0L, 0L, 8L, 0L))
                             yield ()
                           }
                         coordinated.guarantee(
@@ -1471,8 +1471,12 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
           namespace,
           Some(vehicle),
           Some(reference),
-          Some(now.minusSeconds(10 - index)),
-          now.minusSeconds(5),
+          Some(
+            now.minusSeconds(
+              if index < 2 then 620L - index else 10L - index
+            )
+          ),
+          RealtimePersistenceTestSupport.lifecycleReceivedAt(now, index),
           position,
           PositionEvidence.Observed
         )
@@ -1493,1309 +1497,1425 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
       )
       val resolvedSnapshot =
         right(FeedSnapshot.vehiclePositions(scope, batch, None, now))
+      val verificationContext = LifecycleVerificationContext(
+        fixture,
+        tripMetadata,
+        providerId,
+        datasetId,
+        feedId,
+        tripFeedId,
+        namespace,
+        versionId,
+        version,
+        routeId,
+        route,
+        position,
+        stop,
+        terminalStop,
+        scheduledTrip,
+        scheduledTripId,
+        frequencyTrip,
+        frequencyTripId,
+        serviceId,
+        serviceDate,
+        serviceDateValue,
+        calendar,
+        scope,
+        scheduledReference,
+        frequencyReferenceOne,
+        stopId,
+        terminalStopId,
+        now,
+        scheduleRequest,
+        resolvedSnapshot,
+        () => databasePhysicalSample
+      )
       for
         _ <- IntegrationServices.migrate(fixture)
         _ <- Database.resource(fixture.database).use { db =>
           for
-            _ <- db.catalog.registerProviderMetadata(tripMetadata)
-            _ <- IntegrationServices.importSchedule(
+            _ <- initializeLifecycleFixture(db, verificationContext)
+            observation <- verifyLifecycleObservation(db, verificationContext)
+            _ <- verifyTerminalLifecycle(db, verificationContext, observation)
+            _ <- verifyCancellationAndExpiry(
               db,
-              scheduleRequest,
-              version,
-              Vector(
-                ScheduleRecord.RouteValue(route),
-                ScheduleRecord.StopValue(stop),
-                ScheduleRecord.StopValue(terminalStop),
-                ScheduleRecord.CalendarValue(calendar),
-                ScheduleRecord.TripValue(scheduledTrip),
-                ScheduleRecord.TripValue(frequencyTrip)
-              )
+              verificationContext,
+              observation
             )
-            _ <- IO.blocking {
-              val admin = fixture.database.target.dataSource(fixture.admin)
-              Using.resource(admin.getConnection()) { connection =>
-                Using.resource(
-                  connection.prepareStatement(
-                    """UPDATE toolycity.schedule_version
-                      |SET visibility_state = 'ready',
-                      |  content_identity = decode(repeat('00', 32), 'hex')
-                      |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?""".stripMargin
-                  )
-                ) { statement =>
-                  statement.setString(1, providerId.value)
-                  statement.setString(2, datasetId.value)
-                  statement.setString(3, versionId.value)
-                  assertEquals(statement.executeUpdate(), 1)
-                }
-              }
-            }
-            result <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+            _ <- verifyLifecycleRetention(
               db,
-              resolvedSnapshot
-            )
-            _ = assertEquals(result.storedObservations, 4)
-            offGridInstance <- insertFrequencyTripInstance(
-              db,
-              providerId,
-              datasetId,
-              versionId,
-              frequencyTripId,
-              serviceId,
-              serviceDate,
-              9 * 60 * 60 + 6 * 60
-            ).attempt
-            endBoundaryInstance <- insertFrequencyTripInstance(
-              db,
-              providerId,
-              datasetId,
-              versionId,
-              frequencyTripId,
-              serviceId,
-              serviceDate,
-              10 * 60 * 60
-            ).attempt
-            _ = assert(offGridInstance.isLeft)
-            _ = assert(endBoundaryInstance.isLeft)
-            counts <- db.transaction { connection =>
-              queryLongs(
-                connection,
-                """SELECT occurrence_kind, count(*) FROM toolycity.realtime_trip_instances
-                  |GROUP BY occurrence_kind ORDER BY occurrence_kind""".stripMargin
-              )
-            }
-            _ = assertEquals(
-              counts,
-              Vector(("frequency", 2L), ("scheduled", 1L))
-            )
-            invalidStart <- IO.pure(
-              TripInstanceKey.from(
-                frequencyTrip,
-                serviceDateValue,
-                Some(right(ServiceTime.parse("10:00:00")))
-              )
-            )
-            _ = assert(invalidStart.isLeft)
-            unresolvedDate = right(ServiceDate.from(serviceDate.plusDays(4)))
-            offCalendarReference = resolvedReference(
-              namespace,
-              scheduledTrip,
-              version,
-              calendar,
-              unresolvedDate,
-              None
-            )
-            _ = assert(offCalendarReference.status match
-              case TripReferenceStatus.Unresolved(_) => true
-              case _                                 => false)
-            lifecycleObservedAt = now.minusSeconds(5)
-            lifecycleReceivedAt = now.minusSeconds(4)
-            lifecycleVehicle = right(
-              VehicleId.from(namespace, "lifecycle-event-vehicle")
-            )
-            lifecycleObservation = positionedObservation(
-              datasetId,
-              feedId,
-              namespace,
-              Some(lifecycleVehicle),
-              Some(scheduledReference),
-              Some(lifecycleObservedAt),
-              lifecycleReceivedAt,
-              position,
-              PositionEvidence.Observed,
-              Some(stopId),
-              Some(right(StopSequence.from(1))),
-              Some(VehicleStopStatus.At)
-            )
-            lifecycleEntity = right(
-              FeedEntityId.from(feedId, "lifecycle-event-entity")
-            )
-            lifecycleRecord = right(
-              FeedRecord.from(
-                Some(right(FeedEntityKey.from(scope, lifecycleEntity))),
-                lifecycleObservation
-              )
-            )
-            lifecycleBatch = right(
-              FeedSnapshotResult.records(
-                SnapshotUpdateMode.Full,
-                SnapshotCompleteness.Complete,
-                Vector(lifecycleRecord)
-              )
-            )
-            lifecycleSnapshot = right(
-              FeedSnapshot.vehiclePositions(
-                scope,
-                lifecycleBatch,
-                None,
-                lifecycleReceivedAt
-              )
-            )
-            lifecycleEvent = RealtimeEventV1
-              .fromSnapshot(lifecycleSnapshot)
-              .fold(
-                rejection =>
-                  throw new IllegalStateException(
-                    s"could not build lifecycle event fixture: $rejection"
-                  ),
-                _.head
-              )
-            lifecycleIdentity = RealtimeEventIdentity(
-              lifecycleEvent.eventId,
-              lifecycleEvent.logicalMeasurementId,
-              lifecycleEvent.logicalEvidenceFingerprint,
-              RealtimeBrokerPosition(
-                "toolycity.vehicle.observed.v1",
-                0,
-                0L,
-                Some(lifecycleReceivedAt)
-              )
-            )
-            _ <- adminStatements(
               fixture,
-              """CREATE FUNCTION toolycity.test_trip_lifecycle_abort()
-                |RETURNS trigger LANGUAGE plpgsql AS $$
-                |BEGIN RAISE EXCEPTION 'injected lifecycle failure'; END $$""".stripMargin,
-              """CREATE TRIGGER test_trip_lifecycle_abort
-                |BEFORE INSERT ON toolycity.realtime_trip_lifecycle
-                |FOR EACH ROW EXECUTE FUNCTION toolycity.test_trip_lifecycle_abort()""".stripMargin
-            )
-            failedLifecycle <- db.realtime
-              .processVehicleEvent(lifecycleSnapshot, lifecycleIdentity)
-              .attempt
-            rolledBackLifecycle <- db.transaction { connection =>
-              (
-                queryLong(
-                  connection,
-                  "SELECT count(*) FROM toolycity.realtime_vehicle_observations WHERE feed_entity_id = 'lifecycle-event-entity'"
-                ),
-                queryLong(
-                  connection,
-                  "SELECT count(*) FROM toolycity.realtime_event_receipt WHERE event_id = ?",
-                  lifecycleEvent.eventId
-                ),
-                queryLong(
-                  connection,
-                  "SELECT count(*) FROM toolycity.realtime_measurement_identity WHERE logical_measurement_id = ?",
-                  lifecycleEvent.logicalMeasurementId
-                ),
-                queryLong(
-                  connection,
-                  "SELECT count(*) FROM toolycity.realtime_trip_lifecycle WHERE trip_id = ?",
-                  scheduledTripId.value
-                )
-              )
-            }
-            _ <- adminStatements(
-              fixture,
-              "DROP TRIGGER test_trip_lifecycle_abort ON toolycity.realtime_trip_lifecycle",
-              "DROP FUNCTION toolycity.test_trip_lifecycle_abort()"
-            )
-            lifecycleApplied <- db.realtime.processVehicleEvent(
-              lifecycleSnapshot,
-              lifecycleIdentity
-            )
-            lifecycleReplay <- db.realtime.processVehicleEvent(
-              lifecycleSnapshot,
-              lifecycleIdentity
-            )
-            durableLifecycle <- db.transaction { connection =>
-              Using.Manager { use =>
-                val statement = use(
-                  connection.prepareStatement(
-                    """SELECT lifecycle_state, accepted_observation_count,
-                      |       first_actual_at, last_actual_at, last_event_id
-                      |FROM toolycity.realtime_trip_lifecycle
-                      |WHERE trip_id = ? AND service_date = ?""".stripMargin
-                  )
-                )
-                statement.setString(1, scheduledTripId.value)
-                statement.setObject(2, serviceDate)
-                val rows = use(statement.executeQuery())
-                assert(rows.next())
-                (
-                  rows.getString(1),
-                  rows.getLong(2),
-                  rows.getTimestamp(3).toInstant,
-                  rows.getTimestamp(4).toInstant,
-                  rows.getString(5)
-                )
-              }.get
-            }
-            _ = assert(failedLifecycle.isLeft)
-            _ = assertEquals(rolledBackLifecycle, (0L, 0L, 0L, 0L))
-            _ = assert(
-              lifecycleApplied.isInstanceOf[RealtimeProcessingOutcome.Applied]
-            )
-            _ = assertEquals(
-              lifecycleReplay,
-              RealtimeProcessingOutcome.Duplicate
-            )
-            _ = assertEquals(
-              durableLifecycle,
-              (
-                "active",
-                1L,
-                lifecycleObservedAt,
-                lifecycleObservedAt,
-                lifecycleEvent.eventId
-              )
-            )
-            terminalObservedAt = lifecycleObservedAt.plusSeconds(10)
-            terminalReceivedAt = lifecycleReceivedAt.plusSeconds(10)
-            terminalObservation = positionedObservation(
-              datasetId,
-              feedId,
-              namespace,
-              Some(lifecycleVehicle),
-              Some(scheduledReference),
-              Some(terminalObservedAt),
-              terminalReceivedAt,
-              position,
-              PositionEvidence.Observed,
-              Some(terminalStopId),
-              Some(right(StopSequence.from(2))),
-              Some(VehicleStopStatus.At)
-            )
-            terminalRecord = right(
-              FeedRecord.from(
-                Some(
-                  right(
-                    FeedEntityKey.from(
-                      scope,
-                      right(
-                        FeedEntityId.from(feedId, "lifecycle-terminal-stop")
-                      )
-                    )
-                  )
-                ),
-                terminalObservation
-              )
-            )
-            terminalBatch = right(
-              FeedSnapshotResult.records(
-                SnapshotUpdateMode.Full,
-                SnapshotCompleteness.Complete,
-                Vector(terminalRecord)
-              )
-            )
-            terminalSnapshot = right(
-              FeedSnapshot.vehiclePositions(
-                scope,
-                terminalBatch,
-                None,
-                terminalReceivedAt
-              )
-            )
-            terminalEvent = RealtimeEventV1
-              .fromSnapshot(terminalSnapshot)
-              .fold(
-                rejection =>
-                  throw new IllegalStateException(
-                    s"could not build terminal lifecycle event fixture: $rejection"
-                  ),
-                _.head
-              )
-            terminalOutcome <- db.realtime.processVehicleEvent(
-              terminalSnapshot,
-              RealtimeEventIdentity(
-                terminalEvent.eventId,
-                terminalEvent.logicalMeasurementId,
-                terminalEvent.logicalEvidenceFingerprint,
-                RealtimeBrokerPosition(
-                  "toolycity.vehicle.observed.v1",
-                  0,
-                  1L,
-                  Some(terminalReceivedAt)
-                )
-              )
-            )
-            _ <- RealtimePersistenceTestSupport.verifyLateHistoricalEvidence(
-              db,
-              scope,
               providerId,
               datasetId,
-              feedId,
-              namespace,
-              lifecycleVehicle,
-              scheduledReference,
-              lifecycleObservedAt,
-              terminalReceivedAt,
-              position,
-              terminalObservedAt
-            )
-            completedLifecycle <- db.transaction { connection =>
-              Using.Manager { use =>
-                val statement = use(
-                  connection.prepareStatement(
-                    """SELECT lifecycle_state, terminal_outcome,
-                      |       terminal_reason, accepted_observation_count,
-                      |       last_stop_sequence
-                      |FROM toolycity.realtime_trip_lifecycle
-                      |WHERE trip_id = ? AND service_date = ?
-                      |  AND occurrence_kind = 'scheduled'""".stripMargin
-                  )
-                )
-                statement.setString(1, scheduledTripId.value)
-                statement.setObject(2, serviceDate)
-                val rows = use(statement.executeQuery())
-                assert(rows.next())
-                (
-                  rows.getString(1),
-                  rows.getString(2),
-                  rows.getString(3),
-                  rows.getLong(4),
-                  rows.getLong(5)
-                )
-              }.get
-            }
-            _ <- db.transaction { connection =>
-              Using.resource(
-                connection.prepareStatement(
-                  """WITH cutoff AS (
-                    |  SELECT clock_timestamp() - interval '1 second' AS cutoff_at
-                    |)
-                    |UPDATE toolycity.realtime_trip_lifecycle AS lifecycle
-                    |SET terminal_accepted_at = cutoff.cutoff_at - interval '30 minutes',
-                    |    terminal_cutoff_at = cutoff.cutoff_at
-                    |FROM cutoff
-                    |WHERE lifecycle.trip_id = ? AND lifecycle.service_date = ?
-                    |  AND lifecycle.occurrence_kind = 'scheduled'""".stripMargin
-                )
-              ) { statement =>
-                statement.setString(1, scheduledTripId.value)
-                statement.setObject(2, serviceDate)
-                assertEquals(statement.executeUpdate(), 1)
-              }
-            }
-            lifecycleLockReady = new CountDownLatch(1)
-            releaseLifecycleLock = new CountDownLatch(1)
-            lifecycleLock <- db.transaction { connection =>
-              queryLong(
-                connection,
-                "SELECT lifecycle_id FROM toolycity.realtime_trip_lifecycle WHERE trip_id = ? FOR UPDATE",
-                scheduledTripId.value
-              )
-              lifecycleLockReady.countDown()
-              if !releaseLifecycleLock.await(5, TimeUnit.SECONDS) then
-                throw new IllegalStateException(
-                  "test lifecycle row lock was not released"
-                )
-            }.start
-            _ <- IO
-              .blocking(lifecycleLockReady.await(5, TimeUnit.SECONDS))
-              .flatMap {
-                case true  => IO.unit
-                case false =>
-                  IO(releaseLifecycleLock.countDown()) *>
-                    lifecycleLock.joinWithNever *>
-                    IO.raiseError(
-                      new IllegalStateException(
-                        "test lifecycle row lock was not acquired"
-                      )
-                    )
-              }
-            skippedFinalizers <- (
-              db.realtime.finalizeDueTripLifecycles(10),
-              db.realtime.finalizeDueTripLifecycles(10)
-            ).parTupled.guarantee(IO(releaseLifecycleLock.countDown()))
-            _ <- lifecycleLock.joinWithNever
-            simultaneousFinalizers <- (
-              db.realtime.finalizeDueTripLifecycles(10),
-              db.realtime.finalizeDueTripLifecycles(10)
-            ).parTupled
-            workerState <- toolycity.realtime.TripLifecycleWorker
-              .resourceWithSettings(
-                db,
-                Slf4jLogger.getLoggerFromName[IO]("trip-lifecycle-test"),
-                10.millis,
-                10
-              )
-              .use { worker =>
-                worker.awaitFirstCycle *> (
-                  worker.healthy,
-                  worker.failures
-                ).tupled
-              }
-            repeatedFinalization <- db.realtime.finalizeDueTripLifecycles(10)
-            finalizedSummary <- db.transaction { connection =>
-              Using.Manager { use =>
-                val statement = use(
-                  connection.prepareStatement(
-                    """SELECT lifecycle.lifecycle_state,
-                      |       lifecycle.finalized_at,
-                      |       lifecycle.details_eligible_at,
-                      |       lifecycle.replay_protection_until,
-                      |       summary.terminal_outcome, summary.terminal_reason,
-                      |       summary.accepted_observation_count,
-                      |       summary.actual_span_microseconds,
-                      |       summary.expires_at,
-                      |       summary.terminal_event_id
-                      |FROM toolycity.realtime_trip_lifecycle AS lifecycle
-                      |JOIN toolycity.realtime_trip_summary AS summary
-                      |  ON summary.provider_id = lifecycle.provider_id
-                      | AND summary.dataset_id = lifecycle.dataset_id
-                      | AND summary.version_id = lifecycle.version_id
-                      | AND summary.trip_id = lifecycle.trip_id
-                      | AND summary.service_date = lifecycle.service_date
-                      | AND summary.occurrence_kind = lifecycle.occurrence_kind
-                      | AND summary.occurrence_start_seconds IS NOT DISTINCT FROM
-                      |     lifecycle.occurrence_start_seconds
-                      |WHERE lifecycle.trip_id = ? AND lifecycle.service_date = ?
-                      |  AND lifecycle.occurrence_kind = 'scheduled'""".stripMargin
-                  )
-                )
-                statement.setString(1, scheduledTripId.value)
-                statement.setObject(2, serviceDate)
-                val rows = use(statement.executeQuery())
-                assert(rows.next())
-                (
-                  rows.getString(1),
-                  rows.getTimestamp(2).toInstant,
-                  rows.getTimestamp(3).toInstant,
-                  rows.getTimestamp(4).toInstant,
-                  rows.getString(5),
-                  rows.getString(6),
-                  rows.getLong(7),
-                  rows.getLong(8),
-                  rows.getTimestamp(9).toInstant,
-                  rows.getString(10)
-                )
-              }.get
-            }
-            untimedLateObservation = positionedObservation(
-              datasetId,
-              feedId,
-              namespace,
-              Some(lifecycleVehicle),
-              Some(scheduledReference),
-              None,
-              terminalReceivedAt.plusSeconds(1),
-              position,
-              PositionEvidence.Observed
-            )
-            untimedLateRecord = right(
-              FeedRecord.from(
-                Some(
-                  right(
-                    FeedEntityKey.from(
-                      scope,
-                      right(FeedEntityId.from(feedId, "lifecycle-untimed-late"))
-                    )
-                  )
-                ),
-                untimedLateObservation
-              )
-            )
-            untimedLateBatch = right(
-              FeedSnapshotResult.records(
-                SnapshotUpdateMode.Full,
-                SnapshotCompleteness.Complete,
-                Vector(untimedLateRecord)
-              )
-            )
-            untimedLateSnapshot = right(
-              FeedSnapshot.vehiclePositions(
-                scope,
-                untimedLateBatch,
-                None,
-                terminalReceivedAt.plusSeconds(1)
-              )
-            )
-            untimedLateEvent = RealtimeEventV1
-              .fromSnapshot(untimedLateSnapshot)
-              .fold(
-                rejection =>
-                  throw new IllegalStateException(
-                    s"could not build untimed late event fixture: $rejection"
-                  ),
-                _.head
-              )
-            untimedLateOutcome <- db.realtime.processVehicleEvent(
-              untimedLateSnapshot,
-              RealtimeEventIdentity(
-                untimedLateEvent.eventId,
-                untimedLateEvent.logicalMeasurementId,
-                untimedLateEvent.logicalEvidenceFingerprint,
-                RealtimeBrokerPosition(
-                  "toolycity.vehicle.observed.v1",
-                  0,
-                  2L,
-                  Some(terminalReceivedAt.plusSeconds(1))
-                )
-              )
-            )
-            untimedLateDetails <- db.transaction(connection =>
-              queryLong(
-                connection,
-                "SELECT count(*) FROM toolycity.realtime_vehicle_observations WHERE feed_entity_id = 'lifecycle-untimed-late'"
-              )
-            )
-            cancellationReference = resolvedReference(
-              namespace,
-              frequencyTrip,
-              version,
-              calendar,
-              serviceDateValue,
-              Some(right(ServiceTime.parse("09:05:00"))),
-              SourceTripRelationship.Canceled
-            )
-            tripSource = right(
-              RealtimeSourceContext.from(datasetId, namespace, tripFeedId)
-            )
-            cancellationObservedAt = now.minusSeconds(1)
-            cancellationMetadata = right(
-              ObservationMetadata.from(
-                tripSource,
-                ObservationIdentityEvidence.NoStableId,
-                Some(cancellationObservedAt),
-                None,
-                None,
-                now
-              )
-            )
-            cancellationUpdate = right(
-              TripUpdate.from(
-                cancellationMetadata,
-                Some(cancellationReference),
-                None,
-                Vector.empty,
-                SourceTripRelationship.Canceled
-              )
-            )
-            tripUpdateScope = right(
-              FeedSnapshotScope.from(
-                right(
-                  tripMetadata.admitSourceScope(
-                    tripFeedId,
-                    datasetId,
-                    namespace,
-                    TransitCapability.TripUpdates
-                  )
-                )
-              )
-            )
-            cancellationRecord = right(
-              FeedRecord.from(
-                Some(
-                  right(
-                    FeedEntityKey.from(
-                      tripUpdateScope,
-                      right(FeedEntityId.from(tripFeedId, "trip-cancel-entity"))
-                    )
-                  )
-                ),
-                cancellationUpdate
-              )
-            )
-            cancellationBatch = right(
-              FeedSnapshotResult.records(
-                SnapshotUpdateMode.Full,
-                SnapshotCompleteness.Complete,
-                Vector(cancellationRecord)
-              )
-            )
-            cancellationSnapshot = right(
-              FeedSnapshot.tripUpdates(
-                tripUpdateScope,
-                cancellationBatch,
-                None,
-                now
-              )
-            )
-            cancellationEvent = RealtimeEventV1
-              .fromSnapshot(cancellationSnapshot)
-              .fold(
-                rejection =>
-                  throw new IllegalStateException(
-                    s"could not build cancellation event fixture: $rejection"
-                  ),
-                _.head
-              )
-            cancellationIdentity = RealtimeEventIdentity(
-              cancellationEvent.eventId,
-              cancellationEvent.logicalMeasurementId,
-              cancellationEvent.logicalEvidenceFingerprint,
-              RealtimeBrokerPosition(
-                "toolycity.trip.updated.v1",
-                0,
-                3L,
-                Some(now)
-              )
-            )
-            cancellationApplied <- db.realtime.processTripUpdateEvent(
-              cancellationSnapshot,
-              cancellationIdentity
-            )
-            cancelledLifecycle <- db.transaction { connection =>
-              Using.Manager { use =>
-                val statement = use(
-                  connection.prepareStatement(
-                    """SELECT lifecycle_state, terminal_outcome,
-                      |       terminal_reason, accepted_observation_count,
-                      |       terminal_event_id
-                      |FROM toolycity.realtime_trip_lifecycle
-                      |WHERE trip_id = ? AND service_date = ?
-                      |  AND occurrence_kind = 'frequency'
-                      |  AND occurrence_start_seconds = ?""".stripMargin
-                  )
-                )
-                statement.setString(1, frequencyTripId.value)
-                statement.setObject(2, serviceDate)
-                statement.setLong(3, 9 * 3600 + 5 * 60)
-                val rows = use(statement.executeQuery())
-                assert(rows.next())
-                (
-                  rows.getString(1),
-                  rows.getString(2),
-                  rows.getString(3),
-                  rows.getLong(4),
-                  rows.getString(5)
-                )
-              }.get
-            }
-            postCancellationReceivedAt = now
-            postCancellationObservation = positionedObservation(
-              datasetId,
-              feedId,
-              namespace,
-              Some(lifecycleVehicle),
-              Some(frequencyReferenceOne),
-              None,
-              postCancellationReceivedAt,
-              position,
-              PositionEvidence.Observed
-            )
-            postCancellationRecord = right(
-              FeedRecord.from(
-                Some(
-                  right(
-                    FeedEntityKey.from(
-                      scope,
-                      right(FeedEntityId.from(feedId, "lifecycle-after-cancel"))
-                    )
-                  )
-                ),
-                postCancellationObservation
-              )
-            )
-            postCancellationBatch = right(
-              FeedSnapshotResult.records(
-                SnapshotUpdateMode.Full,
-                SnapshotCompleteness.Complete,
-                Vector(postCancellationRecord)
-              )
-            )
-            postCancellationSnapshot = right(
-              FeedSnapshot.vehiclePositions(
-                scope,
-                postCancellationBatch,
-                None,
-                postCancellationReceivedAt
-              )
-            )
-            postCancellationEvent = RealtimeEventV1
-              .fromSnapshot(postCancellationSnapshot)
-              .fold(
-                rejection =>
-                  throw new IllegalStateException(
-                    s"could not build post-cancellation event fixture: $rejection"
-                  ),
-                _.head
-              )
-            postCancellationOutcome <- db.realtime.processVehicleEvent(
-              postCancellationSnapshot,
-              RealtimeEventIdentity(
-                postCancellationEvent.eventId,
-                postCancellationEvent.logicalMeasurementId,
-                postCancellationEvent.logicalEvidenceFingerprint,
-                RealtimeBrokerPosition(
-                  "toolycity.vehicle.observed.v1",
-                  0,
-                  4L,
-                  Some(now)
-                )
-              )
-            )
-            postCancellationDetails <- db.transaction(connection =>
-              queryLong(
-                connection,
-                "SELECT count(*) FROM toolycity.realtime_vehicle_observations WHERE feed_entity_id = 'lifecycle-after-cancel'"
-              )
-            )
-            _ <- db.transaction { connection =>
-              Using.resource(
-                connection.prepareStatement(
-                  """WITH old AS (
-                    |  SELECT transaction_timestamp() - interval '80 hours' AS at
-                    |)
-                    |INSERT INTO toolycity.realtime_trip_lifecycle
-                    |  (provider_id, dataset_id, version_id, trip_id, service_date,
-                    |   occurrence_kind, occurrence_start_seconds, lifecycle_state,
-                    |   planned_start_at, planned_end_at, tracking_started_at,
-                    |   first_actual_at, last_actual_at, accepted_observation_count,
-                    |   last_event_id, last_source_dataset_id, last_source_feed_id,
-                    |   last_source_scope_id, last_source_namespace_kind,
-                    |   last_source_namespace_value)
-                    |SELECT ?, ?, ?, ?, ?, 'frequency', ?, 'active', old.at, old.at,
-                    |       old.at, old.at, old.at, 1, repeat('a', 64), ?, ?, 1,
-                    |       'dataset', ?
-                    |FROM old""".stripMargin
-                )
-              ) { statement =>
-                statement.setString(1, providerId.value)
-                statement.setString(2, datasetId.value)
-                statement.setString(3, versionId.value)
-                statement.setString(4, frequencyTripId.value)
-                statement.setObject(5, serviceDate)
-                statement.setLong(6, 9 * 3600 + 10 * 60)
-                statement.setString(7, datasetId.value)
-                statement.setString(8, feedId.value)
-                statement.setString(9, datasetId.value)
-                assertEquals(statement.executeUpdate(), 1)
-              }
-            }
-            expiryWorkerState <- toolycity.realtime.TripLifecycleWorker
-              .resourceWithSettings(
-                db,
-                Slf4jLogger.getLoggerFromName[IO]("trip-lifecycle-expiry-test"),
-                10.millis,
-                10
-              )
-              .use { worker =>
-                worker.awaitFirstCycle *> (
-                  worker.healthy,
-                  worker.failures
-                ).tupled
-              }
-            expiredLifecycle <- db.transaction { connection =>
-              Using.Manager { use =>
-                val statement = use(
-                  connection.prepareStatement(
-                    """SELECT lifecycle_state, terminal_outcome, terminal_reason,
-                      |       terminal_event_id, terminal_source_dataset_id,
-                      |       last_event_id
-                      |FROM toolycity.realtime_trip_lifecycle
-                      |WHERE trip_id = ? AND service_date = ?
-                      |  AND occurrence_kind = 'frequency'
-                      |  AND occurrence_start_seconds = ?""".stripMargin
-                  )
-                )
-                statement.setString(1, frequencyTripId.value)
-                statement.setObject(2, serviceDate)
-                statement.setLong(3, 9 * 3600 + 10 * 60)
-                val rows = use(statement.executeQuery())
-                assert(rows.next())
-                (
-                  rows.getString(1),
-                  rows.getString(2),
-                  rows.getString(3),
-                  rows.getString(4),
-                  rows.getString(5),
-                  rows.getString(6)
-                )
-              }.get
-            }
-            _ <- db.transaction { connection =>
-              Using.resource(
-                connection.prepareStatement(
-                  """UPDATE toolycity.realtime_trip_lifecycle
-                    |SET terminal_accepted_at = transaction_timestamp() - interval '31 minutes',
-                    |    terminal_cutoff_at = transaction_timestamp() - interval '1 minute'
-                    |WHERE trip_id = ? AND service_date = ?
-                    |  AND occurrence_kind = 'frequency'
-                    |  AND occurrence_start_seconds = ?""".stripMargin
-                )
-              ) { statement =>
-                statement.setString(1, frequencyTripId.value)
-                statement.setObject(2, serviceDate)
-                statement.setLong(3, 9 * 3600 + 10 * 60)
-                assertEquals(statement.executeUpdate(), 1)
-              }
-            }
-            expiryFinalizerState <- toolycity.realtime.TripLifecycleWorker
-              .resourceWithSettings(
-                db,
-                Slf4jLogger
-                  .getLoggerFromName[IO]("trip-lifecycle-expiry-finalize-test"),
-                10.millis,
-                10
-              )
-              .use { worker =>
-                worker.awaitFirstCycle *> (
-                  worker.healthy,
-                  worker.failures
-                ).tupled
-              }
-            expiredSummary <- db.transaction(connection =>
-              queryLong(
-                connection,
-                "SELECT count(*) FROM toolycity.realtime_trip_summary WHERE trip_id = 'frequency-trip' AND terminal_outcome = 'expired' AND terminal_event_id IS NULL AND terminal_source_dataset_id IS NULL"
-              )
-            )
-            _ = assert(
-              cancellationApplied.isInstanceOf[
-                RealtimeProcessingOutcome.AppliedSnapshot
-              ]
-            )
-            _ = assertEquals(
-              cancelledLifecycle,
-              (
-                "terminal",
-                "cancelled",
-                "authoritative_cancellation",
-                0L,
-                cancellationEvent.eventId
-              )
-            )
-            _ = assert(
-              terminalOutcome.isInstanceOf[RealtimeProcessingOutcome.Applied]
-            )
-            _ = assertEquals(
-              completedLifecycle,
-              (
-                "terminal",
-                "completed",
-                "ordered_terminal_stop_progression",
-                3L,
-                2L
-              )
-            )
-            _ = assertEquals(workerState, (true, 0L))
-            _ = assertEquals(skippedFinalizers._1.finalized, 0)
-            _ = assertEquals(skippedFinalizers._2.finalized, 0)
-            _ = assert(skippedFinalizers._1.workRemains)
-            _ = assert(skippedFinalizers._2.workRemains)
-            _ = assertEquals(
-              simultaneousFinalizers._1.finalized +
-                simultaneousFinalizers._2.finalized,
-              1
-            )
-            _ = assertEquals(expiryWorkerState, (true, 0L))
-            _ = assertEquals(expiryFinalizerState, (true, 0L))
-            _ = assertEquals(expiredLifecycle._1, "terminal")
-            _ = assertEquals(expiredLifecycle._2, "expired")
-            _ = assertEquals(expiredLifecycle._3, "inactive_expiry")
-            _ = assertEquals(expiredLifecycle._4, null)
-            _ = assertEquals(expiredLifecycle._5, null)
-            _ = assert(expiredLifecycle._6 != null)
-            _ = assertEquals(expiredSummary, 1L)
-            _ = assertEquals(repeatedFinalization.finalized, 0)
-            _ = assertEquals(repeatedFinalization.workRemains, false)
-            _ = assertEquals(finalizedSummary._1, "finalized")
-            _ = assertEquals(
-              finalizedSummary._3,
-              finalizedSummary._2.plusSeconds(30 * 60L)
-            )
-            _ = assertEquals(
-              finalizedSummary._4,
-              finalizedSummary._2.plusSeconds(8 * 24 * 60 * 60L)
-            )
-            _ = assertEquals(finalizedSummary._5, "completed")
-            _ = assertEquals(
-              finalizedSummary._6,
-              "ordered_terminal_stop_progression"
-            )
-            _ = assertEquals(finalizedSummary._7, 3L)
-            _ = assertEquals(finalizedSummary._8, 10_000_000L)
-            _ = assertEquals(
-              finalizedSummary._9,
-              finalizedSummary._2.plusSeconds(7 * 24 * 60 * 60L)
-            )
-            _ = assertEquals(finalizedSummary._10, terminalEvent.eventId)
-            _ = assertEquals(
-              untimedLateOutcome,
-              RealtimeProcessingOutcome.PermanentlyRejected
-            )
-            _ = assertEquals(untimedLateDetails, 0L)
-            _ = assertEquals(
-              postCancellationOutcome,
-              RealtimeProcessingOutcome.PermanentlyRejected
-            )
-            _ = assertEquals(postCancellationDetails, 0L)
-            oldFinalizedAt = now.minusSeconds(9L * 24L * 60L * 60L)
-            oldDetailsEligibleAt = oldFinalizedAt.plusSeconds(30L * 60L)
-            oldSummaryExpiry = oldFinalizedAt.plusSeconds(7L * 24L * 60L * 60L)
-            oldReplayExpiry = oldFinalizedAt.plusSeconds(8L * 24L * 60L * 60L)
-            _ <- IO.blocking {
-              val admin = fixture.database.target.dataSource(fixture.admin)
-              Using.resource(admin.getConnection()) { connection =>
-                connection.setAutoCommit(false)
-                try
-                  Using.resource(
-                    connection.prepareStatement(
-                      """UPDATE toolycity.realtime_trip_lifecycle
-                        |SET finalized_at = ?, details_eligible_at = ?,
-                        |    replay_protection_until = ?
-                        |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
-                        |  AND service_date = ? AND occurrence_kind = 'scheduled'""".stripMargin
-                    )
-                  ) { statement =>
-                    statement.setTimestamp(1, Timestamp.from(oldFinalizedAt))
-                    statement.setTimestamp(
-                      2,
-                      Timestamp.from(oldDetailsEligibleAt)
-                    )
-                    statement.setTimestamp(3, Timestamp.from(oldReplayExpiry))
-                    statement.setString(4, providerId.value)
-                    statement.setString(5, datasetId.value)
-                    statement.setString(6, scheduledTripId.value)
-                    statement.setObject(7, serviceDate)
-                    assertEquals(statement.executeUpdate(), 1)
-                  }
-                  Using.resource(
-                    connection.prepareStatement(
-                      """UPDATE toolycity.realtime_trip_summary
-                        |SET finalized_at = ?, expires_at = ?
-                        |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
-                        |  AND service_date = ? AND occurrence_kind = 'scheduled'""".stripMargin
-                    )
-                  ) { statement =>
-                    statement.setTimestamp(1, Timestamp.from(oldFinalizedAt))
-                    statement.setTimestamp(2, Timestamp.from(oldSummaryExpiry))
-                    statement.setString(3, providerId.value)
-                    statement.setString(4, datasetId.value)
-                    statement.setString(5, scheduledTripId.value)
-                    statement.setObject(6, serviceDate)
-                    assertEquals(statement.executeUpdate(), 1)
-                  }
-                  connection.commit()
-                catch
-                  case error: Exception =>
-                    connection.rollback()
-                    throw error
-              }
-            }
-            _ <- IntegrationServices.refreshStorageEvidence(
-              fixture.storageMeasurementPath,
-              35_000_000_001L,
-              1_000_000L
-            )
-            growthDuringPressure <- db.storageAdmission
-              .reserve(UUID.randomUUID(), datasetId, 1L, 1000L)
-              .attempt
-            _ = assert(growthDuringPressure.isLeft)
-            _ <- growthDuringPressure.toOption.traverse_(_.release)
-            lifecycleLockAcquired <- Deferred[IO, Either[Throwable, Unit]]
-            releaseLifecycleLock <- Deferred[IO, Unit]
-            lifecycleLockHolder <- IO
-              .blocking {
-                val admin = fixture.database.target.dataSource(fixture.admin)
-                val connection = admin.getConnection()
-                connection.setAutoCommit(false)
-                Using.resource(
-                  connection.prepareStatement(
-                    """SELECT lifecycle_id
-                    |FROM toolycity.realtime_trip_lifecycle
-                    |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
-                    |  AND service_date = ? AND occurrence_kind = 'scheduled'
-                    |FOR UPDATE""".stripMargin
-                  )
-                ) { statement =>
-                  statement.setString(1, providerId.value)
-                  statement.setString(2, datasetId.value)
-                  statement.setString(3, scheduledTripId.value)
-                  statement.setObject(4, serviceDate)
-                  Using.resource(statement.executeQuery()) { result =>
-                    assert(result.next())
-                  }
-                }
-                connection
-              }
-              .flatMap { connection =>
-                lifecycleLockAcquired.complete(Right(())).void *>
-                  releaseLifecycleLock.get.guarantee(IO.blocking {
-                    try connection.rollback()
-                    finally connection.close()
-                  })
-              }
-              .handleErrorWith(error =>
-                lifecycleLockAcquired.complete(Left(error)).void
-              )
-              .start
-            skippedLockedLifecycle <- lifecycleLockAcquired.get
-              .flatMap(
-                _.fold(
-                  IO.raiseError,
-                  _ => db.realtime.cleanupTripLifecycleRetention(1)
-                )
-              )
-              .guarantee(
-                releaseLifecycleLock.complete(()).void *>
-                  lifecycleLockHolder.joinWithNever
-              )
-            _ = assertEquals(skippedLockedLifecycle.detailRowsDeleted, 0)
-            _ = assert(skippedLockedLifecycle.workRemains)
-            physicalBeforeRetention <- databasePhysicalSample
-            firstLifecycleRetention <- db.realtime
-              .cleanupTripLifecycleRetention(1)
-            summaryAfterPartialPurge <- db.transaction(connection =>
-              queryLong(
-                connection,
-                """SELECT count(*) FROM toolycity.realtime_trip_summary
-                  |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
-                  |  AND service_date = ?::date AND occurrence_kind = 'scheduled'""".stripMargin,
-                providerId.value,
-                datasetId.value,
-                scheduledTripId.value,
-                serviceDate.toString
-              )
-            )
-            _ = assertEquals(firstLifecycleRetention.detailRowsDeleted, 1)
-            _ = assertEquals(firstLifecycleRetention.summariesDeleted, 0)
-            _ = assertEquals(summaryAfterPartialPurge, 1L)
-            _ <- IO.blocking {
-              val admin = fixture.database.target.dataSource(fixture.admin)
-              Using.resource(admin.getConnection()) { connection =>
-                Using.resource(
-                  connection.prepareStatement(
-                    """DELETE FROM toolycity.realtime_latest_vehicle_state AS latest
-                      |WHERE provider_id = ? AND (
-                      |  status_trip_instance_id IN (
-                      |    SELECT trip_instance_id
-                      |    FROM toolycity.realtime_trip_instances
-                      |    WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
-                      |      AND service_date = ?::date AND occurrence_kind = 'scheduled'
-                      |  ) OR EXISTS (
-                      |    SELECT 1
-                      |    FROM toolycity.realtime_trip_instances AS instance
-                      |    JOIN toolycity.realtime_vehicle_observations AS observation
-                      |      ON observation.trip_instance_id = instance.trip_instance_id
-                      |    WHERE instance.provider_id = ? AND instance.dataset_id = ?
-                      |      AND instance.trip_id = ? AND instance.service_date = ?::date
-                      |      AND instance.occurrence_kind = 'scheduled'
-                      |      AND (
-                      |        (latest.position_received_at, latest.position_observation_id) =
-                      |          (observation.received_at, observation.observation_id)
-                      |        OR (latest.status_received_at, latest.status_observation_id) =
-                      |          (observation.received_at, observation.observation_id)
-                      |      )
-                      |  )
-                      |)""".stripMargin
-                  )
-                ) { statement =>
-                  statement.setString(1, providerId.value)
-                  statement.setString(2, providerId.value)
-                  statement.setString(3, datasetId.value)
-                  statement.setString(4, scheduledTripId.value)
-                  statement.setString(5, serviceDate.toString)
-                  statement.setString(6, providerId.value)
-                  statement.setString(7, datasetId.value)
-                  statement.setString(8, scheduledTripId.value)
-                  statement.setString(9, serviceDate.toString)
-                  statement.executeUpdate()
-                }
-              }
-            }
-            remainingLifecycleDetails <- db.transaction(connection =>
-              queryLong(
-                connection,
-                """SELECT count(*) FROM toolycity.realtime_vehicle_observations AS observation
-                  |JOIN toolycity.realtime_trip_instances AS instance
-                  |  ON instance.trip_instance_id = observation.trip_instance_id
-                  |WHERE instance.provider_id = ? AND instance.dataset_id = ?
-                  |  AND instance.trip_id = ? AND instance.service_date = ?::date
-                  |  AND instance.occurrence_kind = 'scheduled'""".stripMargin,
-                providerId.value,
-                datasetId.value,
-                scheduledTripId.value,
-                serviceDate.toString
-              )
-            )
-            _ = assert(remainingLifecycleDetails > 0L)
-            _ = assert(remainingLifecycleDetails <= 100L)
-            lifecycleRetentionSweeps <- (1L to remainingLifecycleDetails).toList
-              .traverse(_ => db.realtime.cleanupTripLifecycleRetention(10))
-            physicalAfterRetention <- databasePhysicalSample
-            purgedLifecycleRows <- db.transaction { connection =>
-              (
-                queryLong(
-                  connection,
-                  """SELECT count(*) FROM toolycity.realtime_trip_lifecycle
-                    |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
-                    |  AND service_date = ?::date AND occurrence_kind = 'scheduled'""".stripMargin,
-                  providerId.value,
-                  datasetId.value,
-                  scheduledTripId.value,
-                  serviceDate.toString
-                ),
-                queryLong(
-                  connection,
-                  """SELECT count(*) FROM toolycity.realtime_trip_summary
-                    |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
-                    |  AND service_date = ?::date AND occurrence_kind = 'scheduled'""".stripMargin,
-                  providerId.value,
-                  datasetId.value,
-                  scheduledTripId.value,
-                  serviceDate.toString
-                ),
-                queryLong(
-                  connection,
-                  """SELECT count(*) FROM toolycity.realtime_trip_instances
-                    |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
-                    |  AND service_date = ?::date AND occurrence_kind = 'scheduled'""".stripMargin,
-                  providerId.value,
-                  datasetId.value,
-                  scheduledTripId.value,
-                  serviceDate.toString
-                )
-              )
-            }
-            _ = assert(
-              lifecycleRetentionSweeps.dropRight(1).forall(_.workRemains)
-            )
-            _ = assertEquals(
-              (
-                lifecycleRetentionSweeps.map(_.detailRowsDeleted).sum,
-                lifecycleRetentionSweeps.map(_.summariesDeleted).sum,
-                lifecycleRetentionSweeps.map(_.markersDeleted).sum,
-                lifecycleRetentionSweeps.last.workRemains,
-                purgedLifecycleRows
-              ),
-              (
-                remainingLifecycleDetails.toInt,
-                1,
-                1,
-                false,
-                (0L, 0L, 0L)
-              )
-            )
-            _ = assert(physicalBeforeRetention._1 > 0L)
-            _ = assert(physicalBeforeRetention._2 > 0L)
-            _ = assert(physicalBeforeRetention._3 > 0L)
-            _ = assert(physicalBeforeRetention._4 > 0L)
-            _ = assert(physicalAfterRetention._1 > 0L)
-            _ = assert(physicalAfterRetention._2 > 0L)
-            _ = assert(physicalAfterRetention._3 > 0L)
-            _ = assert(physicalAfterRetention._4 > 0L)
-            retentionWalBytes <- db.transaction(connection =>
-              queryLong(
-                connection,
-                "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), ?::pg_lsn)::bigint",
-                physicalBeforeRetention._5
-              )
-            )
-            _ <- IO.println(
-              s"trip lifecycle retention physical sample: observations=${physicalBeforeRetention._1}->${physicalAfterRetention._1} bytes, lifecycle=${physicalBeforeRetention._2}->${physicalAfterRetention._2} bytes, summary=${physicalBeforeRetention._3}->${physicalAfterRetention._3} bytes, database=${physicalBeforeRetention._4}->${physicalAfterRetention._4} bytes, WAL delta=$retentionWalBytes bytes"
-            )
-            _ = assert(retentionWalBytes > 0L)
-            _ <- IntegrationServices.refreshStorageEvidence(
-              fixture.storageMeasurementPath,
-              1_000_000L,
-              1_000_000L
-            )
-            growthAfterEvidenceRefresh <- db.storageAdmission.reserve(
-              UUID.randomUUID(),
-              datasetId,
-              1L,
-              1000L
-            )
-            _ <- growthAfterEvidenceRefresh.release
-            oldReplayServiceDate = right(
-              ServiceDate.from(serviceDate.minusDays(9))
-            )
-            oldReplayKey = right(
-              TripInstanceKey.from(scheduledTrip, oldReplayServiceDate, None)
-            )
-            oldReplaySource = right(
-              SourceTripReference.from(
-                namespace,
-                Some(scheduledTripId),
-                Some(routeId),
-                None,
-                Some(oldReplayServiceDate),
-                None,
-                None,
-                None,
-                SourceTripRelationship.Scheduled
-              )
-            )
-            oldReplayReference = right(
-              TripReference.resolvedFromEvidence(
-                oldReplaySource,
-                oldReplayKey
-              )
-            )
-            oldReplayObservation = positionedObservation(
-              datasetId,
-              feedId,
-              namespace,
-              Some(lifecycleVehicle),
-              Some(oldReplayReference),
-              Some(now),
-              now,
-              position,
-              PositionEvidence.Observed
-            )
-            oldReplayEntity = right(
-              FeedEntityId.from(feedId, "expired-trip-replay")
-            )
-            oldReplayRecord = right(
-              FeedRecord.from(
-                Some(right(FeedEntityKey.from(scope, oldReplayEntity))),
-                oldReplayObservation
-              )
-            )
-            oldReplayBatch = right(
-              FeedSnapshotResult.records(
-                SnapshotUpdateMode.Full,
-                SnapshotCompleteness.Complete,
-                Vector(oldReplayRecord)
-              )
-            )
-            oldReplaySnapshot = right(
-              FeedSnapshot.vehiclePositions(scope, oldReplayBatch, None, now)
-            )
-            oldReplayEvent = RealtimeEventV1
-              .fromSnapshot(oldReplaySnapshot)
-              .fold(
-                rejection =>
-                  throw new IllegalStateException(
-                    s"could not build expired trip replay fixture: $rejection"
-                  ),
-                _.head
-              )
-            oldReplayOutcome <- db.realtime.processVehicleEvent(
-              oldReplaySnapshot,
-              RealtimeEventIdentity(
-                oldReplayEvent.eventId,
-                oldReplayEvent.logicalMeasurementId,
-                oldReplayEvent.logicalEvidenceFingerprint,
-                RealtimeBrokerPosition(
-                  "toolycity.vehicle.observed.v1",
-                  0,
-                  100L,
-                  Some(now)
-                )
-              )
-            )
-            _ = assertEquals(
-              oldReplayOutcome,
-              RealtimeProcessingOutcome.PermanentlyRejected
-            )
-            oldReplayDetails <- db.transaction(connection =>
-              queryLong(
-                connection,
-                "SELECT count(*) FROM toolycity.realtime_vehicle_observations WHERE feed_entity_id = 'expired-trip-replay'"
-              )
-            )
-            _ = assertEquals(oldReplayDetails, 0L)
-            _ <- assertNewTripAcceptedAfterMarkerExpiry(
-              db,
-              datasetId,
-              feedId,
-              namespace,
+              scheduledTripId,
+              serviceDate,
               scheduledTrip,
+              feedId,
               routeId,
-              serviceDate,
+              namespace,
               position,
               now,
-              scope
+              scope,
+              () => databasePhysicalSample
             )
           yield ()
         }
       yield ()
     }
   }
+
+  private final case class LifecycleVerificationContext(
+      fixture: IntegrationServices.Postgres,
+      tripMetadata: ProviderMetadata,
+      providerId: ProviderId,
+      datasetId: DatasetId,
+      feedId: FeedId,
+      tripFeedId: FeedId,
+      namespace: SourceNamespace,
+      versionId: ScheduleVersionId,
+      version: ScheduleVersion,
+      routeId: RouteId,
+      route: Route,
+      position: GeoPosition,
+      stop: Stop,
+      terminalStop: Stop,
+      scheduledTrip: Trip,
+      scheduledTripId: TripId,
+      frequencyTrip: Trip,
+      frequencyTripId: TripId,
+      serviceId: ServiceId,
+      serviceDate: LocalDate,
+      serviceDateValue: ServiceDate,
+      calendar: ServiceCalendar,
+      scope: FeedSnapshotScope,
+      scheduledReference: TripReference,
+      frequencyReferenceOne: TripReference,
+      stopId: StopId,
+      terminalStopId: StopId,
+      now: Instant,
+      scheduleRequest: ScheduleRequest,
+      resolvedSnapshot: FeedSnapshot[VehicleObservation],
+      databasePhysicalSample: () => IO[(Long, Long, Long, Long, String)]
+  )
+
+  private final case class LifecycleObservationState(
+      vehicle: VehicleId,
+      observedAt: Instant,
+      receivedAt: Instant
+  )
+
+  private def initializeLifecycleFixture(
+      db: Database,
+      context: LifecycleVerificationContext
+  ): IO[Unit] =
+    import context.*
+    for
+      _ <- db.catalog.registerProviderMetadata(tripMetadata)
+      _ <- IntegrationServices.importSchedule(
+        db,
+        scheduleRequest,
+        version,
+        Vector(
+          ScheduleRecord.RouteValue(route),
+          ScheduleRecord.StopValue(stop),
+          ScheduleRecord.StopValue(terminalStop),
+          ScheduleRecord.CalendarValue(calendar),
+          ScheduleRecord.TripValue(scheduledTrip),
+          ScheduleRecord.TripValue(frequencyTrip)
+        )
+      )
+      _ <- IO.blocking {
+        val admin = fixture.database.target.dataSource(fixture.admin)
+        Using.resource(admin.getConnection()) { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """UPDATE toolycity.schedule_version
+                |SET visibility_state = 'ready',
+                |  content_identity = decode(repeat('00', 32), 'hex')
+                |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?""".stripMargin
+            )
+          ) { statement =>
+            statement.setString(1, providerId.value)
+            statement.setString(2, datasetId.value)
+            statement.setString(3, versionId.value)
+            assertEquals(statement.executeUpdate(), 1)
+          }
+        }
+      }
+      result <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+        db,
+        resolvedSnapshot
+      )
+      _ = assertEquals(result.storedObservations, 4)
+      offGridInstance <- insertFrequencyTripInstance(
+        db,
+        providerId,
+        datasetId,
+        versionId,
+        frequencyTripId,
+        serviceId,
+        serviceDate,
+        9 * 60 * 60 + 6 * 60
+      ).attempt
+      endBoundaryInstance <- insertFrequencyTripInstance(
+        db,
+        providerId,
+        datasetId,
+        versionId,
+        frequencyTripId,
+        serviceId,
+        serviceDate,
+        10 * 60 * 60
+      ).attempt
+      _ = assert(offGridInstance.isLeft)
+      _ = assert(endBoundaryInstance.isLeft)
+      counts <- db.transaction { connection =>
+        queryLongs(
+          connection,
+          """SELECT occurrence_kind, count(*) FROM toolycity.realtime_trip_instances
+            |GROUP BY occurrence_kind ORDER BY occurrence_kind""".stripMargin
+        )
+      }
+      _ = assertEquals(
+        counts,
+        Vector(("frequency", 2L), ("scheduled", 1L))
+      )
+      invalidStart <- IO.pure(
+        TripInstanceKey.from(
+          frequencyTrip,
+          serviceDateValue,
+          Some(right(ServiceTime.parse("10:00:00")))
+        )
+      )
+      _ = assert(invalidStart.isLeft)
+      unresolvedDate = right(ServiceDate.from(serviceDate.plusDays(4)))
+      offCalendarReference = resolvedReference(
+        namespace,
+        scheduledTrip,
+        version,
+        calendar,
+        unresolvedDate,
+        None
+      )
+      _ = assert(offCalendarReference.status match
+        case TripReferenceStatus.Unresolved(_) => true
+        case _                                 => false)
+
+    yield ()
+
+  private def verifyLifecycleObservation(
+      db: Database,
+      context: LifecycleVerificationContext
+  ): IO[LifecycleObservationState] =
+    import context.*
+    for
+      lifecycleObservedAt = now.minusSeconds(615)
+      lifecycleReceivedAt = now.minusSeconds(604)
+      lifecycleVehicle = right(
+        VehicleId.from(namespace, "lifecycle-event-vehicle")
+      )
+      lifecycleObservation = positionedObservation(
+        datasetId,
+        feedId,
+        namespace,
+        Some(lifecycleVehicle),
+        Some(scheduledReference),
+        Some(lifecycleObservedAt),
+        lifecycleReceivedAt,
+        position,
+        PositionEvidence.Observed,
+        Some(stopId),
+        Some(right(StopSequence.from(1))),
+        Some(VehicleStopStatus.At)
+      )
+      lifecycleEntity = right(
+        FeedEntityId.from(feedId, "lifecycle-event-entity")
+      )
+      lifecycleRecord = right(
+        FeedRecord.from(
+          Some(right(FeedEntityKey.from(scope, lifecycleEntity))),
+          lifecycleObservation
+        )
+      )
+      lifecycleBatch = right(
+        FeedSnapshotResult.records(
+          SnapshotUpdateMode.Full,
+          SnapshotCompleteness.Complete,
+          Vector(lifecycleRecord)
+        )
+      )
+      lifecycleSnapshot = right(
+        FeedSnapshot.vehiclePositions(
+          scope,
+          lifecycleBatch,
+          None,
+          lifecycleReceivedAt
+        )
+      )
+      lifecycleEvent = RealtimeEventV1
+        .fromSnapshot(lifecycleSnapshot)
+        .fold(
+          rejection =>
+            throw new IllegalStateException(
+              s"could not build lifecycle event fixture: $rejection"
+            ),
+          _.head
+        )
+      lifecycleIdentity = RealtimeEventIdentity(
+        lifecycleEvent.eventId,
+        lifecycleEvent.logicalMeasurementId,
+        lifecycleEvent.logicalEvidenceFingerprint,
+        RealtimeBrokerPosition(
+          "toolycity.vehicle.observed.v1",
+          0,
+          0L,
+          Some(lifecycleReceivedAt)
+        )
+      )
+      _ <- adminStatements(
+        fixture,
+        """CREATE FUNCTION toolycity.test_trip_lifecycle_abort()
+          |RETURNS trigger LANGUAGE plpgsql AS $$
+          |BEGIN RAISE EXCEPTION 'injected lifecycle failure'; END $$""".stripMargin,
+        """CREATE TRIGGER test_trip_lifecycle_abort
+          |BEFORE INSERT OR UPDATE ON toolycity.realtime_trip_lifecycle
+          |FOR EACH ROW EXECUTE FUNCTION toolycity.test_trip_lifecycle_abort()""".stripMargin
+      )
+      failedLifecycle <- db.realtime
+        .processVehicleEvent(lifecycleSnapshot, lifecycleIdentity)
+        .attempt
+      rolledBackLifecycle <- db.transaction { connection =>
+        (
+          queryLong(
+            connection,
+            "SELECT count(*) FROM toolycity.realtime_vehicle_observations WHERE feed_entity_id = 'lifecycle-event-entity'"
+          ),
+          queryLong(
+            connection,
+            "SELECT count(*) FROM toolycity.realtime_event_receipt WHERE event_id = ?",
+            lifecycleEvent.eventId
+          ),
+          queryLong(
+            connection,
+            "SELECT count(*) FROM toolycity.realtime_measurement_identity WHERE logical_measurement_id = ?",
+            lifecycleEvent.logicalMeasurementId
+          ),
+          queryLong(
+            connection,
+            "SELECT count(*) FROM toolycity.realtime_trip_lifecycle WHERE trip_id = ?",
+            scheduledTripId.value
+          )
+        )
+      }
+      _ <- adminStatements(
+        fixture,
+        "DROP TRIGGER test_trip_lifecycle_abort ON toolycity.realtime_trip_lifecycle",
+        "DROP FUNCTION toolycity.test_trip_lifecycle_abort()"
+      )
+      lifecycleApplied <- db.realtime.processVehicleEvent(
+        lifecycleSnapshot,
+        lifecycleIdentity
+      )
+      lifecycleReplay <- db.realtime.processVehicleEvent(
+        lifecycleSnapshot,
+        lifecycleIdentity
+      )
+      durableLifecycle <- db.transaction { connection =>
+        Using.Manager { use =>
+          val statement = use(
+            connection.prepareStatement(
+              """SELECT lifecycle_state, accepted_observation_count,
+                |       first_actual_at, last_actual_at, last_event_id
+                |FROM toolycity.realtime_trip_lifecycle
+                |WHERE trip_id = ? AND service_date = ?""".stripMargin
+            )
+          )
+          statement.setString(1, scheduledTripId.value)
+          statement.setObject(2, serviceDate)
+          val rows = use(statement.executeQuery())
+          assert(rows.next())
+          (
+            rows.getString(1),
+            rows.getLong(2),
+            rows.getTimestamp(3).toInstant,
+            rows.getTimestamp(4).toInstant,
+            rows.getString(5)
+          )
+        }.get
+      }
+      _ = assert(failedLifecycle.isLeft)
+      _ = assertEquals(rolledBackLifecycle, (0L, 0L, 0L, 1L))
+      _ = assert(
+        lifecycleApplied.isInstanceOf[RealtimeProcessingOutcome.Applied]
+      )
+      _ = assertEquals(
+        lifecycleReplay,
+        RealtimeProcessingOutcome.Duplicate
+      )
+      _ = assertEquals(
+        durableLifecycle,
+        (
+          "active",
+          3L,
+          now.minusSeconds(620),
+          lifecycleObservedAt,
+          lifecycleEvent.eventId
+        )
+      )
+
+    yield LifecycleObservationState(
+      lifecycleVehicle,
+      lifecycleObservedAt,
+      lifecycleReceivedAt
+    )
+
+  private def verifyTerminalLifecycle(
+      db: Database,
+      context: LifecycleVerificationContext,
+      observation: LifecycleObservationState
+  ): IO[Unit] =
+    import context.*
+    val lifecycleVehicle = observation.vehicle
+    val lifecycleObservedAt = observation.observedAt
+    val lifecycleReceivedAt = observation.receivedAt
+    for
+      terminalObservedAt = lifecycleObservedAt.plusSeconds(10)
+      terminalReceivedAt = lifecycleReceivedAt.plusSeconds(10)
+      terminalObservation = positionedObservation(
+        datasetId,
+        feedId,
+        namespace,
+        Some(lifecycleVehicle),
+        Some(scheduledReference),
+        Some(terminalObservedAt),
+        terminalReceivedAt,
+        position,
+        PositionEvidence.Observed,
+        Some(terminalStopId),
+        Some(right(StopSequence.from(2))),
+        Some(VehicleStopStatus.At)
+      )
+      terminalRecord = right(
+        FeedRecord.from(
+          Some(
+            right(
+              FeedEntityKey.from(
+                scope,
+                right(
+                  FeedEntityId.from(feedId, "lifecycle-terminal-stop")
+                )
+              )
+            )
+          ),
+          terminalObservation
+        )
+      )
+      terminalBatch = right(
+        FeedSnapshotResult.records(
+          SnapshotUpdateMode.Full,
+          SnapshotCompleteness.Complete,
+          Vector(terminalRecord)
+        )
+      )
+      terminalSnapshot = right(
+        FeedSnapshot.vehiclePositions(
+          scope,
+          terminalBatch,
+          None,
+          terminalReceivedAt
+        )
+      )
+      terminalEvent = RealtimeEventV1
+        .fromSnapshot(terminalSnapshot)
+        .fold(
+          rejection =>
+            throw new IllegalStateException(
+              s"could not build terminal lifecycle event fixture: $rejection"
+            ),
+          _.head
+        )
+      terminalOutcome <- db.realtime.processVehicleEvent(
+        terminalSnapshot,
+        RealtimeEventIdentity(
+          terminalEvent.eventId,
+          terminalEvent.logicalMeasurementId,
+          terminalEvent.logicalEvidenceFingerprint,
+          RealtimeBrokerPosition(
+            "toolycity.vehicle.observed.v1",
+            0,
+            1L,
+            Some(terminalReceivedAt)
+          )
+        )
+      )
+      _ <- RealtimePersistenceTestSupport.verifyLateHistoricalEvidence(
+        db,
+        scope,
+        providerId,
+        datasetId,
+        feedId,
+        namespace,
+        lifecycleVehicle,
+        scheduledReference,
+        lifecycleObservedAt,
+        terminalReceivedAt,
+        position,
+        terminalObservedAt
+      )
+      completedLifecycle <- db.transaction { connection =>
+        Using.Manager { use =>
+          val statement = use(
+            connection.prepareStatement(
+              """SELECT lifecycle_state, terminal_outcome,
+                |       terminal_reason, accepted_observation_count,
+                |       last_stop_sequence
+                |FROM toolycity.realtime_trip_lifecycle
+                |WHERE trip_id = ? AND service_date = ?
+                |  AND occurrence_kind = 'scheduled'""".stripMargin
+            )
+          )
+          statement.setString(1, scheduledTripId.value)
+          statement.setObject(2, serviceDate)
+          val rows = use(statement.executeQuery())
+          assert(rows.next())
+          (
+            rows.getString(1),
+            rows.getString(2),
+            rows.getString(3),
+            rows.getLong(4),
+            rows.getLong(5)
+          )
+        }.get
+      }
+      _ <- db.transaction { connection =>
+        Using.resource(
+          connection.prepareStatement(
+            """WITH cutoff AS (
+              |  SELECT clock_timestamp() - interval '1 second' AS cutoff_at
+              |)
+              |UPDATE toolycity.realtime_trip_lifecycle AS lifecycle
+              |SET terminal_accepted_at = cutoff.cutoff_at - interval '30 minutes',
+              |    terminal_cutoff_at = cutoff.cutoff_at
+              |FROM cutoff
+              |WHERE lifecycle.trip_id = ? AND lifecycle.service_date = ?
+              |  AND lifecycle.occurrence_kind = 'scheduled'""".stripMargin
+          )
+        ) { statement =>
+          statement.setString(1, scheduledTripId.value)
+          statement.setObject(2, serviceDate)
+          assertEquals(statement.executeUpdate(), 1)
+        }
+      }
+      lifecycleLockReady = new CountDownLatch(1)
+      releaseLifecycleLock = new CountDownLatch(1)
+      lifecycleLock <- db.transaction { connection =>
+        queryLong(
+          connection,
+          "SELECT lifecycle_id FROM toolycity.realtime_trip_lifecycle WHERE trip_id = ? FOR UPDATE",
+          scheduledTripId.value
+        )
+        lifecycleLockReady.countDown()
+        if !releaseLifecycleLock.await(5, TimeUnit.SECONDS) then
+          throw new IllegalStateException(
+            "test lifecycle row lock was not released"
+          )
+      }.start
+      _ <- IO
+        .blocking(lifecycleLockReady.await(5, TimeUnit.SECONDS))
+        .flatMap {
+          case true  => IO.unit
+          case false =>
+            IO(releaseLifecycleLock.countDown()) *>
+              lifecycleLock.joinWithNever *>
+              IO.raiseError(
+                new IllegalStateException(
+                  "test lifecycle row lock was not acquired"
+                )
+              )
+        }
+      skippedFinalizers <- (
+        db.realtime.finalizeDueTripLifecycles(10),
+        db.realtime.finalizeDueTripLifecycles(10)
+      ).parTupled.guarantee(IO(releaseLifecycleLock.countDown()))
+      _ <- lifecycleLock.joinWithNever
+      simultaneousFinalizers <- (
+        db.realtime.finalizeDueTripLifecycles(10),
+        db.realtime.finalizeDueTripLifecycles(10)
+      ).parTupled
+      workerState <- toolycity.realtime.TripLifecycleWorker
+        .resourceWithSettings(
+          db,
+          Slf4jLogger.getLoggerFromName[IO]("trip-lifecycle-test"),
+          10.millis,
+          10
+        )
+        .use { worker =>
+          worker.awaitFirstCycle *> (
+            worker.healthy,
+            worker.failures
+          ).tupled
+        }
+      repeatedFinalization <- db.realtime.finalizeDueTripLifecycles(10)
+      finalizedSummary <- db.transaction { connection =>
+        Using.Manager { use =>
+          val statement = use(
+            connection.prepareStatement(
+              """SELECT lifecycle.lifecycle_state,
+                |       lifecycle.finalized_at,
+                |       lifecycle.details_eligible_at,
+                |       lifecycle.replay_protection_until,
+                |       summary.terminal_outcome, summary.terminal_reason,
+                |       summary.accepted_observation_count,
+                |       summary.actual_span_microseconds,
+                |       summary.expires_at,
+                |       summary.terminal_event_id
+                |FROM toolycity.realtime_trip_lifecycle AS lifecycle
+                |JOIN toolycity.realtime_trip_summary AS summary
+                |  ON summary.provider_id = lifecycle.provider_id
+                | AND summary.dataset_id = lifecycle.dataset_id
+                | AND summary.version_id = lifecycle.version_id
+                | AND summary.trip_id = lifecycle.trip_id
+                | AND summary.service_date = lifecycle.service_date
+                | AND summary.occurrence_kind = lifecycle.occurrence_kind
+                | AND summary.occurrence_start_seconds IS NOT DISTINCT FROM
+                |     lifecycle.occurrence_start_seconds
+                |WHERE lifecycle.trip_id = ? AND lifecycle.service_date = ?
+                |  AND lifecycle.occurrence_kind = 'scheduled'""".stripMargin
+            )
+          )
+          statement.setString(1, scheduledTripId.value)
+          statement.setObject(2, serviceDate)
+          val rows = use(statement.executeQuery())
+          assert(rows.next())
+          (
+            rows.getString(1),
+            rows.getTimestamp(2).toInstant,
+            rows.getTimestamp(3).toInstant,
+            rows.getTimestamp(4).toInstant,
+            rows.getString(5),
+            rows.getString(6),
+            rows.getLong(7),
+            rows.getLong(8),
+            rows.getTimestamp(9).toInstant,
+            rows.getString(10)
+          )
+        }.get
+      }
+      untimedLateObservation = positionedObservation(
+        datasetId,
+        feedId,
+        namespace,
+        Some(lifecycleVehicle),
+        Some(scheduledReference),
+        None,
+        terminalReceivedAt.plusSeconds(1),
+        position,
+        PositionEvidence.Observed
+      )
+      untimedLateRecord = right(
+        FeedRecord.from(
+          Some(
+            right(
+              FeedEntityKey.from(
+                scope,
+                right(FeedEntityId.from(feedId, "lifecycle-untimed-late"))
+              )
+            )
+          ),
+          untimedLateObservation
+        )
+      )
+      untimedLateBatch = right(
+        FeedSnapshotResult.records(
+          SnapshotUpdateMode.Full,
+          SnapshotCompleteness.Complete,
+          Vector(untimedLateRecord)
+        )
+      )
+      untimedLateSnapshot = right(
+        FeedSnapshot.vehiclePositions(
+          scope,
+          untimedLateBatch,
+          None,
+          terminalReceivedAt.plusSeconds(1)
+        )
+      )
+      untimedLateEvent = RealtimeEventV1
+        .fromSnapshot(untimedLateSnapshot)
+        .fold(
+          rejection =>
+            throw new IllegalStateException(
+              s"could not build untimed late event fixture: $rejection"
+            ),
+          _.head
+        )
+      untimedLateOutcome <- db.realtime.processVehicleEvent(
+        untimedLateSnapshot,
+        RealtimeEventIdentity(
+          untimedLateEvent.eventId,
+          untimedLateEvent.logicalMeasurementId,
+          untimedLateEvent.logicalEvidenceFingerprint,
+          RealtimeBrokerPosition(
+            "toolycity.vehicle.observed.v1",
+            0,
+            2L,
+            Some(terminalReceivedAt.plusSeconds(1))
+          )
+        )
+      )
+      untimedLateDetails <- db.transaction(connection =>
+        queryLong(
+          connection,
+          "SELECT count(*) FROM toolycity.realtime_vehicle_observations WHERE feed_entity_id = 'lifecycle-untimed-late'"
+        )
+      )
+
+      _ = assert(
+        terminalOutcome.isInstanceOf[RealtimeProcessingOutcome.Applied]
+      )
+      _ = assertEquals(
+        completedLifecycle,
+        (
+          "terminal",
+          "completed",
+          "ordered_terminal_stop_progression",
+          5L,
+          2L
+        )
+      )
+      _ = assertEquals(workerState, (true, 0L))
+      _ = assertEquals(skippedFinalizers._1.finalized, 0)
+      _ = assertEquals(skippedFinalizers._2.finalized, 0)
+      _ = assert(skippedFinalizers._1.workRemains)
+      _ = assert(skippedFinalizers._2.workRemains)
+      _ = assertEquals(
+        simultaneousFinalizers._1.finalized + simultaneousFinalizers._2.finalized,
+        1
+      )
+      _ = assertEquals(repeatedFinalization.finalized, 0)
+      _ = assertEquals(repeatedFinalization.workRemains, false)
+      _ = assertEquals(finalizedSummary._1, "finalized")
+      _ = assertEquals(
+        finalizedSummary._3,
+        finalizedSummary._2.plusSeconds(30 * 60L)
+      )
+      _ = assertEquals(
+        finalizedSummary._4,
+        finalizedSummary._2.plusSeconds(8 * 24 * 60 * 60L)
+      )
+      _ = assertEquals(finalizedSummary._5, "completed")
+      _ = assertEquals(finalizedSummary._6, "ordered_terminal_stop_progression")
+      _ = assertEquals(finalizedSummary._7, 5L)
+      _ = assertEquals(finalizedSummary._8, 15_000_000L)
+      _ = assertEquals(
+        finalizedSummary._9,
+        finalizedSummary._2.plusSeconds(7 * 24 * 60 * 60L)
+      )
+      _ = assertEquals(finalizedSummary._10, terminalEvent.eventId)
+      _ = assertEquals(
+        untimedLateOutcome,
+        RealtimeProcessingOutcome.PermanentlyRejected
+      )
+      _ = assertEquals(untimedLateDetails, 0L)
+    yield ()
+
+  private def verifyCancellationAndExpiry(
+      db: Database,
+      context: LifecycleVerificationContext,
+      observation: LifecycleObservationState
+  ): IO[Unit] =
+    import context.*
+    val lifecycleVehicle = observation.vehicle
+    for
+      cancellationReference = resolvedReference(
+        namespace,
+        frequencyTrip,
+        version,
+        calendar,
+        serviceDateValue,
+        Some(right(ServiceTime.parse("09:05:00"))),
+        SourceTripRelationship.Canceled
+      )
+      tripSource = right(
+        RealtimeSourceContext.from(datasetId, namespace, tripFeedId)
+      )
+      cancellationObservedAt = now.minusSeconds(1)
+      cancellationMetadata = right(
+        ObservationMetadata.from(
+          tripSource,
+          ObservationIdentityEvidence.NoStableId,
+          Some(cancellationObservedAt),
+          None,
+          None,
+          now
+        )
+      )
+      cancellationUpdate = right(
+        TripUpdate.from(
+          cancellationMetadata,
+          Some(cancellationReference),
+          None,
+          Vector.empty,
+          SourceTripRelationship.Canceled
+        )
+      )
+      tripUpdateScope = right(
+        FeedSnapshotScope.from(
+          right(
+            tripMetadata.admitSourceScope(
+              tripFeedId,
+              datasetId,
+              namespace,
+              TransitCapability.TripUpdates
+            )
+          )
+        )
+      )
+      cancellationRecord = right(
+        FeedRecord.from(
+          Some(
+            right(
+              FeedEntityKey.from(
+                tripUpdateScope,
+                right(FeedEntityId.from(tripFeedId, "trip-cancel-entity"))
+              )
+            )
+          ),
+          cancellationUpdate
+        )
+      )
+      cancellationBatch = right(
+        FeedSnapshotResult.records(
+          SnapshotUpdateMode.Full,
+          SnapshotCompleteness.Complete,
+          Vector(cancellationRecord)
+        )
+      )
+      cancellationSnapshot = right(
+        FeedSnapshot.tripUpdates(
+          tripUpdateScope,
+          cancellationBatch,
+          None,
+          now
+        )
+      )
+      cancellationEvent = RealtimeEventV1
+        .fromSnapshot(cancellationSnapshot)
+        .fold(
+          rejection =>
+            throw new IllegalStateException(
+              s"could not build cancellation event fixture: $rejection"
+            ),
+          _.head
+        )
+      cancellationIdentity = RealtimeEventIdentity(
+        cancellationEvent.eventId,
+        cancellationEvent.logicalMeasurementId,
+        cancellationEvent.logicalEvidenceFingerprint,
+        RealtimeBrokerPosition(
+          "toolycity.trip.updated.v1",
+          0,
+          3L,
+          Some(now)
+        )
+      )
+      cancellationApplied <- db.realtime.processTripUpdateEvent(
+        cancellationSnapshot,
+        cancellationIdentity
+      )
+      cancelledLifecycle <- db.transaction { connection =>
+        Using.Manager { use =>
+          val statement = use(
+            connection.prepareStatement(
+              """SELECT lifecycle_state, terminal_outcome,
+                |       terminal_reason, accepted_observation_count,
+                |       terminal_event_id
+                |FROM toolycity.realtime_trip_lifecycle
+                |WHERE trip_id = ? AND service_date = ?
+                |  AND occurrence_kind = 'frequency'
+                |  AND occurrence_start_seconds = ?""".stripMargin
+            )
+          )
+          statement.setString(1, frequencyTripId.value)
+          statement.setObject(2, serviceDate)
+          statement.setLong(3, 9 * 3600 + 5 * 60)
+          val rows = use(statement.executeQuery())
+          assert(rows.next())
+          (
+            rows.getString(1),
+            rows.getString(2),
+            rows.getString(3),
+            rows.getLong(4),
+            rows.getString(5)
+          )
+        }.get
+      }
+      postCancellationReceivedAt = now
+      postCancellationObservation = positionedObservation(
+        datasetId,
+        feedId,
+        namespace,
+        Some(lifecycleVehicle),
+        Some(frequencyReferenceOne),
+        None,
+        postCancellationReceivedAt,
+        position,
+        PositionEvidence.Observed
+      )
+      postCancellationRecord = right(
+        FeedRecord.from(
+          Some(
+            right(
+              FeedEntityKey.from(
+                scope,
+                right(FeedEntityId.from(feedId, "lifecycle-after-cancel"))
+              )
+            )
+          ),
+          postCancellationObservation
+        )
+      )
+      postCancellationBatch = right(
+        FeedSnapshotResult.records(
+          SnapshotUpdateMode.Full,
+          SnapshotCompleteness.Complete,
+          Vector(postCancellationRecord)
+        )
+      )
+      postCancellationSnapshot = right(
+        FeedSnapshot.vehiclePositions(
+          scope,
+          postCancellationBatch,
+          None,
+          postCancellationReceivedAt
+        )
+      )
+      postCancellationEvent = RealtimeEventV1
+        .fromSnapshot(postCancellationSnapshot)
+        .fold(
+          rejection =>
+            throw new IllegalStateException(
+              s"could not build post-cancellation event fixture: $rejection"
+            ),
+          _.head
+        )
+      postCancellationOutcome <- db.realtime.processVehicleEvent(
+        postCancellationSnapshot,
+        RealtimeEventIdentity(
+          postCancellationEvent.eventId,
+          postCancellationEvent.logicalMeasurementId,
+          postCancellationEvent.logicalEvidenceFingerprint,
+          RealtimeBrokerPosition(
+            "toolycity.vehicle.observed.v1",
+            0,
+            4L,
+            Some(now)
+          )
+        )
+      )
+      postCancellationDetails <- db.transaction(connection =>
+        queryLong(
+          connection,
+          "SELECT count(*) FROM toolycity.realtime_vehicle_observations WHERE feed_entity_id = 'lifecycle-after-cancel'"
+        )
+      )
+      _ <- db.transaction { connection =>
+        Using.resource(
+          connection.prepareStatement(
+            """WITH old AS (
+              |  SELECT transaction_timestamp() - interval '80 hours' AS at
+              |)
+              |UPDATE toolycity.realtime_trip_lifecycle AS lifecycle
+              |SET planned_start_at = old.at, planned_end_at = old.at,
+              |    tracking_started_at = old.at, first_actual_at = old.at,
+              |    last_actual_at = old.at, updated_at = transaction_timestamp()
+              |FROM old
+              |WHERE lifecycle.provider_id = ? AND lifecycle.dataset_id = ?
+              |  AND lifecycle.version_id = ? AND lifecycle.trip_id = ?
+              |  AND lifecycle.service_date = ?
+              |  AND lifecycle.occurrence_kind = 'frequency'
+              |  AND lifecycle.occurrence_start_seconds = ?""".stripMargin
+          )
+        ) { statement =>
+          statement.setString(1, providerId.value)
+          statement.setString(2, datasetId.value)
+          statement.setString(3, versionId.value)
+          statement.setString(4, frequencyTripId.value)
+          statement.setObject(5, serviceDate)
+          statement.setLong(6, 9 * 3600 + 10 * 60)
+          assertEquals(statement.executeUpdate(), 1)
+        }
+      }
+      expiryWorkerState <- toolycity.realtime.TripLifecycleWorker
+        .resourceWithSettings(
+          db,
+          Slf4jLogger.getLoggerFromName[IO]("trip-lifecycle-expiry-test"),
+          10.millis,
+          10
+        )
+        .use { worker =>
+          worker.awaitFirstCycle *> (
+            worker.healthy,
+            worker.failures
+          ).tupled
+        }
+      expiredLifecycle <- db.transaction { connection =>
+        Using.Manager { use =>
+          val statement = use(
+            connection.prepareStatement(
+              """SELECT lifecycle_state, terminal_outcome, terminal_reason,
+                |       terminal_event_id, terminal_source_dataset_id,
+                |       last_event_id
+                |FROM toolycity.realtime_trip_lifecycle
+                |WHERE trip_id = ? AND service_date = ?
+                |  AND occurrence_kind = 'frequency'
+                |  AND occurrence_start_seconds = ?""".stripMargin
+            )
+          )
+          statement.setString(1, frequencyTripId.value)
+          statement.setObject(2, serviceDate)
+          statement.setLong(3, 9 * 3600 + 10 * 60)
+          val rows = use(statement.executeQuery())
+          assert(rows.next())
+          (
+            rows.getString(1),
+            rows.getString(2),
+            rows.getString(3),
+            rows.getString(4),
+            rows.getString(5),
+            rows.getString(6)
+          )
+        }.get
+      }
+      _ <- db.transaction { connection =>
+        Using.resource(
+          connection.prepareStatement(
+            """UPDATE toolycity.realtime_trip_lifecycle
+              |SET terminal_accepted_at = transaction_timestamp() - interval '31 minutes',
+              |    terminal_cutoff_at = transaction_timestamp() - interval '1 minute'
+              |WHERE trip_id = ? AND service_date = ?
+              |  AND occurrence_kind = 'frequency'
+              |  AND occurrence_start_seconds = ?""".stripMargin
+          )
+        ) { statement =>
+          statement.setString(1, frequencyTripId.value)
+          statement.setObject(2, serviceDate)
+          statement.setLong(3, 9 * 3600 + 10 * 60)
+          assertEquals(statement.executeUpdate(), 1)
+        }
+      }
+      expiryFinalizerState <- toolycity.realtime.TripLifecycleWorker
+        .resourceWithSettings(
+          db,
+          Slf4jLogger
+            .getLoggerFromName[IO]("trip-lifecycle-expiry-finalize-test"),
+          10.millis,
+          10
+        )
+        .use { worker =>
+          worker.awaitFirstCycle *> (
+            worker.healthy,
+            worker.failures
+          ).tupled
+        }
+      expiredSummary <- db.transaction(connection =>
+        queryLong(
+          connection,
+          "SELECT count(*) FROM toolycity.realtime_trip_summary WHERE trip_id = 'frequency-trip' AND terminal_outcome = 'expired' AND terminal_event_id IS NULL AND terminal_source_dataset_id IS NULL"
+        )
+      )
+
+      _ = assert(
+        cancellationApplied
+          .isInstanceOf[RealtimeProcessingOutcome.AppliedSnapshot]
+      )
+      _ = assertEquals(
+        cancelledLifecycle,
+        (
+          "terminal",
+          "cancelled",
+          "authoritative_cancellation",
+          1L,
+          cancellationEvent.eventId
+        )
+      )
+      _ = assert(
+        postCancellationOutcome == RealtimeProcessingOutcome.PermanentlyRejected
+      )
+      _ = assertEquals(postCancellationDetails, 0L)
+      _ = assertEquals(expiryWorkerState, (true, 0L))
+      _ = assertEquals(expiryFinalizerState, (true, 0L))
+      _ = assertEquals(expiredLifecycle._1, "terminal")
+      _ = assertEquals(expiredLifecycle._2, "expired")
+      _ = assertEquals(expiredLifecycle._3, "inactive_expiry")
+      _ = assertEquals(expiredLifecycle._4, null)
+      _ = assertEquals(expiredLifecycle._5, null)
+      _ = assert(expiredLifecycle._6 != null)
+      _ = assertEquals(expiredSummary, 1L)
+    yield ()
+
+  private def verifyLifecycleRetention(
+      db: Database,
+      fixture: IntegrationServices.Postgres,
+      providerId: ProviderId,
+      datasetId: DatasetId,
+      scheduledTripId: TripId,
+      serviceDate: LocalDate,
+      scheduledTrip: Trip,
+      feedId: FeedId,
+      routeId: RouteId,
+      namespace: SourceNamespace,
+      position: GeoPosition,
+      now: Instant,
+      scope: FeedSnapshotScope,
+      databasePhysicalSample: () => IO[(Long, Long, Long, Long, String)]
+  ): IO[Unit] =
+    val oldFinalizedAt = now.minusSeconds(9L * 24L * 60L * 60L)
+    val oldDetailsEligibleAt = oldFinalizedAt.plusSeconds(30L * 60L)
+    val oldSummaryExpiry = oldFinalizedAt.plusSeconds(7L * 24L * 60L * 60L)
+    val oldReplayExpiry = oldFinalizedAt.plusSeconds(8L * 24L * 60L * 60L)
+    for
+      _ <- IO.blocking {
+        val admin = fixture.database.target.dataSource(fixture.admin)
+        Using.resource(admin.getConnection()) { connection =>
+          connection.setAutoCommit(false)
+          try
+            Using.resource(
+              connection.prepareStatement(
+                """UPDATE toolycity.realtime_trip_lifecycle
+                  |SET finalized_at = ?, details_eligible_at = ?,
+                  |    replay_protection_until = ?
+                  |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
+                  |  AND service_date = ? AND occurrence_kind = 'scheduled'""".stripMargin
+              )
+            ) { statement =>
+              statement.setTimestamp(1, Timestamp.from(oldFinalizedAt))
+              statement.setTimestamp(
+                2,
+                Timestamp.from(oldDetailsEligibleAt)
+              )
+              statement.setTimestamp(3, Timestamp.from(oldReplayExpiry))
+              statement.setString(4, providerId.value)
+              statement.setString(5, datasetId.value)
+              statement.setString(6, scheduledTripId.value)
+              statement.setObject(7, serviceDate)
+              assertEquals(statement.executeUpdate(), 1)
+            }
+            Using.resource(
+              connection.prepareStatement(
+                """UPDATE toolycity.realtime_trip_summary
+                  |SET finalized_at = ?, expires_at = ?
+                  |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
+                  |  AND service_date = ? AND occurrence_kind = 'scheduled'""".stripMargin
+              )
+            ) { statement =>
+              statement.setTimestamp(1, Timestamp.from(oldFinalizedAt))
+              statement.setTimestamp(2, Timestamp.from(oldSummaryExpiry))
+              statement.setString(3, providerId.value)
+              statement.setString(4, datasetId.value)
+              statement.setString(5, scheduledTripId.value)
+              statement.setObject(6, serviceDate)
+              assertEquals(statement.executeUpdate(), 1)
+            }
+            connection.commit()
+          catch
+            case error: Exception =>
+              connection.rollback()
+              throw error
+        }
+      }
+      _ <- IntegrationServices.refreshStorageEvidence(
+        fixture.storageMeasurementPath,
+        35_000_000_001L,
+        1_000_000L
+      )
+      growthDuringPressure <- db.storageAdmission
+        .reserve(UUID.randomUUID(), datasetId, 1L, 1000L)
+        .attempt
+      _ = assert(growthDuringPressure.isLeft)
+      _ <- growthDuringPressure.toOption.traverse_(_.release)
+      lifecycleLockAcquired <- Deferred[IO, Either[Throwable, Unit]]
+      releaseLifecycleLock <- Deferred[IO, Unit]
+      lifecycleLockHolder <- IO
+        .blocking {
+          val admin = fixture.database.target.dataSource(fixture.admin)
+          val connection = admin.getConnection()
+          connection.setAutoCommit(false)
+          Using.resource(
+            connection.prepareStatement(
+              """SELECT lifecycle_id
+              |FROM toolycity.realtime_trip_lifecycle
+              |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
+              |  AND service_date = ? AND occurrence_kind = 'scheduled'
+              |FOR UPDATE""".stripMargin
+            )
+          ) { statement =>
+            statement.setString(1, providerId.value)
+            statement.setString(2, datasetId.value)
+            statement.setString(3, scheduledTripId.value)
+            statement.setObject(4, serviceDate)
+            Using.resource(statement.executeQuery()) { result =>
+              assert(result.next())
+            }
+          }
+          connection
+        }
+        .flatMap { connection =>
+          lifecycleLockAcquired.complete(Right(())).void *>
+            releaseLifecycleLock.get.guarantee(IO.blocking {
+              try connection.rollback()
+              finally connection.close()
+            })
+        }
+        .handleErrorWith(error =>
+          lifecycleLockAcquired.complete(Left(error)).void
+        )
+        .start
+      skippedLockedLifecycle <- lifecycleLockAcquired.get
+        .flatMap(
+          _.fold(
+            IO.raiseError,
+            _ => db.realtime.cleanupTripLifecycleRetention(1)
+          )
+        )
+        .guarantee(
+          releaseLifecycleLock.complete(()).void *>
+            lifecycleLockHolder.joinWithNever
+        )
+      _ = assertEquals(skippedLockedLifecycle.detailRowsDeleted, 0)
+      _ = assert(skippedLockedLifecycle.workRemains)
+      physicalBeforeRetention <- IntegrationServices.refreshStorageEvidence(
+        fixture.storageMeasurementPath,
+        1_000_000L,
+        1_000_000L
+      ) *> databasePhysicalSample()
+      firstLifecycleRetention <- db.realtime
+        .cleanupTripLifecycleRetention(1)
+      summaryAfterPartialPurge <- db.transaction(connection =>
+        queryLong(
+          connection,
+          """SELECT count(*) FROM toolycity.realtime_trip_summary
+            |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
+            |  AND service_date = ?::date AND occurrence_kind = 'scheduled'""".stripMargin,
+          providerId.value,
+          datasetId.value,
+          scheduledTripId.value,
+          serviceDate.toString
+        )
+      )
+      _ = assertEquals(firstLifecycleRetention.detailRowsDeleted, 1)
+      _ = assertEquals(firstLifecycleRetention.summariesDeleted, 0)
+      _ = assertEquals(summaryAfterPartialPurge, 1L)
+      remainingLifecycleDetails <- db.transaction(connection =>
+        queryLong(
+          connection,
+          """SELECT count(*) FROM toolycity.realtime_vehicle_observations AS observation
+            |JOIN toolycity.realtime_trip_instances AS instance
+            |  ON instance.trip_instance_id = observation.trip_instance_id
+            |WHERE instance.provider_id = ? AND instance.dataset_id = ?
+            |  AND instance.trip_id = ? AND instance.service_date = ?::date
+            |  AND instance.occurrence_kind = 'scheduled'""".stripMargin,
+          providerId.value,
+          datasetId.value,
+          scheduledTripId.value,
+          serviceDate.toString
+        )
+      )
+      _ = assert(remainingLifecycleDetails > 0L)
+      _ = assert(remainingLifecycleDetails <= 100L)
+      lifecycleRetentionSweeps <-
+        (1L to remainingLifecycleDetails).toList
+          .traverse(_ => db.realtime.cleanupTripLifecycleRetention(1))
+      physicalAfterRetention <- databasePhysicalSample()
+      purgedLifecycleRows <- db.transaction { connection =>
+        (
+          queryLong(
+            connection,
+            """SELECT count(*) FROM toolycity.realtime_trip_lifecycle
+              |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
+              |  AND service_date = ?::date AND occurrence_kind = 'scheduled'""".stripMargin,
+            providerId.value,
+            datasetId.value,
+            scheduledTripId.value,
+            serviceDate.toString
+          ),
+          queryLong(
+            connection,
+            """SELECT count(*) FROM toolycity.realtime_trip_summary
+              |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
+              |  AND service_date = ?::date AND occurrence_kind = 'scheduled'""".stripMargin,
+            providerId.value,
+            datasetId.value,
+            scheduledTripId.value,
+            serviceDate.toString
+          ),
+          queryLong(
+            connection,
+            """SELECT count(*) FROM toolycity.realtime_trip_instances
+              |WHERE provider_id = ? AND dataset_id = ? AND trip_id = ?
+              |  AND service_date = ?::date AND occurrence_kind = 'scheduled'""".stripMargin,
+            providerId.value,
+            datasetId.value,
+            scheduledTripId.value,
+            serviceDate.toString
+          )
+        )
+      }
+      _ = assert(
+        lifecycleRetentionSweeps.dropRight(1).forall(_.workRemains)
+      )
+      _ = assertEquals(
+        (
+          lifecycleRetentionSweeps.map(_.detailRowsDeleted).sum,
+          lifecycleRetentionSweeps.map(_.summariesDeleted).sum,
+          lifecycleRetentionSweeps.map(_.markersDeleted).sum,
+          lifecycleRetentionSweeps.last.workRemains,
+          purgedLifecycleRows
+        ),
+        (
+          remainingLifecycleDetails.toInt,
+          1,
+          1,
+          false,
+          (0L, 0L, 0L)
+        )
+      )
+      _ = assert(physicalBeforeRetention._1 > 0L)
+      _ = assert(physicalBeforeRetention._2 > 0L)
+      _ = assert(physicalBeforeRetention._3 > 0L)
+      _ = assert(physicalBeforeRetention._4 > 0L)
+      _ = assert(physicalAfterRetention._1 > 0L)
+      _ = assert(physicalAfterRetention._2 > 0L)
+      _ = assert(physicalAfterRetention._3 > 0L)
+      _ = assert(physicalAfterRetention._4 > 0L)
+      retentionWalBytes <- db.transaction(connection =>
+        queryLong(
+          connection,
+          "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), ?::pg_lsn)::bigint",
+          physicalBeforeRetention._5
+        )
+      )
+      _ <- IO.println(
+        s"trip lifecycle retention physical sample: observations=${physicalBeforeRetention._1}->${physicalAfterRetention._1} bytes, lifecycle=${physicalBeforeRetention._2}->${physicalAfterRetention._2} bytes, summary=${physicalBeforeRetention._3}->${physicalAfterRetention._3} bytes, database=${physicalBeforeRetention._4}->${physicalAfterRetention._4} bytes, WAL delta=$retentionWalBytes bytes"
+      )
+      _ = assert(retentionWalBytes > 0L)
+      _ <- IntegrationServices.refreshStorageEvidence(
+        fixture.storageMeasurementPath,
+        1_000_000L,
+        1_000_000L
+      )
+      growthAfterEvidenceRefresh <- db.storageAdmission.reserve(
+        UUID.randomUUID(),
+        datasetId,
+        1L,
+        1000L
+      )
+      _ <- growthAfterEvidenceRefresh.release
+      oldReplayServiceDate = right(
+        ServiceDate.from(serviceDate.minusDays(9))
+      )
+      oldReplayKey = right(
+        TripInstanceKey.from(scheduledTrip, oldReplayServiceDate, None)
+      )
+      oldReplaySource = right(
+        SourceTripReference.from(
+          namespace,
+          Some(scheduledTripId),
+          Some(routeId),
+          None,
+          Some(oldReplayServiceDate),
+          None,
+          None,
+          None,
+          SourceTripRelationship.Scheduled
+        )
+      )
+      oldReplayVehicle = right(
+        VehicleId.from(namespace, "expired-trip-replay-vehicle")
+      )
+      oldReplayReference = right(
+        TripReference.resolvedFromEvidence(
+          oldReplaySource,
+          oldReplayKey
+        )
+      )
+      oldReplayObservation = positionedObservation(
+        datasetId,
+        feedId,
+        namespace,
+        Some(oldReplayVehicle),
+        Some(oldReplayReference),
+        Some(now),
+        now,
+        position,
+        PositionEvidence.Observed
+      )
+      oldReplayEntity = right(
+        FeedEntityId.from(feedId, "expired-trip-replay")
+      )
+      oldReplayRecord = right(
+        FeedRecord.from(
+          Some(right(FeedEntityKey.from(scope, oldReplayEntity))),
+          oldReplayObservation
+        )
+      )
+      oldReplayBatch = right(
+        FeedSnapshotResult.records(
+          SnapshotUpdateMode.Full,
+          SnapshotCompleteness.Complete,
+          Vector(oldReplayRecord)
+        )
+      )
+      oldReplaySnapshot = right(
+        FeedSnapshot.vehiclePositions(scope, oldReplayBatch, None, now)
+      )
+      oldReplayEvent = RealtimeEventV1
+        .fromSnapshot(oldReplaySnapshot)
+        .fold(
+          rejection =>
+            throw new IllegalStateException(
+              s"could not build expired trip replay fixture: $rejection"
+            ),
+          _.head
+        )
+      oldReplayOutcome <- db.realtime.processVehicleEvent(
+        oldReplaySnapshot,
+        RealtimeEventIdentity(
+          oldReplayEvent.eventId,
+          oldReplayEvent.logicalMeasurementId,
+          oldReplayEvent.logicalEvidenceFingerprint,
+          RealtimeBrokerPosition(
+            "toolycity.vehicle.observed.v1",
+            0,
+            102L,
+            Some(now)
+          )
+        )
+      )
+      _ = assertEquals(
+        oldReplayOutcome,
+        RealtimeProcessingOutcome.PermanentlyRejected
+      )
+      oldReplayDetails <- db.transaction(connection =>
+        queryLong(
+          connection,
+          "SELECT count(*) FROM toolycity.realtime_vehicle_observations WHERE feed_entity_id = 'expired-trip-replay'"
+        )
+      )
+      _ = assertEquals(oldReplayDetails, 0L)
+      _ <- assertNewTripAcceptedAfterMarkerExpiry(
+        db,
+        datasetId,
+        feedId,
+        namespace,
+        scheduledTrip,
+        routeId,
+        serviceDate,
+        position,
+        now,
+        scope
+      )
+    yield ()
 
   private def assertNewTripAcceptedAfterMarkerExpiry(
       db: Database,
@@ -3496,7 +3616,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                     feedId,
                     namespace,
                     Some(vehicle),
-                    Some(receivedAt),
+                    Some(snapshotTime),
                     None,
                     receivedAt,
                     Some(position),
@@ -4137,11 +4257,11 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
       )
       val now = instantNow()
       val today = LocalDate.now(ZoneOffset.UTC)
-      val oldServiceDate = today.minusDays(40)
+      val oldServiceDate = today.minusDays(7)
       val oldPeriod = right(
         EffectivePeriod.from(
-          oldServiceDate.minusDays(2),
-          oldServiceDate.plusDays(2)
+          today.minusDays(42),
+          today.minusDays(5)
         )
       )
       val futurePeriod = right(
@@ -4225,36 +4345,8 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         )
       )
       val serviceDate = right(ServiceDate.from(oldServiceDate))
-      val reference = resolvedReference(
-        namespace,
-        trip,
-        referencedVersion,
-        calendar,
-        serviceDate,
-        None
-      )
       val receivedAt = now.minusSeconds(36 * 60 * 60L)
       val scope = admittedScope(metadata, feedId, datasetId, namespace)
-      val matchedOldObservation = snapshot(
-        scope,
-        datasetId,
-        feedId,
-        namespace,
-        None,
-        Some(receivedAt),
-        None,
-        receivedAt,
-        None,
-        None,
-        Some(reference),
-        None,
-        None,
-        None,
-        None,
-        Some("retention-matched-old"),
-        None,
-        now
-      )
 
       for
         metrics <- IntegrationServices.runtimeMetrics
@@ -4430,9 +4522,16 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
             )
             _ = assertEquals(race._2.scheduleVersionsDeleted, 0)
             _ = assert(race._2.workRemains)
-            _ <- RealtimePersistenceTestSupport.processVehicleSnapshot(
-              db,
-              matchedOldObservation
+            _ <- insertBackdatedMatchedTripObservation(
+              fixture,
+              providerId,
+              datasetId,
+              feedId,
+              referencedVersionId,
+              trip.id,
+              oldServiceDate,
+              receivedAt,
+              now
             )
             result <- db.retention.cleanup(RetentionPolicy(), now)
             _ = assertEquals(result.scheduleVersionsDeleted, 1)
@@ -4684,6 +4783,93 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         statement.setLong(7, occurrenceStartSeconds)
         statement.executeUpdate()
         ()
+      }
+    }
+
+  private def insertBackdatedMatchedTripObservation(
+      fixture: IntegrationServices.Postgres,
+      providerId: ProviderId,
+      datasetId: DatasetId,
+      feedId: FeedId,
+      versionId: ScheduleVersionId,
+      tripId: TripId,
+      serviceDate: LocalDate,
+      receivedAt: Instant,
+      snapshotReceivedAt: Instant
+  ): IO[Unit] =
+    IO.blocking {
+      val admin = fixture.database.target.dataSource(fixture.admin)
+      Using.resource(admin.getConnection()) { connection =>
+        val partition = connection.prepareStatement(
+          "SELECT toolycity.ensure_realtime_vehicle_observation_partition(?)"
+        )
+        val scope = connection.prepareStatement(
+          """SELECT scope_id
+            |FROM toolycity.catalog_feed_identity_scope
+            |WHERE provider_id = ? AND feed_id = ?
+            |  AND namespace_kind = 'dataset' AND namespace_value = ?""".stripMargin
+        )
+        val instance = connection.prepareStatement(
+          """SELECT trip_instance_id
+            |FROM toolycity.realtime_trip_instances
+            |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?
+            |  AND trip_id = ? AND service_date = ?
+            |  AND occurrence_kind = 'scheduled'""".stripMargin
+        )
+        val observation = connection.prepareStatement(
+          """INSERT INTO toolycity.realtime_vehicle_observations
+            |(received_at, provider_id, dataset_id, feed_id, feed_scope_id,
+            | scope_namespace_kind, scope_namespace_value, capability,
+            | admission_purpose, snapshot_mode, snapshot_completeness,
+            | snapshot_received_at, feed_entity_id, source_identity_evidence,
+            | observed_at, freshness_relation, freshness_delta_microseconds,
+            | payload_kind, trip_namespace_kind, trip_namespace_value,
+            | source_trip_id, source_service_date, source_trip_relationship,
+            | trip_resolution, trip_instance_id)
+            |VALUES (?, ?, ?, ?, ?, 'dataset', ?, 'vehicle_positions',
+            | 'production', 'full', 'complete', ?, 'retention-matched-old',
+            | 'unknown', ?, 'at_or_before_receipt', 0, 'positionless',
+            | 'dataset', ?, ?, ?, 'scheduled', 'resolved', ?)""".stripMargin
+        )
+        try
+          partition.setObject(1, receivedAt.atOffset(ZoneOffset.UTC))
+          Using.resource(partition.executeQuery()) { rows =>
+            assert(rows.next() && rows.getBoolean(1))
+          }
+          scope.setString(1, providerId.value)
+          scope.setString(2, feedId.value)
+          scope.setString(3, datasetId.value)
+          val scopeId = Using.resource(scope.executeQuery()) { rows =>
+            assert(rows.next())
+            rows.getLong(1)
+          }
+          instance.setString(1, providerId.value)
+          instance.setString(2, datasetId.value)
+          instance.setString(3, versionId.value)
+          instance.setString(4, tripId.value)
+          instance.setObject(5, serviceDate)
+          val tripInstanceId = Using.resource(instance.executeQuery()) { rows =>
+            assert(rows.next())
+            rows.getLong(1)
+          }
+          observation.setObject(1, receivedAt.atOffset(ZoneOffset.UTC))
+          observation.setString(2, providerId.value)
+          observation.setString(3, datasetId.value)
+          observation.setString(4, feedId.value)
+          observation.setLong(5, scopeId)
+          observation.setString(6, datasetId.value)
+          observation.setObject(7, snapshotReceivedAt.atOffset(ZoneOffset.UTC))
+          observation.setObject(8, receivedAt.atOffset(ZoneOffset.UTC))
+          observation.setString(9, datasetId.value)
+          observation.setString(10, tripId.value)
+          observation.setObject(11, serviceDate)
+          observation.setLong(12, tripInstanceId)
+          assertEquals(observation.executeUpdate(), 1)
+        finally
+          observation.close()
+          instance.close()
+          scope.close()
+          partition.close()
       }
     }
 
