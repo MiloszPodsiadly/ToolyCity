@@ -585,69 +585,83 @@ final class RealtimePipelinePerformanceProfileSuite
     val unmatchedStart = Vector(2, 2)
     val unmatchedDeleted = Vector(2, 2)
 
-    assert(!gate(
-      Some(5.millis),
-      Vector(active),
-      details,
-      finalized,
-      unmatchedDeleted,
-      unmatchedStart,
-      2
-    ))
-    assert(!gate(
-      Some(35.millis),
-      Vector(active),
-      details,
-      finalized,
-      unmatchedDeleted,
-      unmatchedStart,
-      2
-    ))
-    assert(!gate(
-      Some(20.millis),
-      Vector(active),
-      details,
-      finalized,
-      Vector(0, 0),
-      unmatchedStart,
-      2
-    ))
-    assert(!gate(
-      Some(20.millis),
-      Vector(active),
-      details,
-      finalized,
-      Vector(2, 0),
-      unmatchedStart,
-      2
-    ))
-    assert(!gate(
-      Some(20.millis),
-      Vector(active),
-      Vector(1, 0),
-      finalized,
-      unmatchedDeleted,
-      unmatchedStart,
-      2
-    ))
-    assert(!gate(
-      Some(20.millis),
-      Vector(active),
-      details,
-      Vector(1, 0),
-      unmatchedDeleted,
-      unmatchedStart,
-      2
-    ))
-    assert(gate(
-      Some(20.millis),
-      Vector(active),
-      details,
-      finalized,
-      unmatchedDeleted,
-      unmatchedStart,
-      2
-    ))
+    assert(
+      !gate(
+        Some(5.millis),
+        Vector(active),
+        details,
+        finalized,
+        unmatchedDeleted,
+        unmatchedStart,
+        2
+      )
+    )
+    assert(
+      !gate(
+        Some(35.millis),
+        Vector(active),
+        details,
+        finalized,
+        unmatchedDeleted,
+        unmatchedStart,
+        2
+      )
+    )
+    assert(
+      !gate(
+        Some(20.millis),
+        Vector(active),
+        details,
+        finalized,
+        Vector(0, 0),
+        unmatchedStart,
+        2
+      )
+    )
+    assert(
+      !gate(
+        Some(20.millis),
+        Vector(active),
+        details,
+        finalized,
+        Vector(2, 0),
+        unmatchedStart,
+        2
+      )
+    )
+    assert(
+      !gate(
+        Some(20.millis),
+        Vector(active),
+        Vector(1, 0),
+        finalized,
+        unmatchedDeleted,
+        unmatchedStart,
+        2
+      )
+    )
+    assert(
+      !gate(
+        Some(20.millis),
+        Vector(active),
+        details,
+        Vector(1, 0),
+        unmatchedDeleted,
+        unmatchedStart,
+        2
+      )
+    )
+    assert(
+      gate(
+        Some(20.millis),
+        Vector(active),
+        details,
+        finalized,
+        unmatchedDeleted,
+        unmatchedStart,
+        2
+      )
+    )
   }
 
   test("mixed retention progress fails when measured traffic ends first") {

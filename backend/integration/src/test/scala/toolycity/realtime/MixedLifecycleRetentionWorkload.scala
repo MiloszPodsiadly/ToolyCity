@@ -79,7 +79,9 @@ private[realtime] object MixedLifecycleRetentionWorkload:
           DueTripsPerRegion.toLong
         ) &&
         fixture.regionDueLifecycleCountsAtStart.size == RegionCount &&
-        fixture.regionDueLifecycleCountsAtStart.forall(_ == DueTripsPerRegion) &&
+        fixture.regionDueLifecycleCountsAtStart.forall(
+          _ == DueTripsPerRegion
+        ) &&
         fixture.regionDueDetailRowsAtStart.size == RegionCount &&
         fixture.regionDueDetailRowsAtStart.forall(_ > 0) &&
         fixture.regionDueFinalizedCountsAtStart.size == RegionCount &&
@@ -153,7 +155,8 @@ private[realtime] object MixedLifecycleRetentionWorkload:
         regionDueLifecycleRemaining = regionDueLifecycleRemaining,
         regionDueDetailsRemaining = regionDueDetailsRemaining,
         unmatchedObservationsRemaining = unmatchedObservationsRemaining,
-        regionUnmatchedObservationsRemaining = regionUnmatchedObservationsRemaining,
+        regionUnmatchedObservationsRemaining =
+          regionUnmatchedObservationsRemaining,
         retentionLifecycleRemaining = retentionLifecycleRemaining,
         retentionSummaryRemaining = retentionSummaryRemaining,
         protectedCurrentTripDetails = protectedCurrentTripDetails,
@@ -165,9 +168,11 @@ private[realtime] object MixedLifecycleRetentionWorkload:
         protectedReplaySummaryCount = protectedReplaySummaryCount,
         regionDueSummaryCounts = regionDueSummaryCounts,
         dueDetailsDeletedDuringTraffic = fixture.dueDetailsDeletedDuringTraffic,
-        dueLifecyclesFinalizedDuringTraffic = fixture.dueLifecyclesFinalizedDuringTraffic,
+        dueLifecyclesFinalizedDuringTraffic =
+          fixture.dueLifecyclesFinalizedDuringTraffic,
         unmatchedDeletedDuringTraffic = fixture.unmatchedDeletedDuringTraffic,
-        regionDueDetailsDeletedDuringTraffic = fixture.regionDueDetailsDeletedDuringTraffic
+        regionDueDetailsDeletedDuringTraffic =
+          fixture.regionDueDetailsDeletedDuringTraffic
       )
 
   private final case class TripFixture(
@@ -269,8 +274,12 @@ private[realtime] object MixedLifecycleRetentionWorkload:
             " region_lifecycles=" +
             initial.regionDueLifecycleRemaining.mkString(",") +
             " region_active=" + initial.regionDueActiveCounts.mkString(",") +
-            " region_details=" + initial.regionDueDetailsRemaining.mkString(",") +
-            " region_finalized=" + initial.regionDueFinalizedCounts.mkString(",") +
+            " region_details=" + initial.regionDueDetailsRemaining.mkString(
+              ","
+            ) +
+            " region_finalized=" + initial.regionDueFinalizedCounts.mkString(
+              ","
+            ) +
             " summaries=" + initial.dueSummaryCount +
             " unmatched=" + initial.unmatchedObservationsRemaining +
             "/0 before the measured window"
@@ -281,9 +290,12 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       dueLifecycleCount = DueTripCount,
       retentionLifecycleCount = RetentionLifecycleCount,
       dueDetailRows = expectedDetailRows,
-      regionDueLifecycleCountsAtStart = initial.regionDueActiveCounts.map(_.toInt),
-      regionDueDetailRowsAtStart = initial.regionDueDetailsRemaining.map(_.toInt),
-      regionDueFinalizedCountsAtStart = initial.regionDueFinalizedCounts.map(_.toInt),
+      regionDueLifecycleCountsAtStart =
+        initial.regionDueActiveCounts.map(_.toInt),
+      regionDueDetailRowsAtStart =
+        initial.regionDueDetailsRemaining.map(_.toInt),
+      regionDueFinalizedCountsAtStart =
+        initial.regionDueFinalizedCounts.map(_.toInt),
       unmatchedObservationCount = UnmatchedObservationCount
     )
 
@@ -300,76 +312,100 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       val activate =
         activateUnmatchedObservations(database, prepared.runId).flatMap {
           unmatchedAtWindowStart =>
-            readConcurrentProgress(database, prepared.runId).flatMap { baseline =>
-              val expectedRegionUnmatched = unmatchedAtWindowStart.map(_.toLong)
-              val baselineValid =
-                baseline.regionDueActiveCounts == prepared.regionDueLifecycleCountsAtStart.map(_.toLong) &&
-                  baseline.regionDueFinalized == prepared.regionDueFinalizedCountsAtStart.map(_.toLong) &&
-                  baseline.regionDueDetailsRemaining == prepared.regionDueDetailRowsAtStart.map(_.toLong) &&
-                  baseline.regionUnmatchedRemaining == expectedRegionUnmatched &&
-                  baseline.unmatchedRemaining == unmatchedAtWindowStart.sum.toLong
-              IO.raiseWhen(!baselineValid)(
-                new IllegalStateException(
-                  "mixed workload measured-window baseline changed before activation: " +
-                    "active=" + baseline.regionDueActiveCounts.mkString(",") +
-                    " finalized=" + baseline.regionDueFinalized.mkString(",") +
-                    " details=" + baseline.regionDueDetailsRemaining.mkString(",") +
-                    " unmatched=" + baseline.regionUnmatchedRemaining.mkString(",")
-                )
-              ) *>
-                Vector
-                  .tabulate(RegionCount)(index =>
-                    markDueLifecyclesTerminal(
-                      database,
-                      regionFixture(prepared.runId, index)
-                    )
+            readConcurrentProgress(database, prepared.runId).flatMap {
+              baseline =>
+                val expectedRegionUnmatched =
+                  unmatchedAtWindowStart.map(_.toLong)
+                val baselineValid =
+                  baseline.regionDueActiveCounts == prepared.regionDueLifecycleCountsAtStart
+                    .map(_.toLong) &&
+                    baseline.regionDueFinalized == prepared.regionDueFinalizedCountsAtStart
+                      .map(_.toLong) &&
+                    baseline.regionDueDetailsRemaining == prepared.regionDueDetailRowsAtStart
+                      .map(_.toLong) &&
+                    baseline.regionUnmatchedRemaining == expectedRegionUnmatched &&
+                    baseline.unmatchedRemaining == unmatchedAtWindowStart.sum.toLong
+                IO.raiseWhen(!baselineValid)(
+                  new IllegalStateException(
+                    "mixed workload measured-window baseline changed before activation: " +
+                      "active=" + baseline.regionDueActiveCounts.mkString(",") +
+                      " finalized=" + baseline.regionDueFinalized.mkString(
+                        ","
+                      ) +
+                      " details=" + baseline.regionDueDetailsRemaining.mkString(
+                        ","
+                      ) +
+                      " unmatched=" + baseline.regionUnmatchedRemaining
+                        .mkString(",")
                   )
-                  .sequence_ *>
-                awaitDueFinalization(database, prepared.runId) *>
-                makeDueLifecycleDetailsEligible(database, prepared.runId).flatMap {
-                  retentionCandidatePlan =>
-                    awaitConcurrentWorkerProgress(
-                      database,
-                      prepared.runId,
-                      prepared.dueDetailRows,
-                      trafficEnded
-                    ).map { progress =>
-                      val unmatchedAtStart = unmatchedAtWindowStart.sum
-                      val regionDetailsDeleted = baseline.regionDueDetailsRemaining
-                        .zip(progress.regionDueDetailsRemaining)
-                        .map { case (starting, remaining) =>
-                          (starting - remaining).toInt
-                        }
-                      val regionLifecyclesFinalized = baseline.regionDueFinalized
-                        .zip(progress.regionDueFinalized)
-                        .map { case (starting, finalized) =>
-                          (finalized - starting).toInt
-                        }
-                      Fixture(
-                        runId = prepared.runId,
-                        dueLifecycleCount = prepared.dueLifecycleCount,
-                        retentionLifecycleCount = prepared.retentionLifecycleCount,
-                        dueDetailRows = prepared.dueDetailRows,
-                        regionDueLifecycleCountsAtStart = baseline.regionDueActiveCounts.map(_.toInt),
-                        regionDueDetailRowsAtStart = baseline.regionDueDetailsRemaining.map(_.toInt),
-                        regionDueFinalizedCountsAtStart = baseline.regionDueFinalized.map(_.toInt),
-                        unmatchedObservationCount = unmatchedAtStart,
-                        regionUnmatchedObservationCountsAtStart = unmatchedAtWindowStart,
-                        dueDetailsDeletedDuringTraffic = regionDetailsDeleted.sum,
-                        dueLifecyclesFinalizedDuringTraffic = regionLifecyclesFinalized.sum,
-                        unmatchedDeletedDuringTraffic = unmatchedAtStart - progress.unmatchedRemaining.toInt,
-                        regionDueDetailsDeletedDuringTraffic = regionDetailsDeleted,
-                        regionDueLifecyclesFinalizedDuringTraffic = regionLifecyclesFinalized,
-                        regionUnmatchedDeletedDuringTraffic = unmatchedAtWindowStart.zip(progress.regionUnmatchedRemaining)
-                          .map { case (starting, remaining) =>
-                            starting - remaining.toInt
-                          },
-                        progressObservedAt = progress.observedAt,
-                        progressOverlappedPublisher = false,
-                        retentionCandidatePlan = retentionCandidatePlan
+                ) *>
+                  Vector
+                    .tabulate(RegionCount)(index =>
+                      markDueLifecyclesTerminal(
+                        database,
+                        regionFixture(prepared.runId, index)
                       )
+                    )
+                    .sequence_ *>
+                  awaitDueFinalization(database, prepared.runId) *>
+                  makeDueLifecycleDetailsEligible(database, prepared.runId)
+                    .flatMap { retentionCandidatePlan =>
+                      awaitConcurrentWorkerProgress(
+                        database,
+                        prepared.runId,
+                        prepared.dueDetailRows,
+                        trafficEnded
+                      ).map { progress =>
+                        val unmatchedAtStart = unmatchedAtWindowStart.sum
+                        val regionDetailsDeleted =
+                          baseline.regionDueDetailsRemaining
+                            .zip(progress.regionDueDetailsRemaining)
+                            .map { case (starting, remaining) =>
+                              (starting - remaining).toInt
+                            }
+                        val regionLifecyclesFinalized =
+                          baseline.regionDueFinalized
+                            .zip(progress.regionDueFinalized)
+                            .map { case (starting, finalized) =>
+                              (finalized - starting).toInt
+                            }
+                        Fixture(
+                          runId = prepared.runId,
+                          dueLifecycleCount = prepared.dueLifecycleCount,
+                          retentionLifecycleCount =
+                            prepared.retentionLifecycleCount,
+                          dueDetailRows = prepared.dueDetailRows,
+                          regionDueLifecycleCountsAtStart =
+                            baseline.regionDueActiveCounts.map(_.toInt),
+                          regionDueDetailRowsAtStart =
+                            baseline.regionDueDetailsRemaining.map(_.toInt),
+                          regionDueFinalizedCountsAtStart =
+                            baseline.regionDueFinalized.map(_.toInt),
+                          unmatchedObservationCount = unmatchedAtStart,
+                          regionUnmatchedObservationCountsAtStart =
+                            unmatchedAtWindowStart,
+                          dueDetailsDeletedDuringTraffic =
+                            regionDetailsDeleted.sum,
+                          dueLifecyclesFinalizedDuringTraffic =
+                            regionLifecyclesFinalized.sum,
+                          unmatchedDeletedDuringTraffic =
+                            unmatchedAtStart - progress.unmatchedRemaining.toInt,
+                          regionDueDetailsDeletedDuringTraffic =
+                            regionDetailsDeleted,
+                          regionDueLifecyclesFinalizedDuringTraffic =
+                            regionLifecyclesFinalized,
+                          regionUnmatchedDeletedDuringTraffic =
+                            unmatchedAtWindowStart
+                              .zip(progress.regionUnmatchedRemaining)
+                              .map { case (starting, remaining) =>
+                                starting - remaining.toInt
+                              },
+                          progressObservedAt = progress.observedAt,
+                          progressOverlappedPublisher = false,
+                          retentionCandidatePlan = retentionCandidatePlan
+                        )
+                      }
                     }
-                }
             }
         }
 
@@ -382,7 +418,8 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       database: Database,
       runId: String
   ): IO[Vector[Int]] =
-    val regions = Vector.tabulate(RegionCount)(index => regionFixture(runId, index))
+    val regions =
+      Vector.tabulate(RegionCount)(index => regionFixture(runId, index))
     val expectedPerRegion = UnmatchedObservationCount / RegionCount
     val receivedAt = Instant
       .now()
@@ -523,87 +560,88 @@ private[realtime] object MixedLifecycleRetentionWorkload:
   ): IO[Unit] =
     if observations.isEmpty then IO.unit
     else {
-    val source = right(
-      RealtimeSourceContext.from(
-        region.datasetId,
-        region.namespace,
-        region.vehicleFeedId
-      )
-    )
-    val records = observations.map { case (suffix, reference, vehicle, overrideAt) =>
-      val receivedAt = overrideAt.getOrElse(nextReceivedAt())
-      val observationMetadata = right(
-        ObservationMetadata.from(
-          source,
-          ObservationIdentityEvidence.NoStableId,
-          Some(receivedAt),
-          None,
-          None,
-          receivedAt
+      val source = right(
+        RealtimeSourceContext.from(
+          region.datasetId,
+          region.namespace,
+          region.vehicleFeedId
         )
       )
-      val observation = right(
-        PositionedVehicleObservation.from(
-          observationMetadata,
-          region.position,
-          PositionEvidence.Estimated,
-          Some(vehicle),
-          Some(reference),
-          None,
-          None,
-          None,
-          None,
-          None,
-          None,
-          None,
-          None
-        )
-      )
-      val entity = right(
-        FeedEntityId.from(region.vehicleFeedId, "mixed-" + suffix)
-      )
-      right(
-        FeedRecord.from(
-          Some(right(FeedEntityKey.from(region.scope, entity))),
-          observation
-        )
-      )
-    }
-    val batch = right(
-      FeedSnapshotResult.records(
-        SnapshotUpdateMode.Full,
-        SnapshotCompleteness.Complete,
-        records
-      )
-    )
-    val snapshot = right(
-      FeedSnapshot.vehiclePositions(
-        region.scope,
-        batch,
-        None,
-        observations.map(_._4.getOrElse(Instant.now())).max
-      )
-    )
-    RealtimePersistenceTestSupport
-      .processVehicleSnapshot(database, snapshot, Some(Instant.now()))
-      .flatMap { result =>
-        if result.storedObservations == observations.size then IO.unit
-        else
-          IO.raiseError(
-            new IllegalStateException(
-              "mixed workload observations were not durably stored: " +
-                result.storedObservations + "/" + observations.size
+      val records = observations.map {
+        case (suffix, reference, vehicle, overrideAt) =>
+          val receivedAt = overrideAt.getOrElse(nextReceivedAt())
+          val observationMetadata = right(
+            ObservationMetadata.from(
+              source,
+              ObservationIdentityEvidence.NoStableId,
+              Some(receivedAt),
+              None,
+              None,
+              receivedAt
+            )
+          )
+          val observation = right(
+            PositionedVehicleObservation.from(
+              observationMetadata,
+              region.position,
+              PositionEvidence.Estimated,
+              Some(vehicle),
+              Some(reference),
+              None,
+              None,
+              None,
+              None,
+              None,
+              None,
+              None,
+              None
+            )
+          )
+          val entity = right(
+            FeedEntityId.from(region.vehicleFeedId, "mixed-" + suffix)
+          )
+          right(
+            FeedRecord.from(
+              Some(right(FeedEntityKey.from(region.scope, entity))),
+              observation
             )
           )
       }
-      .handleErrorWith(error =>
-        IO.raiseError(
-          new IllegalStateException(
-            "mixed workload observations failed for region " + region.index,
-            error
-          )
+      val batch = right(
+        FeedSnapshotResult.records(
+          SnapshotUpdateMode.Full,
+          SnapshotCompleteness.Complete,
+          records
         )
       )
+      val snapshot = right(
+        FeedSnapshot.vehiclePositions(
+          region.scope,
+          batch,
+          None,
+          observations.map(_._4.getOrElse(Instant.now())).max
+        )
+      )
+      RealtimePersistenceTestSupport
+        .processVehicleSnapshot(database, snapshot, Some(Instant.now()))
+        .flatMap { result =>
+          if result.storedObservations == observations.size then IO.unit
+          else
+            IO.raiseError(
+              new IllegalStateException(
+                "mixed workload observations were not durably stored: " +
+                  result.storedObservations + "/" + observations.size
+              )
+            )
+        }
+        .handleErrorWith(error =>
+          IO.raiseError(
+            new IllegalStateException(
+              "mixed workload observations failed for region " + region.index,
+              error
+            )
+          )
+        )
     }
 
   private def nextReceivedAt(): Instant =

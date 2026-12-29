@@ -1006,9 +1006,12 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                               )
                               _ = assertEquals(
                                 beforeStale,
-                                (1L, 1L, 0L, 8L, 1L)
+                                (1L, 1L, 0L, 12L, 1L)
                               )
-                              _ = assertEquals(afterStale, (0L, 0L, 0L, 8L, 0L))
+                              _ = assertEquals(
+                                afterStale,
+                                (0L, 0L, 0L, 12L, 0L)
+                              )
                             yield ()
                           }
                         coordinated.guarantee(

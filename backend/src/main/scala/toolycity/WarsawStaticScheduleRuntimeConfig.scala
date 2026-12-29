@@ -79,4 +79,6 @@ object WarsawStaticScheduleRuntimeConfig:
     ).mapN { (enabled, termsAccepted, contractVerified, intervalHours) =>
       create(enabled, termsAccepted, contractVerified, intervalHours.hours)
     }.load[IO]
-      .flatMap(result => IO.fromEither(result.leftMap(new IllegalArgumentException(_))))
+      .flatMap(result =>
+        IO.fromEither(result.leftMap(new IllegalArgumentException(_)))
+      )

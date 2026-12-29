@@ -21,16 +21,25 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
       namespace: SourceNamespace
   )
 
+  private final case class IndependentProviderScope(
+      metadata: ProviderMetadata,
+      datasetId: DatasetId,
+      namespace: SourceNamespace,
+      vehicleFeed: FeedId
+  )
+
   private def domain[A](value: Either[DomainError, A]): A =
     value.fold(
       error => throw new IllegalArgumentException(error.toString),
       identity
     )
 
-  private def secondaryScope: SecondaryScope =
+  private def secondaryScope(
+      datasetValue: String = "publisher-dataset-secondary"
+  ): SecondaryScope =
     val base = RealtimePublisherFixtures.metadata
     val datasetId = domain(
-      DatasetId.from(base.providerId, "publisher-dataset-secondary")
+      DatasetId.from(base.providerId, datasetValue)
     )
     val namespace = SourceNamespace.forDataset(datasetId)
     val dataset = domain(
@@ -42,9 +51,11 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
         Set.empty
       )
     )
-    val existingVehicleFeed = base.feeds.find(
-      _.id == RealtimePublisherFixtures.vehicleFeed
-    ).getOrElse(throw new IllegalStateException("vehicle feed is missing"))
+    val existingVehicleFeed = base.feeds
+      .find(
+        _.id == RealtimePublisherFixtures.vehicleFeed
+      )
+      .getOrElse(throw new IllegalStateException("vehicle feed is missing"))
     val scope = domain(
       FeedIdentityScope.from(
         namespace,
@@ -78,6 +89,56 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
     )
     SecondaryScope(metadata, datasetId, namespace)
 
+  private def independentProviderScope: IndependentProviderScope =
+    val base = RealtimePublisherFixtures.metadata
+    val providerId = domain(ProviderId.from("publisher-fixture-secondary"))
+    val datasetId = domain(DatasetId.from(providerId, "publisher-dataset"))
+    val namespace = SourceNamespace.forDataset(datasetId)
+    val dataset = domain(
+      DatasetDescriptor.from(
+        datasetId,
+        Some("Independent vehicle identity provider"),
+        SourceFormat.GtfsSchedule,
+        None,
+        Set.empty
+      )
+    )
+    val scope = domain(
+      FeedIdentityScope.from(
+        namespace,
+        Set(datasetId),
+        Set(SourceReferenceRole.Vehicle)
+      )
+    )
+    val feeds = base.feeds.map { feed =>
+      domain(
+        FeedDescriptor.from(
+          domain(FeedId.from(providerId, feed.id.value)),
+          feed.kind,
+          feed.format,
+          Vector(scope),
+          feed.capabilities,
+          feed.updateSemantics
+        )
+      )
+    }
+    val metadata = domain(
+      ProviderMetadata.from(
+        providerId,
+        Some("Independent vehicle identity provider"),
+        base.coverage,
+        Vector(dataset),
+        feeds,
+        base.certification,
+        base.operationalState
+      )
+    )
+    val vehicleFeed = feeds
+      .find(_.kind == FeedKind.VehiclePositions)
+      .map(_.id)
+      .getOrElse(throw new IllegalStateException("vehicle feed is missing"))
+    IndependentProviderScope(metadata, datasetId, namespace, vehicleFeed)
+
   private def snapshot(
       datasetId: DatasetId,
       namespace: SourceNamespace,
@@ -85,10 +146,11 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
       entityValue: String,
       observedAt: Instant,
       receivedAt: Instant,
-      providerMetadata: ProviderMetadata = RealtimePublisherFixtures.metadata
+      providerMetadata: ProviderMetadata = RealtimePublisherFixtures.metadata,
+      vehicleFeed: FeedId = RealtimePublisherFixtures.vehicleFeed
   ): FeedSnapshot[VehicleObservation] =
     val authorized = providerMetadata.admitSourceScope(
-      RealtimePublisherFixtures.vehicleFeed,
+      vehicleFeed,
       datasetId,
       namespace,
       TransitCapability.VehiclePositions,
@@ -99,7 +161,7 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
       RealtimeSourceContext.from(
         datasetId,
         namespace,
-        RealtimePublisherFixtures.vehicleFeed
+        vehicleFeed
       )
     )
     val observationMetadata = domain(
@@ -112,10 +174,13 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
         receivedAt
       )
     )
-    val position = GeoPosition.from(52.25, 21.01).toEither.fold(
-      errors => throw new IllegalArgumentException(errors.head.message),
-      identity
-    )
+    val position = GeoPosition
+      .from(52.25, 21.01)
+      .toEither
+      .fold(
+        errors => throw new IllegalArgumentException(errors.head.message),
+        identity
+      )
     val vehicleId = domain(VehicleId.from(namespace, vehicleValue))
     val observation = domain(
       PositionedVehicleObservation.from(
@@ -165,11 +230,15 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
       offset: Long
   ): IO[RealtimeProcessingOutcome] =
     val event =
-      RealtimeEventV1.fromSnapshot(value).toOption.flatMap(_.headOption)
+      RealtimeEventV1
+        .fromSnapshot(value)
+        .toOption
+        .flatMap(_.headOption)
         .getOrElse(
           throw new IllegalArgumentException("event fixture is invalid")
         )
-    val appendedAt = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val appendedAt =
+      Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
     database.realtime.processVehicleEvent(
       value,
       RealtimeEventIdentity(
@@ -185,7 +254,9 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
       )
     )
 
-  private def deniedByIdentityCapacity[A](result: Either[Throwable, A]): Boolean =
+  private def deniedByIdentityCapacity[A](
+      result: Either[Throwable, A]
+  ): Boolean =
     result.swap.toOption.exists {
       case rejected: RealtimePersistenceRejected =>
         rejected.kind == RealtimePersistenceRejectionKind.VehicleIdentityCapacityExceeded
@@ -204,6 +275,53 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
         }
       }
     }
+
+  private def prepareCapacityRows(
+      fixture: IntegrationServices.Postgres,
+      independentProvider: ProviderId,
+      secondaryNamespace: DatasetId
+  ): IO[Unit] =
+    adminStatements(
+      fixture,
+      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
+            |  (capacity_scope, provider_id, retained_identities)
+            |VALUES ('provider', 'publisher-fixture', 0)
+            |ON CONFLICT ON CONSTRAINT
+            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
+      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
+            |  (capacity_scope, provider_id, retained_identities)
+            |VALUES ('provider', 'publisher-fixture-secondary', 0)
+            |ON CONFLICT ON CONSTRAINT
+            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
+      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
+            |  (capacity_scope, provider_id, namespace_kind, namespace_value,
+            |   retained_identities)
+            |VALUES ('namespace', 'publisher-fixture', 'dataset',
+            |        'publisher-dataset', 0)
+            |ON CONFLICT ON CONSTRAINT
+            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
+      s"""INSERT INTO toolycity.realtime_vehicle_identity_capacity
+            |  (capacity_scope, provider_id, namespace_kind, namespace_value,
+            |   retained_identities)
+            |VALUES ('namespace', 'publisher-fixture', 'dataset',
+            |        '${secondaryNamespace.value}', 0)
+            |ON CONFLICT ON CONSTRAINT
+            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
+      s"""INSERT INTO toolycity.realtime_vehicle_identity_capacity
+            |  (capacity_scope, provider_id, namespace_kind, namespace_value,
+            |   retained_identities)
+            |VALUES ('namespace', '${independentProvider.value}', 'dataset',
+            |        'publisher-dataset', 0)
+            |ON CONFLICT ON CONSTRAINT
+            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
+      """UPDATE toolycity.realtime_vehicle_identity_capacity
+            |SET capacity_limit = 10""".stripMargin,
+      """UPDATE toolycity.realtime_vehicle_identity_capacity
+            |SET capacity_limit = 1
+            |WHERE capacity_scope = 'namespace'
+            |  AND provider_id = 'publisher-fixture'
+            |  AND namespace_value = 'publisher-dataset'""".stripMargin
+    )
 
   private def scalar(connection: Connection, sql: String): Long =
     Using.resource(connection.prepareStatement(sql)) { statement =>
@@ -248,6 +366,55 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
             |    AND namespace_kind = 'dataset'
             |    AND namespace_value = 'publisher-dataset-secondary'
             |), 0)""".stripMargin
+        )
+      )
+    }
+
+  private def hierarchyCounts(
+      database: Database
+  ): IO[(Long, Long, Long, Long, Long, Long)] =
+    database.transaction { connection =>
+      (
+        scalar(
+          connection,
+          "SELECT retained_identities FROM toolycity.realtime_vehicle_identity_capacity " +
+            "WHERE capacity_scope = 'global'"
+        ),
+        scalar(
+          connection,
+          "SELECT retained_identities FROM toolycity.realtime_vehicle_identity_capacity " +
+            "WHERE capacity_scope = 'provider' " +
+            "AND provider_id = 'publisher-fixture'"
+        ),
+        scalar(
+          connection,
+          "SELECT retained_identities FROM toolycity.realtime_vehicle_identity_capacity " +
+            "WHERE capacity_scope = 'namespace' " +
+            "AND provider_id = 'publisher-fixture' " +
+            "AND namespace_kind = 'dataset' " +
+            "AND namespace_value = 'publisher-dataset'"
+        ),
+        scalar(
+          connection,
+          "SELECT retained_identities FROM toolycity.realtime_vehicle_identity_capacity " +
+            "WHERE capacity_scope = 'namespace' " +
+            "AND provider_id = 'publisher-fixture' " +
+            "AND namespace_kind = 'dataset' " +
+            "AND namespace_value = 'publisher-dataset-secondary'"
+        ),
+        scalar(
+          connection,
+          "SELECT retained_identities FROM toolycity.realtime_vehicle_identity_capacity " +
+            "WHERE capacity_scope = 'provider' " +
+            "AND provider_id = 'publisher-fixture-secondary'"
+        ),
+        scalar(
+          connection,
+          "SELECT retained_identities FROM toolycity.realtime_vehicle_identity_capacity " +
+            "WHERE capacity_scope = 'namespace' " +
+            "AND provider_id = 'publisher-fixture-secondary' " +
+            "AND namespace_kind = 'dataset' " +
+            "AND namespace_value = 'publisher-dataset'"
         )
       )
     }
@@ -480,7 +647,7 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
     }
 
   test("identity limits preserve state across repeated expiry and restart") {
-    val other = secondaryScope
+    val other = secondaryScope()
     val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
     val firstObservedAt = now.minusSeconds(600L)
     val secondObservedAt = now.minusSeconds(500L)
@@ -510,6 +677,237 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
     }
   }
 
+  test(
+    "identity capacity hierarchy isolates namespaces and providers while known ids continue at hard limits"
+  ) {
+    val otherNamespace = secondaryScope()
+    val otherProvider = independentProviderScope
+    val unauthorizedScope = secondaryScope("publisher-unregistered")
+    val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+
+    IntegrationServices.postgres.use { fixture =>
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        result <- Database.resource(fixture.database).use { database =>
+          for
+            _ <- database.catalog.registerProviderMetadata(
+              otherNamespace.metadata
+            )
+            _ <- database.catalog.registerProviderMetadata(
+              otherProvider.metadata
+            )
+            _ <- prepareCapacityRows(
+              fixture,
+              otherProvider.metadata.providerId,
+              otherNamespace.datasetId
+            )
+            mainFirst <- process(
+              database,
+              snapshot(
+                RealtimePublisherFixtures.datasetId,
+                RealtimePublisherFixtures.namespace,
+                "shared-provider-side-id",
+                "main-scope-first",
+                now.minusSeconds(30L),
+                now
+              ),
+              0L
+            )
+            mainNamespaceFull <- process(
+              database,
+              snapshot(
+                RealtimePublisherFixtures.datasetId,
+                RealtimePublisherFixtures.namespace,
+                "main-scope-over-cap",
+                "main-scope-over-cap-event",
+                now.minusSeconds(29L),
+                now
+              ),
+              1L
+            ).attempt
+            secondNamespaceSameId <- process(
+              database,
+              snapshot(
+                otherNamespace.datasetId,
+                otherNamespace.namespace,
+                "shared-provider-side-id",
+                "secondary-scope-same-id",
+                now.minusSeconds(28L),
+                now,
+                otherNamespace.metadata
+              ),
+              2L
+            )
+            secondProviderSameId <- process(
+              database,
+              snapshot(
+                otherProvider.datasetId,
+                otherProvider.namespace,
+                "shared-provider-side-id",
+                "independent-provider-same-id",
+                now.minusSeconds(27L),
+                now,
+                otherProvider.metadata,
+                otherProvider.vehicleFeed
+              ),
+              3L
+            )
+            _ <- adminStatements(
+              fixture,
+              """UPDATE toolycity.realtime_vehicle_identity_capacity
+                    |SET capacity_limit = 2
+                    |WHERE capacity_scope = 'provider'
+                    |  AND provider_id = 'publisher-fixture'""".stripMargin
+            )
+            providerFull <- process(
+              database,
+              snapshot(
+                otherNamespace.datasetId,
+                otherNamespace.namespace,
+                "provider-over-cap",
+                "provider-over-cap-event",
+                now.minusSeconds(26L),
+                now,
+                otherNamespace.metadata
+              ),
+              4L
+            ).attempt
+            mainKnownAtProviderAndNamespaceCap <- process(
+              database,
+              snapshot(
+                RealtimePublisherFixtures.datasetId,
+                RealtimePublisherFixtures.namespace,
+                "shared-provider-side-id",
+                "main-scope-known-update",
+                now.minusSeconds(25L),
+                now,
+                otherNamespace.metadata
+              ),
+              5L
+            )
+            _ <- adminStatements(
+              fixture,
+              """UPDATE toolycity.realtime_vehicle_identity_capacity
+                    |SET capacity_limit = 3
+                    |WHERE capacity_scope = 'global'""".stripMargin
+            )
+            globalFull <- process(
+              database,
+              snapshot(
+                otherProvider.datasetId,
+                otherProvider.namespace,
+                "global-over-cap",
+                "global-over-cap-event",
+                now.minusSeconds(24L),
+                now,
+                otherProvider.metadata,
+                otherProvider.vehicleFeed
+              ),
+              6L
+            ).attempt
+            otherProviderKnownAtGlobalCap <- process(
+              database,
+              snapshot(
+                otherProvider.datasetId,
+                otherProvider.namespace,
+                "shared-provider-side-id",
+                "independent-provider-known-update",
+                now.minusSeconds(23L),
+                now,
+                otherProvider.metadata,
+                otherProvider.vehicleFeed
+              ),
+              7L
+            )
+            unauthorizedKnownId <- process(
+              database,
+              snapshot(
+                unauthorizedScope.datasetId,
+                unauthorizedScope.namespace,
+                "shared-provider-side-id",
+                "unregistered-scope-known-id",
+                now.minusSeconds(22L),
+                now,
+                unauthorizedScope.metadata
+              ),
+              8L
+            ).attempt
+            capacities <- hierarchyCounts(database)
+            stored <- database.transaction { connection =>
+              (
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_vehicle_observations"
+                ),
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_vehicle_identity " +
+                    "WHERE vehicle_id = 'shared-provider-side-id'"
+                ),
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_measurement_identity"
+                )
+              )
+            }
+          yield (
+            mainFirst,
+            mainNamespaceFull,
+            secondNamespaceSameId,
+            secondProviderSameId,
+            providerFull,
+            mainKnownAtProviderAndNamespaceCap,
+            globalFull,
+            otherProviderKnownAtGlobalCap,
+            unauthorizedKnownId,
+            capacities,
+            stored
+          )
+        }
+      yield
+        val (
+          mainFirst,
+          mainNamespaceFull,
+          secondNamespaceSameId,
+          secondProviderSameId,
+          providerFull,
+          mainKnownAtProviderAndNamespaceCap,
+          globalFull,
+          otherProviderKnownAtGlobalCap,
+          unauthorizedKnownId,
+          capacities,
+          stored
+        ) = result
+        assert(mainFirst.isInstanceOf[RealtimeProcessingOutcome.Applied])
+        assert(deniedByIdentityCapacity(mainNamespaceFull))
+        assert(
+          secondNamespaceSameId.isInstanceOf[RealtimeProcessingOutcome.Applied]
+        )
+        assert(
+          secondProviderSameId.isInstanceOf[RealtimeProcessingOutcome.Applied]
+        )
+        assert(deniedByIdentityCapacity(providerFull))
+        assert(
+          mainKnownAtProviderAndNamespaceCap
+            .isInstanceOf[RealtimeProcessingOutcome.Applied]
+        )
+        assert(deniedByIdentityCapacity(globalFull))
+        assert(
+          otherProviderKnownAtGlobalCap
+            .isInstanceOf[RealtimeProcessingOutcome.Applied]
+        )
+        assert(
+          unauthorizedKnownId.swap.toOption.exists {
+            case rejected: RealtimePersistenceRejected =>
+              rejected.kind == RealtimePersistenceRejectionKind.MissingAdmittedScope
+            case _ => false
+          }
+        )
+        assertEquals(capacities, (3L, 2L, 1L, 1L, 1L, 1L))
+        assertEquals(stored, (5L, 3L, 5L))
+    }
+  }
+
   test("concurrent identities cannot exceed small injected capacity limits") {
     IntegrationServices.postgres.use { fixture =>
       for
@@ -536,7 +934,9 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
               """UPDATE toolycity.realtime_vehicle_identity_capacity
                 |SET capacity_limit = 4""".stripMargin
             )
-            now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+            now = Instant
+              .now()
+              .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
             attempts <- (0 until 16).toVector.parTraverse { index =>
               val observedAt = now.minusSeconds(30L).plusMillis(index.toLong)
               process(
@@ -566,15 +966,145 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
       yield
         val (attempts, counts, stored) = result
         val accepted = attempts.count(_.isRight)
-        val denied = attempts.collect { case Left(error: RealtimePersistenceRejected) =>
-          error.kind
+        val denied = attempts.collect {
+          case Left(error: RealtimePersistenceRejected) =>
+            error.kind
         }
         assertEquals(accepted, 4)
         assertEquals(denied.size, 12)
-        assert(denied.forall(
-          _ == RealtimePersistenceRejectionKind.VehicleIdentityCapacityExceeded
-        ))
+        assert(
+          denied.forall(
+            _ == RealtimePersistenceRejectionKind.VehicleIdentityCapacityExceeded
+          )
+        )
         assertEquals(counts, (4L, 4L, 4L, 0L))
         assertEquals(stored, 4L)
+    }
+  }
+
+  test(
+    "concurrent replay of one new identity consumes exactly one capacity slot"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        result <- Database.resource(fixture.database).use { database =>
+          for
+            _ <- database.catalog.registerProviderMetadata(
+              RealtimePublisherFixtures.metadata
+            )
+            _ <- adminStatements(
+              fixture,
+              """INSERT INTO toolycity.realtime_vehicle_identity_capacity
+                    |  (capacity_scope, provider_id, retained_identities)
+                    |VALUES ('provider', 'publisher-fixture', 0)
+                    |ON CONFLICT ON CONSTRAINT
+                    |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
+              """INSERT INTO toolycity.realtime_vehicle_identity_capacity
+                    |  (capacity_scope, provider_id, namespace_kind, namespace_value,
+                    |   retained_identities)
+                    |VALUES ('namespace', 'publisher-fixture', 'dataset',
+                    |        'publisher-dataset', 0)
+                    |ON CONFLICT ON CONSTRAINT
+                    |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
+              """UPDATE toolycity.realtime_vehicle_identity_capacity
+                    |SET capacity_limit = 1""".stripMargin
+            )
+            now = Instant
+              .now()
+              .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+            duplicateSnapshot = snapshot(
+              RealtimePublisherFixtures.datasetId,
+              RealtimePublisherFixtures.namespace,
+              "concurrent-duplicate-vehicle",
+              "concurrent-duplicate-event",
+              now.minusSeconds(30L),
+              now
+            )
+            duplicates <- Vector
+              .fill(8)(())
+              .parTraverse(_ =>
+                process(database, duplicateSnapshot, 0L).attempt
+              )
+            afterDuplicates <- identityCounts(database)
+            duplicateRows <- database.transaction { connection =>
+              (
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_vehicle_observations"
+                ),
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_event_receipt"
+                ),
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_measurement_identity"
+                )
+              )
+            }
+            knownUpdate <- process(
+              database,
+              snapshot(
+                RealtimePublisherFixtures.datasetId,
+                RealtimePublisherFixtures.namespace,
+                "concurrent-duplicate-vehicle",
+                "concurrent-duplicate-known-update",
+                now.minusSeconds(29L),
+                now.plusSeconds(1L)
+              ),
+              1L
+            )
+            finalCapacity <- identityCounts(database)
+            finalRows <- database.transaction { connection =>
+              (
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_vehicle_observations"
+                ),
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_event_receipt"
+                ),
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_measurement_identity"
+                )
+              )
+            }
+          yield (
+            duplicates,
+            afterDuplicates,
+            duplicateRows,
+            knownUpdate,
+            finalCapacity,
+            finalRows
+          )
+        }
+      yield
+        val (
+          duplicates,
+          afterDuplicates,
+          duplicateRows,
+          knownUpdate,
+          finalCapacity,
+          finalRows
+        ) = result
+        assertEquals(
+          duplicates.count(
+            _.exists(_.isInstanceOf[RealtimeProcessingOutcome.Applied])
+          ),
+          1
+        )
+        assertEquals(
+          duplicates.count(_.exists(_ == RealtimeProcessingOutcome.Duplicate)),
+          7
+        )
+        assertEquals(duplicates.count(_.isLeft), 0)
+        assertEquals(afterDuplicates, (1L, 1L, 1L, 0L))
+        assertEquals(duplicateRows, (1L, 1L, 1L))
+        assert(knownUpdate.isInstanceOf[RealtimeProcessingOutcome.Applied])
+        assertEquals(finalCapacity, (1L, 1L, 1L, 0L))
+        assertEquals(finalRows, (2L, 2L, 2L))
     }
   }

@@ -34,6 +34,14 @@ final class WarsawStaticScheduleRuntimeConfigSuite extends FunSuite:
     assert(!contractOnly.authorized)
     assert(approved.authorized)
     assertEquals(approved.refreshInterval, 48.hours)
-    assert(WarsawStaticScheduleRuntimeConfig.create(true, true, true, 23.hours).isLeft)
-    assert(WarsawStaticScheduleRuntimeConfig.create(true, true, true, 169.hours).isLeft)
+    assert(
+      WarsawStaticScheduleRuntimeConfig
+        .create(true, true, true, 23.hours)
+        .isLeft
+    )
+    assert(
+      WarsawStaticScheduleRuntimeConfig
+        .create(true, true, true, 169.hours)
+        .isLeft
+    )
   }

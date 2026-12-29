@@ -291,7 +291,9 @@ object Main extends IOApp:
         pool,
         warsawStaticSchedule,
         metrics,
-        Slf4jLogger.getLoggerFromName[IO]("toolycity.provider.warsaw-static-schedule")
+        Slf4jLogger.getLoggerFromName[IO](
+          "toolycity.provider.warsaw-static-schedule"
+        )
       )
       _ <- warsawGpsRuntime(
         pool,

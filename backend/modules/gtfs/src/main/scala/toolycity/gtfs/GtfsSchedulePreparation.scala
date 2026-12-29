@@ -272,10 +272,10 @@ private[toolycity] object GtfsSchedulePreparation:
     ): Option[String] =
       (declared, archive) match
         case (Some(left), Some(right)) if left == right => Some(left)
-        case (Some(left), Some(right))                 => Some(s"$left\n$right")
-        case (value @ Some(_), None)                   => value
-        case (None, value @ Some(_))                   => value
-        case (None, None)                              => None
+        case (Some(left), Some(right)) => Some(s"$left\n$right")
+        case (value @ Some(_), None)   => value
+        case (None, value @ Some(_))   => value
+        case (None, None)              => None
 
     ScheduleSourceProvenance.from(
       source.flatMap(_.sourceUri),

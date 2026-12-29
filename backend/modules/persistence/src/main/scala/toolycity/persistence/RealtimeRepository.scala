@@ -584,7 +584,8 @@ final class RealtimeRepository private (
             )
       }.map {
         case Right(result) => result
-        case Left(denied) if denied.storageAdmissionFailure.exists(_.recoverable) =>
+        case Left(denied)
+            if denied.storageAdmissionFailure.exists(_.recoverable) =>
           VehicleStateExpiryResult(
             0,
             0L,
@@ -607,7 +608,9 @@ final class RealtimeRepository private (
         if recovery then admission.reserveRetentionRecovery(rows, bytes)
         else admission.reserve(java.util.UUID.randomUUID(), rows, bytes)
 
-      def handleAdmissionFailure(error: Throwable): IO[Either[ScheduleImportFailure, A]] =
+      def handleAdmissionFailure(
+          error: Throwable
+      ): IO[Either[ScheduleImportFailure, A]] =
         error match
           case denied: ScheduleImportFailure
               if denied.storageAdmissionFailure.exists(_.recoverable) =>
@@ -619,16 +622,16 @@ final class RealtimeRepository private (
           .use { reservation =>
             reservation.beforeWrite.attempt.flatMap {
               case Left(error) => IO.pure(Left(error))
-              case Right(_) =>
+              case Right(_)    =>
                 operationStarted.set(true) *>
                   operation(reservation, operationKind).map(Right(_))
             }
           }
           .attempt
           .flatMap {
-            case Right(Left(error)) => handleAdmissionFailure(error)
+            case Right(Left(error))  => handleAdmissionFailure(error)
             case Right(Right(value)) => IO.pure(Right(value))
-            case Left(error) =>
+            case Left(error)         =>
               operationStarted.get.flatMap {
                 case true  => IO.raiseError(error)
                 case false => handleAdmissionFailure(error)
@@ -640,7 +643,8 @@ final class RealtimeRepository private (
       case Left(denied)
           if denied.storageAdmissionFailure.contains(
             StorageAdmissionFailureKind.CapacityLimited
-          ) => run(recovery = true)
+          ) =>
+        run(recovery = true)
       case result => IO.pure(result)
     }
 
@@ -6650,8 +6654,7 @@ final class RealtimeRepository private (
       statement.setObject(8, receivedAt.atOffset(ZoneOffset.UTC))
     }(_.getInt(1)).nonEmpty
 
-    if inserted then
-      reserveVehicleIdentityCapacity(connection, id, kind, value)
+    if inserted then reserveVehicleIdentityCapacity(connection, id, kind, value)
     else
       execute(
         connection,
@@ -6698,7 +6701,12 @@ final class RealtimeRepository private (
       statement.setString(3, namespaceValue)
     }
     val capacityScopes = Vector(
-      ("global", Option.empty[String], Option.empty[String], Option.empty[String]),
+      (
+        "global",
+        Option.empty[String],
+        Option.empty[String],
+        Option.empty[String]
+      ),
       ("provider", Some(id.namespace.providerId.value), None, None),
       (
         "namespace",

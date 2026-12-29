@@ -7,10 +7,12 @@ import fs2.Stream
 import java.net.URI
 import java.nio.file.{Files, Path}
 import java.security.MessageDigest
-import java.time.{Instant, LocalDate}
+import java.time.{Instant, LocalDate, ZonedDateTime}
+import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.HexFormat
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Header, Headers, Method, Request, Response, Status, Uri}
 import org.http4s.client.Client
 import org.http4s.ember.client.EmberClientBuilder
@@ -31,6 +33,7 @@ enum WarsawStaticScheduleState:
     Starting,
     Fetching,
     Backoff,
+    Deferred,
     Unchanged,
     Imported,
     InvalidContent,
@@ -43,6 +46,7 @@ enum WarsawStaticScheduleState:
     case Starting             => "starting"
     case Fetching             => "fetching"
     case Backoff              => "backoff"
+    case Deferred             => "deferred"
     case Unchanged            => "unchanged"
     case Imported             => "imported"
     case InvalidContent       => "invalid_content"
@@ -70,14 +74,33 @@ private final class WarsawStaticScheduleFetchRejected(message: String)
 private final class WarsawStaticScheduleAuthorizationRejected
     extends RuntimeException("Warsaw static schedule source denied access")
 
-private final class WarsawStaticScheduleRetryable(cause: Throwable)
-    extends RuntimeException("Warsaw static schedule fetch failed temporarily", cause)
+private[toolycity] enum WarsawStaticScheduleRetryAfter:
+  case Delay(value: FiniteDuration)
+  case BeyondSchedulingHorizon
+
+private enum WarsawStaticScheduleRetryFence:
+  case Until(deadline: FiniteDuration)
+  case Indefinite
+
+private final class WarsawStaticScheduleRetryable(
+    cause: Throwable,
+    val retryAfter: Option[WarsawStaticScheduleRetryAfter] = None
+) extends RuntimeException(
+      "Warsaw static schedule fetch failed temporarily",
+      cause
+    )
 
 private final class WarsawStaticScheduleInvalidContent(cause: Throwable)
-    extends RuntimeException("Warsaw static schedule content was rejected", cause)
+    extends RuntimeException(
+      "Warsaw static schedule content was rejected",
+      cause
+    )
 
 private final class WarsawStaticScheduleActivationFailed(cause: Throwable)
-    extends RuntimeException("validated Warsaw schedule activation failed", cause)
+    extends RuntimeException(
+      "validated Warsaw schedule activation failed",
+      cause
+    )
 
 private enum WarsawStaticScheduleFetchResult:
   case NotModified(
@@ -104,10 +127,17 @@ final class WarsawStaticScheduleRefreshService private (
     validators: Ref[IO, Option[StaticValidators]],
     serial: Semaphore[IO],
     metrics: RuntimeMetrics,
-    logger: Logger[IO]
+    logger: Logger[IO],
+    retrySleep: FiniteDuration => IO[Unit] = IO.sleep,
+    wallClock: IO[Instant] = IO.realTimeInstant,
+    monotonicClock: IO[FiniteDuration] = IO.monotonic,
+    retryFence: AtomicReference[Option[WarsawStaticScheduleRetryFence]] =
+      new AtomicReference(None)
 ):
   import WarsawStaticScheduleRefreshService.{
-    FileReadChunkBytes
+    FileReadChunkBytes,
+    addDeadline,
+    durationNanos
   }
 
   def status: IO[WarsawStaticScheduleStatus] = statusRef.get
@@ -117,132 +147,239 @@ final class WarsawStaticScheduleRefreshService private (
   private[toolycity] def refreshNow: IO[Unit] =
     if !config.enabled || !config.authorized || imports == null || client == null
     then IO.unit
-    else serial.permit.use(_ => refreshWithRetry)
+    else
+      serial.permit.use { _ =>
+        retryFenceActive.flatMap {
+          case true  => setState(WarsawStaticScheduleState.Deferred)
+          case false => refreshWithRetry
+        }
+      }
 
   private def refreshWithRetry: IO[Unit] =
-    def attempt(attemptIndex: Int): IO[Unit] =
+    val retryBudgetNanos = retryDelays.foldLeft(BigInt(0))((total, delay) =>
+      total + durationNanos(delay)
+    )
+
+    def attempt(attemptIndex: Int, elapsedRetryNanos: BigInt): IO[Unit] =
       setState(WarsawStaticScheduleState.Fetching) *>
         fetchAndImport().handleErrorWith {
+          case error: WarsawStaticScheduleRetryable
+              if attemptIndex < retryDelays.size =>
+            val policyDelay = retryDelays(attemptIndex)
+            val retryDelay = error.retryAfter match
+              case Some(
+                    WarsawStaticScheduleRetryAfter.BeyondSchedulingHorizon
+                  ) =>
+                None
+              case Some(WarsawStaticScheduleRetryAfter.Delay(value)) =>
+                Some(if value > policyDelay then value else policyDelay)
+              case None => Some(policyDelay)
+            retryDelay match
+              case None        => deferRetry(None)
+              case Some(delay) =>
+                val delayNanos = durationNanos(delay)
+                val nextElapsed = elapsedRetryNanos + delayNanos
+                if delayNanos > BigInt(Long.MaxValue) then deferRetry(None)
+                else if nextElapsed > retryBudgetNanos then
+                  deferRetry(
+                    Some(FiniteDuration(delayNanos.toLong, NANOSECONDS))
+                  )
+                else
+                  val boundedDelay = FiniteDuration(
+                    delayNanos.toLong,
+                    NANOSECONDS
+                  )
+                  setState(WarsawStaticScheduleState.Backoff) *>
+                    retrySleep(boundedDelay) *>
+                    attempt(attemptIndex + 1, nextElapsed)
+          case error: WarsawStaticScheduleRetryable =>
+            error.retryAfter match
+              case None => recordFailure(error)
+              case Some(
+                    WarsawStaticScheduleRetryAfter.BeyondSchedulingHorizon
+                  ) =>
+                deferRetry(None)
+              case Some(WarsawStaticScheduleRetryAfter.Delay(value)) =>
+                val minimum = retryDelays.lastOption.getOrElse(Duration.Zero)
+                deferRetry(Some(if value > minimum then value else minimum))
           case error if isRetryable(error) && attemptIndex < retryDelays.size =>
-            setState(WarsawStaticScheduleState.Backoff) *>
-              IO.sleep(retryDelays(attemptIndex)) *>
-              attempt(attemptIndex + 1)
+            val delay = retryDelays(attemptIndex)
+            val delayNanos = durationNanos(delay)
+            val nextElapsed = elapsedRetryNanos + delayNanos
+            if delayNanos > BigInt(Long.MaxValue) then deferRetry(None)
+            else if nextElapsed > retryBudgetNanos then
+              deferRetry(Some(FiniteDuration(delayNanos.toLong, NANOSECONDS)))
+            else
+              setState(WarsawStaticScheduleState.Backoff) *>
+                retrySleep(FiniteDuration(delayNanos.toLong, NANOSECONDS)) *>
+                attempt(attemptIndex + 1, nextElapsed)
           case error => recordFailure(error)
         }
-    attempt(0)
+    attempt(0, BigInt(0))
+
+  private def retryFenceActive: IO[Boolean] =
+    monotonicClock.flatMap { now =>
+      IO.delay(Option(retryFence.get()).flatten).flatMap {
+        case Some(WarsawStaticScheduleRetryFence.Indefinite) => IO.pure(true)
+        case Some(WarsawStaticScheduleRetryFence.Until(deadline)) =>
+          if durationNanos(now) < durationNanos(deadline) then IO.pure(true)
+          else IO.delay(retryFence.set(None)).as(false)
+        case None => IO.pure(false)
+      }
+    }
+
+  private def deferRetry(delay: Option[FiniteDuration]): IO[Unit] =
+    monotonicClock.flatMap { now =>
+      val nextFence = delay match
+        case None        => Some(WarsawStaticScheduleRetryFence.Indefinite)
+        case Some(value) =>
+          addDeadline(now, value).fold[Option[WarsawStaticScheduleRetryFence]](
+            Some(WarsawStaticScheduleRetryFence.Indefinite)
+          )(deadline => Some(WarsawStaticScheduleRetryFence.Until(deadline)))
+      IO.delay(retryFence.set(nextFence)) *>
+        setState(WarsawStaticScheduleState.Deferred)
+    }
 
   private def fetchAndImport(forceUnconditional: Boolean = false): IO[Unit] =
-    validators.get.map(_.filter(_.nonEmpty)).flatMap { currentValidators =>
-      val conditionalHeaders = currentValidators
-        .filterNot(_ => forceUnconditional)
-        .toList
-        .flatMap { value =>
-          value.etag.toList.map(rawHeader("If-None-Match", _)) ++
-            value.lastModified.toList.map(rawHeader("If-Modified-Since", _))
-        }
-      val outgoing = Request[IO](Method.GET, endpoint)
-        .putHeaders(rawHeader("Accept", "application/zip") :: conditionalHeaders)
-      client.run(outgoing).use { response =>
-        val responseValidators = validatorsFrom(response)
-        response.status match
-          case Status.NotModified =>
-            imports
-              .activeVersion(
-                WarsawProviderCatalog.datasetId,
-                currentServiceDate
-              )
-              .map(activeVersionId =>
-                WarsawStaticScheduleFetchResult.NotModified(
-                  activeVersionId,
-                  responseValidators.orElse(currentValidators)
-                )
-              )
-          case Status.Ok =>
-            imports
-              .activeVersion(
-                WarsawProviderCatalog.datasetId,
-                currentServiceDate
-              )
-              .flatMap { activeBeforeFetch =>
-                activeBeforeFetch
-                  .traverse(activeArchiveFingerprint)
-                  .map(_.flatten)
-                  .flatMap { activeFingerprint =>
-                    validateContentLength(response) *>
-                      importDownloaded(
-                        response,
-                        activeBeforeFetch,
-                        activeFingerprint
-                      ).map { (versionId, wasAlreadyActive) =>
-                        WarsawStaticScheduleFetchResult.Downloaded(
-                          versionId,
-                          wasAlreadyActive,
-                          responseValidators.filter(_.nonEmpty)
-                        )
+    validators.get
+      .map(_.filter(_.nonEmpty))
+      .flatMap { currentValidators =>
+        val conditionalHeaders = currentValidators
+          .filterNot(_ => forceUnconditional)
+          .toList
+          .flatMap { value =>
+            value.etag.toList.map(rawHeader("If-None-Match", _)) ++
+              value.lastModified.toList.map(rawHeader("If-Modified-Since", _))
+          }
+        val outgoing = Request[IO](Method.GET, endpoint)
+          .putHeaders(
+            rawHeader("Accept", "application/zip") :: conditionalHeaders
+          )
+        client
+          .run(outgoing)
+          .use { response =>
+            val responseValidators = validatorsFrom(response)
+            response.status match
+              case Status.NotModified =>
+                imports
+                  .activeVersion(
+                    WarsawProviderCatalog.datasetId,
+                    currentServiceDate
+                  )
+                  .map(activeVersionId =>
+                    WarsawStaticScheduleFetchResult.NotModified(
+                      activeVersionId,
+                      responseValidators.orElse(currentValidators)
+                    )
+                  )
+              case Status.Ok =>
+                imports
+                  .activeVersion(
+                    WarsawProviderCatalog.datasetId,
+                    currentServiceDate
+                  )
+                  .flatMap { activeBeforeFetch =>
+                    activeBeforeFetch
+                      .traverse(activeArchiveFingerprint)
+                      .map(_.flatten)
+                      .flatMap { activeFingerprint =>
+                        validateContentLength(response) *>
+                          importDownloaded(
+                            response,
+                            activeBeforeFetch,
+                            activeFingerprint
+                          ).map { (versionId, wasAlreadyActive) =>
+                            WarsawStaticScheduleFetchResult.Downloaded(
+                              versionId,
+                              wasAlreadyActive,
+                              responseValidators.filter(_.nonEmpty)
+                            )
+                          }
                       }
                   }
-              }
-          case status if status.code == 401 || status.code == 403 =>
-            IO.raiseError(new WarsawStaticScheduleAuthorizationRejected)
-          case status if status.code == 429 || status.code >= 500 =>
-            IO.raiseError(
-              new WarsawStaticScheduleRetryable(
-                new IllegalStateException(s"HTTP ${status.code}")
-              )
-            )
-          case status =>
-            IO.raiseError(
-              new WarsawStaticScheduleFetchRejected(
-                s"Warsaw static schedule source returned HTTP ${status.code}"
-              )
-            )
-      }.handleErrorWith {
-        case error: WarsawStaticScheduleFetchRejected => IO.raiseError(error)
-        case error: WarsawStaticScheduleRetryable     => IO.raiseError(error)
-        case error: WarsawStaticScheduleArchiveTooLarge => IO.raiseError(error)
-        case error: WarsawStaticScheduleInvalidContent => IO.raiseError(error)
-        case error: WarsawStaticScheduleAuthorizationRejected => IO.raiseError(error)
-        case error: WarsawStaticScheduleActivationFailed => IO.raiseError(error)
-        case error: ScheduleImportFailure              => IO.raiseError(error)
-        case error                                    =>
-          error match
-            case _: IllegalArgumentException =>
-              IO.raiseError(new WarsawStaticScheduleInvalidContent(error))
-            case _ => IO.raiseError(new WarsawStaticScheduleRetryable(error))
+              case status if status.code == 401 || status.code == 403 =>
+                IO.raiseError(new WarsawStaticScheduleAuthorizationRejected)
+              case status if status.code == 429 || status.code >= 500 =>
+                wallClock.flatMap { receivedAt =>
+                  IO.raiseError(
+                    new WarsawStaticScheduleRetryable(
+                      new IllegalStateException(s"HTTP ${status.code}"),
+                      WarsawStaticScheduleRefreshService.parseRetryAfter(
+                        rawHeaderValue(response.headers, "Retry-After"),
+                        receivedAt
+                      )
+                    )
+                  )
+                }
+              case status =>
+                IO.raiseError(
+                  new WarsawStaticScheduleFetchRejected(
+                    s"Warsaw static schedule source returned HTTP ${status.code}"
+                  )
+                )
+          }
+          .handleErrorWith {
+            case error: WarsawStaticScheduleFetchRejected =>
+              IO.raiseError(error)
+            case error: WarsawStaticScheduleRetryable => IO.raiseError(error)
+            case error: WarsawStaticScheduleArchiveTooLarge =>
+              IO.raiseError(error)
+            case error: WarsawStaticScheduleInvalidContent =>
+              IO.raiseError(error)
+            case error: WarsawStaticScheduleAuthorizationRejected =>
+              IO.raiseError(error)
+            case error: WarsawStaticScheduleActivationFailed =>
+              IO.raiseError(error)
+            case error: ScheduleImportFailure => IO.raiseError(error)
+            case error                        =>
+              error match
+                case _: IllegalArgumentException =>
+                  IO.raiseError(new WarsawStaticScheduleInvalidContent(error))
+                case _ =>
+                  IO.raiseError(new WarsawStaticScheduleRetryable(error))
+          }
       }
-    }.flatMap {
-      case WarsawStaticScheduleFetchResult.NotModified(Some(versionId), next) =>
-        validators.set(next) *>
-          setState(
-            WarsawStaticScheduleState.Unchanged,
-            Some(versionId),
-            Some(Instant.now())
+      .flatMap {
+        case WarsawStaticScheduleFetchResult.NotModified(
+              Some(versionId),
+              next
+            ) =>
+          validators.set(next) *>
+            setState(
+              WarsawStaticScheduleState.Unchanged,
+              Some(versionId),
+              Some(Instant.now())
+            )
+        case WarsawStaticScheduleFetchResult.NotModified(None, _)
+            if !forceUnconditional =>
+          fetchAndImport(forceUnconditional = true)
+        case WarsawStaticScheduleFetchResult.NotModified(None, _) =>
+          IO.raiseError(
+            new WarsawStaticScheduleFetchRejected(
+              "source returned 304 without an active validated schedule"
+            )
           )
-      case WarsawStaticScheduleFetchResult.NotModified(None, _) if !forceUnconditional =>
-        fetchAndImport(forceUnconditional = true)
-      case WarsawStaticScheduleFetchResult.NotModified(None, _) =>
-        IO.raiseError(
-          new WarsawStaticScheduleFetchRejected(
-            "source returned 304 without an active validated schedule"
-          )
-        )
-      case WarsawStaticScheduleFetchResult.Downloaded(versionId, alreadyActive, next) =>
-        validators.set(next) *>
-          setState(
-            if alreadyActive then WarsawStaticScheduleState.Unchanged
-            else WarsawStaticScheduleState.Imported,
-            Some(versionId),
-            Some(Instant.now())
-          )
-    }
+        case WarsawStaticScheduleFetchResult.Downloaded(
+              versionId,
+              alreadyActive,
+              next
+            ) =>
+          validators.set(next) *>
+            setState(
+              if alreadyActive then WarsawStaticScheduleState.Unchanged
+              else WarsawStaticScheduleState.Imported,
+              Some(versionId),
+              Some(Instant.now())
+            )
+      }
 
   private def validateContentLength(response: Response[IO]): IO[Unit] =
     rawHeaderValue(response.headers, "Content-Length") match
-      case None => IO.unit
+      case None        => IO.unit
       case Some(value) =>
         value.toLongOption match
-          case Some(length)
-              if length >= 0L && length <= maxArchiveBytes => IO.unit
+          case Some(length) if length >= 0L && length <= maxArchiveBytes =>
+            IO.unit
           case _ => IO.raiseError(new WarsawStaticScheduleArchiveTooLarge)
 
   private def importDownloaded(
@@ -259,7 +396,8 @@ final class WarsawStaticScheduleRefreshService private (
       .use { path =>
         writeBounded(response, path).flatMap { archiveFingerprint =>
           val unchangedActive =
-            activeBeforeFetch.filter(_ => activeFingerprint.contains(archiveFingerprint))
+            activeBeforeFetch
+              .filter(_ => activeFingerprint.contains(archiveFingerprint))
           unchangedActive
             .traverse(_ =>
               imports.activeVersion(
@@ -283,7 +421,8 @@ final class WarsawStaticScheduleRefreshService private (
                       )
                     case Right(input) =>
                       val attemptId = UUID.randomUUID()
-                      val retrievedAt = Instant.now().truncatedTo(ChronoUnit.MICROS)
+                      val retrievedAt =
+                        Instant.now().truncatedTo(ChronoUnit.MICROS)
                       imports
                         .importSchedule(attemptId, input, retrievedAt)
                         .flatMap { versionId =>
@@ -302,7 +441,8 @@ final class WarsawStaticScheduleRefreshService private (
                               .flatMap {
                                 case Some(active) if active == versionId =>
                                   IO.pure(
-                                    versionId -> activeBeforeFetch.contains(versionId)
+                                    versionId -> activeBeforeFetch
+                                      .contains(versionId)
                                   )
                                 case _ =>
                                   IO.raiseError(
@@ -314,7 +454,7 @@ final class WarsawStaticScheduleRefreshService private (
                               }
                         }
                 }
-          }
+            }
         }
       }
 
@@ -340,7 +480,7 @@ final class WarsawStaticScheduleRefreshService private (
           .compile
           .drain
       }
-        .flatMap(_ => IO.delay(HexFormat.of().formatHex(digest.digest())))
+      .flatMap(_ => IO.delay(HexFormat.of().formatHex(digest.digest())))
 
   private def activeArchiveFingerprint(
       versionId: ScheduleVersionId
@@ -364,19 +504,21 @@ final class WarsawStaticScheduleRefreshService private (
 
   private def replayableFile(path: Path): IO[ReplayableZipInput[IO]] =
     IO.fromEither(
-      ReplayableZipInput.from[IO](() =>
-        Resource
-          .make(IO.blocking(Files.newInputStream(path)))(input =>
-            IO.blocking(input.close())
-          )
-          .map(input =>
-            fs2.io.readInputStream(
-              IO.pure(input),
-              chunkSize = FileReadChunkBytes,
-              closeAfterUse = false
+      ReplayableZipInput
+        .from[IO](() =>
+          Resource
+            .make(IO.blocking(Files.newInputStream(path)))(input =>
+              IO.blocking(input.close())
             )
-          )
-      ).leftMap(error => new IllegalArgumentException(error.toString))
+            .map(input =>
+              fs2.io.readInputStream(
+                IO.pure(input),
+                chunkSize = FileReadChunkBytes,
+                closeAfterUse = false
+              )
+            )
+        )
+        .leftMap(error => new IllegalArgumentException(error.toString))
     )
 
   private def recordFailure(error: Throwable): IO[Unit] =
@@ -460,15 +602,17 @@ final class WarsawStaticScheduleRefreshService private (
       IO.sleep(config.refreshInterval) *> IO.defer(scheduleLoop)
 
   private def currentServiceDate: LocalDate =
-    LocalDate.now(WarsawProviderCatalog.dataset.timeZone.getOrElse(
-      java.time.ZoneId.of("Europe/Warsaw")
-    ))
+    LocalDate.now(
+      WarsawProviderCatalog.dataset.timeZone.getOrElse(
+        java.time.ZoneId.of("Europe/Warsaw")
+      )
+    )
 
   private def isRetryable(error: Throwable): Boolean = error match
-    case _: WarsawStaticScheduleRetryable => true
-    case _: java.net.ConnectException     => true
+    case _: WarsawStaticScheduleRetryable   => true
+    case _: java.net.ConnectException       => true
     case _: java.net.SocketTimeoutException => true
-    case _ => false
+    case _                                  => false
 
   private def rawHeader(name: String, value: String): Header.Raw =
     Header.Raw(CIString(name), value)
@@ -500,6 +644,68 @@ final class WarsawStaticScheduleRefreshService private (
 object WarsawStaticScheduleRefreshService:
   private[toolycity] val MaxCompressedArchiveBytes = 64L * 1024L * 1024L
   private val FileReadChunkBytes = 64 * 1024
+  private val MaximumRetryAfterSeconds = 365L * 24L * 60L * 60L
+
+  private[toolycity] def parseRetryAfter(
+      raw: Option[String],
+      now: Instant
+  ): Option[WarsawStaticScheduleRetryAfter] =
+    raw.flatMap(Option(_)).flatMap { value =>
+      val trimmed = value.trim
+      if value.length > 1024 && trimmed.nonEmpty && trimmed
+          .forall(character => character >= '0' && character <= '9')
+      then Some(WarsawStaticScheduleRetryAfter.BeyondSchedulingHorizon)
+      else if !validRetryAfterHeader(value) then None
+      else
+        try
+          if trimmed.nonEmpty && trimmed
+              .forall(character => character >= '0' && character <= '9')
+          then
+            val seconds = BigInt(trimmed)
+            if seconds > BigInt(MaximumRetryAfterSeconds) then
+              Some(WarsawStaticScheduleRetryAfter.BeyondSchedulingHorizon)
+            else
+              Some(
+                WarsawStaticScheduleRetryAfter.Delay(seconds.toLong.seconds)
+              )
+          else
+            val deadline =
+              ZonedDateTime
+                .parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME)
+                .toInstant
+            val requested = java.time.Duration.between(now, deadline)
+            if requested.isNegative || requested.isZero then None
+            else if requested.compareTo(
+                java.time.Duration.ofSeconds(MaximumRetryAfterSeconds)
+              ) > 0
+            then Some(WarsawStaticScheduleRetryAfter.BeyondSchedulingHorizon)
+            else
+              Some(
+                WarsawStaticScheduleRetryAfter.Delay(
+                  requested.toNanos.nanos
+                )
+              )
+        catch case scala.util.control.NonFatal(_) => None
+    }
+
+  private def validRetryAfterHeader(value: String): Boolean =
+    value != null && value.length <= 1024 && value.nonEmpty &&
+      !value.exists(character =>
+        character < ' ' || character == '\u007f' || character == '\r' ||
+          character == '\n'
+      )
+
+  private[toolycity] def durationNanos(value: FiniteDuration): BigInt =
+    BigInt(value.length) * BigInt(value.unit.toNanos(1L))
+
+  private[toolycity] def addDeadline(
+      now: FiniteDuration,
+      delay: FiniteDuration
+  ): Option[FiniteDuration] =
+    val deadline = durationNanos(now) + durationNanos(delay)
+    Option.when(
+      deadline >= BigInt(Long.MinValue) && deadline <= BigInt(Long.MaxValue)
+    )(FiniteDuration(deadline.toLong, NANOSECONDS))
 
   def resource(
       database: Database,
@@ -534,7 +740,9 @@ object WarsawStaticScheduleRefreshService:
             metrics,
             logger,
             client,
-            Uri.unsafeFromString(WarsawProviderCatalog.staticSource.uri.toString),
+            Uri.unsafeFromString(
+              WarsawProviderCatalog.staticSource.uri.toString
+            ),
             Vector(1.second, 5.seconds),
             MaxCompressedArchiveBytes
           )
@@ -548,7 +756,10 @@ object WarsawStaticScheduleRefreshService:
       client: Client[IO],
       localEndpoint: Uri,
       retryDelays: Vector[FiniteDuration] = Vector(1.second, 5.seconds),
-      maxArchiveBytes: Long = MaxCompressedArchiveBytes
+      maxArchiveBytes: Long = MaxCompressedArchiveBytes,
+      retrySleep: FiniteDuration => IO[Unit] = IO.sleep,
+      wallClock: IO[Instant] = IO.realTimeInstant,
+      monotonicClock: IO[FiniteDuration] = IO.monotonic
   ): Resource[IO, WarsawStaticScheduleRefreshService] =
     if localEndpoint == null then
       Resource.eval(
@@ -591,7 +802,10 @@ object WarsawStaticScheduleRefreshService:
         client,
         localEndpoint,
         retryDelays,
-        maxArchiveBytes
+        maxArchiveBytes,
+        retrySleep,
+        wallClock,
+        monotonicClock
       )
 
   private def inactive(
@@ -615,7 +829,9 @@ object WarsawStaticScheduleRefreshService:
       validators <- Resource.eval(Ref.of[IO, Option[StaticValidators]](None))
       serial <- Resource.eval(Semaphore[IO](1L))
       _ <- Resource.eval(
-        IO.delay(metrics.warsawStaticScheduleStatus(state.metricName, false, None)) *>
+        IO.delay(
+          metrics.warsawStaticScheduleStatus(state.metricName, false, None)
+        ) *>
           (if !config.enabled then
              logger.info("Warsaw static schedule refresh status=disabled")
            else
@@ -648,7 +864,10 @@ object WarsawStaticScheduleRefreshService:
       client: Client[IO],
       endpoint: Uri,
       retryDelays: Vector[FiniteDuration],
-      maxArchiveBytes: Long
+      maxArchiveBytes: Long,
+      retrySleep: FiniteDuration => IO[Unit] = IO.sleep,
+      wallClock: IO[Instant] = IO.realTimeInstant,
+      monotonicClock: IO[FiniteDuration] = IO.monotonic
   ): Resource[IO, WarsawStaticScheduleRefreshService] =
     val approvedMetadata = ProviderMetadata
       .from(
@@ -684,11 +903,14 @@ object WarsawStaticScheduleRefreshService:
             )
             initialRefresh <- Resource.eval(Deferred[IO, Unit])
             _ <- Resource.eval(initialRefresh.complete(()))
-            validators <- Resource.eval(Ref.of[IO, Option[StaticValidators]](None))
+            validators <- Resource.eval(
+              Ref.of[IO, Option[StaticValidators]](None)
+            )
             serial <- Resource.eval(Semaphore[IO](1L))
             _ <- Resource.eval(
               IO.delay(
-                metrics.warsawStaticScheduleStatus("owned_elsewhere", false, None)
+                metrics
+                  .warsawStaticScheduleStatus("owned_elsewhere", false, None)
               ) *> logger.warn(
                 "Warsaw static schedule refresh status=owned_elsewhere"
               )
@@ -755,7 +977,9 @@ object WarsawStaticScheduleRefreshService:
               )
             )
             initialRefresh <- Resource.eval(Deferred[IO, Unit])
-            validators <- Resource.eval(Ref.of[IO, Option[StaticValidators]](None))
+            validators <- Resource.eval(
+              Ref.of[IO, Option[StaticValidators]](None)
+            )
             serial <- Resource.eval(Semaphore[IO](1L))
             service = new WarsawStaticScheduleRefreshService(
               database,
@@ -771,10 +995,15 @@ object WarsawStaticScheduleRefreshService:
               validators,
               serial,
               metrics,
-              logger
+              logger,
+              retrySleep,
+              wallClock,
+              monotonicClock
             )
             _ <- Resource.eval(
-              IO.delay(metrics.warsawStaticScheduleStatus("starting", false, None)) *>
+              IO.delay(
+                metrics.warsawStaticScheduleStatus("starting", false, None)
+              ) *>
                 logger.info(
                   s"Warsaw static schedule refresh started interval_hours=${config.refreshInterval.toHours}"
                 )

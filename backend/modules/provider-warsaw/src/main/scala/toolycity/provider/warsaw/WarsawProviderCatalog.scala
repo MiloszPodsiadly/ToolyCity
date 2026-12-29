@@ -19,7 +19,7 @@ final class WarsawStaticSource private[warsaw] (
     val publisherName: String,
     val publisherUri: URI,
     val terms: Vector[WarsawSourceTermsReference],
-  val ownerApprovalRequired: Boolean
+    val ownerApprovalRequired: Boolean
 )
 
 object WarsawProviderCatalog:

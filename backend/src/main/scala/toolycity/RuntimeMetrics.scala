@@ -119,7 +119,8 @@ final class RuntimeMetrics private (
     yield KrakowFeedMetricKey(dataset, feedKind) -> new KrakowFeedMetrics
   )
   private val warsawProviderState = new AtomicReference[String]("disabled")
-  private val warsawStaticScheduleState = new AtomicReference[String]("disabled")
+  private val warsawStaticScheduleState =
+    new AtomicReference[String]("disabled")
   private val warsawStaticScheduleActive = new AtomicInteger(0)
   private val warsawStaticScheduleLastSuccess = new AtomicLong(-1L)
   private val warsawFeedMetrics = Map.from(
@@ -708,10 +709,11 @@ final class RuntimeMetrics private (
         )
       }
     }
-    val staticSchedule = RuntimeMetrics.WarsawStaticScheduleStates.map { state =>
-      s"toolycity_provider_static_schedule_state{provider=\"warsaw_static_gtfs\",state=\"$state\"} ${
-          if warsawStaticScheduleState.get() == state then 1 else 0
-        }"
+    val staticSchedule = RuntimeMetrics.WarsawStaticScheduleStates.map {
+      state =>
+        s"toolycity_provider_static_schedule_state{provider=\"warsaw_static_gtfs\",state=\"$state\"} ${
+            if warsawStaticScheduleState.get() == state then 1 else 0
+          }"
     } ++ List(
       s"toolycity_provider_static_schedule_active_validated_version{provider=\"warsaw_static_gtfs\"} ${warsawStaticScheduleActive.get()}",
       s"toolycity_provider_static_schedule_last_success_age_seconds{provider=\"warsaw_static_gtfs\"} ${instantAgeSeconds(Option.when(warsawStaticScheduleLastSuccess.get() >= 0L)(Instant.ofEpochSecond(warsawStaticScheduleLastSuccess.get())), now)}"

@@ -20,7 +20,9 @@ object WarsawProviderBootstrap:
     if database == null || approvedMetadata == null ||
       approvedMetadata.providerId != WarsawProviderCatalog.providerId ||
       approvedMetadata.certification != ProviderCertification.Verified ||
-      approvedMetadata.datasets.map(_.id).toSet != expected.datasets.map(_.id).toSet ||
+      approvedMetadata.datasets.map(_.id).toSet != expected.datasets
+        .map(_.id)
+        .toSet ||
       approvedMetadata.feeds.map(_.id).toSet != expected.feeds.map(_.id).toSet
     then
       IO.raiseError(
@@ -31,9 +33,12 @@ object WarsawProviderBootstrap:
     else
       database.transaction { connection =>
         val catalog = database.catalog
-        catalog.providerMetadata(connection, WarsawProviderCatalog.providerId) match
+        catalog.providerMetadata(
+          connection,
+          WarsawProviderCatalog.providerId
+        ) match
           case Some(existing) if matchesStaticContract(existing) => existing
-          case Some(_) =>
+          case Some(_)                                           =>
             throw new IllegalStateException(
               "persisted Warsaw static schedule catalog conflicts with its approved feed contract"
             )
