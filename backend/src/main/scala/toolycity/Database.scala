@@ -69,6 +69,11 @@ final class Database private (
   private[toolycity] def providerIngestionOwnership: Resource[IO, Boolean] =
     transactions.advisoryLock(DatabaseContract.providerIngestionAdvisoryLock)
 
+  private[toolycity] def warsawStaticScheduleOwnership: Resource[IO, Boolean] =
+    transactions.advisoryLock(
+      DatabaseContract.warsawStaticScheduleAdvisoryLock
+    )
+
   def ready: IO[Boolean] = transaction { connection =>
     Using.Manager { use =>
       val statement = use(

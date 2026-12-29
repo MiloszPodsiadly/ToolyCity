@@ -16,7 +16,8 @@ enum Dependency:
     RealtimeConsumer,
     RealtimeProjection,
     RealtimeTripLifecycle,
-    RetentionWorker
+    RetentionWorker,
+    WarsawStaticSchedule
 
 object Health:
   private enum Status(val value: String):

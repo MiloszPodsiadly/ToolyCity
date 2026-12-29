@@ -586,6 +586,7 @@ object RealtimeEventConsumer:
       case RealtimePersistenceRejectionKind.PartitionOutOfRange |
           RealtimePersistenceRejectionKind.TripEvidenceUnavailable |
           RealtimePersistenceRejectionKind.TypedStateCapacityExceeded |
+          RealtimePersistenceRejectionKind.VehicleIdentityCapacityExceeded |
           RealtimePersistenceRejectionKind.InvalidStoredData =>
         None
 
@@ -1023,6 +1024,8 @@ object RealtimeEventConsumer:
               case RealtimePersistenceRejectionKind.TripEvidenceUnavailable =>
                 WorkerFailureClass.RealtimeCapacity
               case RealtimePersistenceRejectionKind.TypedStateCapacityExceeded =>
+                WorkerFailureClass.RealtimeCapacity
+              case RealtimePersistenceRejectionKind.VehicleIdentityCapacityExceeded =>
                 WorkerFailureClass.RealtimeCapacity
               case _ => WorkerFailureClass.Fatal
           case persistence: PersistenceError =>

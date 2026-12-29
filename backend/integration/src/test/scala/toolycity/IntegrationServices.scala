@@ -454,6 +454,7 @@ object IntegrationServices:
        |"storage_identity":"${"0" * 64}",
        |"database_incarnation_id":"$databaseIncarnationId",
        |"persistent_inventory_identity":"$persistentInventoryIdentity",
+       |"legacy_identity_reconciliation":true,
        |"host_wide_vhdx":{"status":"unavailable","bytes":null,"reason":"test scope"},
        |"completeness":"complete",
        |"expected_sources":["postgres_volume","kafka_volume","postgres_logs","kafka_logs","redis_logs","backend_logs","migrate_logs"],

@@ -119,6 +119,9 @@ final class RuntimeMetrics private (
     yield KrakowFeedMetricKey(dataset, feedKind) -> new KrakowFeedMetrics
   )
   private val warsawProviderState = new AtomicReference[String]("disabled")
+  private val warsawStaticScheduleState = new AtomicReference[String]("disabled")
+  private val warsawStaticScheduleActive = new AtomicInteger(0)
+  private val warsawStaticScheduleLastSuccess = new AtomicLong(-1L)
   private val warsawFeedMetrics = Map.from(
     WarsawGpsFeed.values.map(feed => feed.suffix -> new WarsawFeedMetrics)
   )
@@ -369,6 +372,20 @@ final class RuntimeMetrics private (
       .find(_ == state)
       .getOrElse("other")
     warsawProviderState.set(safeState)
+
+  def warsawStaticScheduleStatus(
+      state: String,
+      activeValidatedVersion: Boolean,
+      lastSuccessAt: Option[Instant]
+  ): Unit =
+    val safeState = RuntimeMetrics.WarsawStaticScheduleStates
+      .find(_ == state)
+      .getOrElse("other")
+    warsawStaticScheduleState.set(safeState)
+    warsawStaticScheduleActive.set(if activeValidatedVersion then 1 else 0)
+    warsawStaticScheduleLastSuccess.set(
+      lastSuccessAt.fold(-1L)(_.getEpochSecond)
+    )
 
   def warsawFeedStatus(
       feedId: String,
@@ -691,7 +708,15 @@ final class RuntimeMetrics private (
         )
       }
     }
-    overall ++ feeds
+    val staticSchedule = RuntimeMetrics.WarsawStaticScheduleStates.map { state =>
+      s"toolycity_provider_static_schedule_state{provider=\"warsaw_static_gtfs\",state=\"$state\"} ${
+          if warsawStaticScheduleState.get() == state then 1 else 0
+        }"
+    } ++ List(
+      s"toolycity_provider_static_schedule_active_validated_version{provider=\"warsaw_static_gtfs\"} ${warsawStaticScheduleActive.get()}",
+      s"toolycity_provider_static_schedule_last_success_age_seconds{provider=\"warsaw_static_gtfs\"} ${instantAgeSeconds(Option.when(warsawStaticScheduleLastSuccess.get() >= 0L)(Instant.ofEpochSecond(warsawStaticScheduleLastSuccess.get())), now)}"
+    )
+    overall ++ feeds ++ staticSchedule
 
   private def instantAgeSeconds(value: Option[Instant], now: Instant): Double =
     value.fold(Double.NaN) { instant =>
@@ -776,6 +801,19 @@ object RuntimeMetrics:
     "owned_elsewhere",
     "starting",
     "running",
+    "other"
+  )
+  private val WarsawStaticScheduleStates = List(
+    "disabled",
+    "authorization_blocked",
+    "owned_elsewhere",
+    "starting",
+    "fetching",
+    "backoff",
+    "unchanged",
+    "imported",
+    "invalid_content",
+    "budget_refused",
     "other"
   )
   private val RealtimeFamilies =

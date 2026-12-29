@@ -277,6 +277,90 @@ class StorageBudgetSuite extends ScalaCheckSuite:
     assert(!admitted(49_999_999_001L, retentionRecovery))
   }
 
+  test("retention recovery uses protected PostgreSQL headroom only") {
+    val budget = StorageBudget.initial
+    val request = StorageGrowthRequest(
+      StorageGrowthKind.RealtimeHistory,
+      1L,
+      5_000_000L,
+      1000L,
+      5_000_000L
+    )
+    val protectedLimit =
+      budget.allocation.postgres - StorageBudget.RetentionRecoveryReserveMaximumBytes
+    def at(postgresBytes: Long) =
+      admissionMeasurement(postgresBytes).copy(
+        allocatedBytesByService = Map("postgres" -> postgresBytes)
+      )
+
+    assert(
+      budget
+        .projectGrowth(
+          at(protectedLimit - request.estimatedBytes),
+          "toolycity",
+          request,
+          0L,
+          0L
+        )
+        .isRight
+    )
+    assertEquals(
+      budget
+        .projectGrowth(
+          at(protectedLimit - request.estimatedBytes + 1L),
+          "toolycity",
+          request,
+          0L,
+          0L
+        )
+        .left
+        .toOption
+        .map(_.kind),
+      Some(StorageGrowthRejectionKind.CapacityLimited)
+    )
+
+    val recovery = request.copy(kind = StorageGrowthKind.RetentionRecovery)
+    assert(
+      budget
+        .projectGrowth(
+          at(budget.allocation.postgres - recovery.estimatedBytes),
+          "toolycity",
+          recovery,
+          0L,
+          0L
+        )
+        .isRight
+    )
+    assertEquals(
+      budget
+        .projectGrowth(
+          at(budget.allocation.postgres - recovery.estimatedBytes + 1L),
+          "toolycity",
+          recovery,
+          0L,
+          0L
+        )
+        .left
+        .toOption
+        .map(_.kind),
+      Some(StorageGrowthRejectionKind.CapacityLimited)
+    )
+    assertEquals(
+      budget
+        .projectGrowth(
+          at(budget.allocation.postgres - recovery.estimatedBytes),
+          "toolycity",
+          recovery,
+          0L,
+          1L
+        )
+        .left
+        .toOption
+        .map(_.kind),
+      Some(StorageGrowthRejectionKind.CapacityLimited)
+    )
+  }
+
   test("growth admission rejects weak evidence, low free space and overflow") {
     val request = StorageGrowthRequest(
       StorageGrowthKind.RealtimeHistory,
@@ -288,6 +372,7 @@ class StorageBudgetSuite extends ScalaCheckSuite:
     val good = admissionMeasurement(1_000_000L)
     val partial = good.copy(completeness = MeasurementCompleteness.Partial)
     val invalid = good.copy(completeness = MeasurementCompleteness.Invalid)
+    val recovery = request.copy(kind = StorageGrowthKind.RetentionRecovery)
     val noSpace = good.copy(
       spaceAvailability = good.spaceAvailability.copy(
         availableBytes = Some(20_000_001_023L)
@@ -315,6 +400,22 @@ class StorageBudgetSuite extends ScalaCheckSuite:
         .map(_.kind),
       Some(StorageGrowthRejectionKind.EvidenceInvalid)
     )
+    assertEquals(
+      StorageBudget.initial
+        .projectGrowth(partial, "toolycity", recovery, 0L, 0L)
+        .left
+        .toOption
+        .map(_.kind),
+      Some(StorageGrowthRejectionKind.EvidenceIncomplete)
+    )
+    assertEquals(
+      StorageBudget.initial
+        .projectGrowth(invalid, "toolycity", recovery, 0L, 0L)
+        .left
+        .toOption
+        .map(_.kind),
+      Some(StorageGrowthRejectionKind.EvidenceInvalid)
+    )
     assert(
       StorageBudget.initial
         .projectGrowth(good, "wrong-project", request, 0L, 0L)
@@ -336,6 +437,14 @@ class StorageBudgetSuite extends ScalaCheckSuite:
     assertEquals(
       StorageBudget.initial
         .projectGrowth(noSpace, "toolycity", request, 0L, 0L)
+        .left
+        .toOption
+        .map(_.kind),
+      Some(StorageGrowthRejectionKind.CapacityLimited)
+    )
+    assertEquals(
+      StorageBudget.initial
+        .projectGrowth(noSpace, "toolycity", recovery, 0L, 0L)
         .left
         .toOption
         .map(_.kind),

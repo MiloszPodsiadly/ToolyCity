@@ -87,6 +87,16 @@ final class TripLifecycleCoverageRegressionSuite extends CatsEffectSuite:
     }
   }
 
+  test("vehicle state expiry recovers inside PostgreSQL allocation pressure") {
+    val scenario = coverageScenario()
+    IntegrationServices.postgres.use { fixture =>
+      IntegrationServices.migrate(fixture) *>
+        Database
+          .resource(fixture.database)
+          .use(db => verifyVehicleExpiryRecovery(db, fixture, scenario, true))
+    }
+  }
+
   test("vehicle expiry remains blocked at the managed ceiling") {
     val scenario = coverageScenario()
     IntegrationServices.postgres.use { fixture =>
@@ -100,7 +110,8 @@ final class TripLifecycleCoverageRegressionSuite extends CatsEffectSuite:
   private def verifyVehicleExpiryRecovery(
       db: Database,
       fixture: IntegrationServices.Postgres,
-      scenario: CoverageScenario
+      scenario: CoverageScenario,
+      postgresAllocationPressure: Boolean = false
   ): IO[Unit] =
     val receivedAt = InstantNow.value.minusSeconds(400L)
     val vehicleId = right(VehicleId.from(scenario.namespace, "expiry-recovery"))
@@ -122,11 +133,19 @@ final class TripLifecycleCoverageRegressionSuite extends CatsEffectSuite:
         snapshot,
         Some(receivedAt)
       )
-      _ <- IntegrationServices.refreshStorageEvidence(
-        fixture.storageMeasurementPath,
-        42_000_000_000L,
-        2_000_000L
-      )
+      _ <-
+        if postgresAllocationPressure then
+          IntegrationServices.refreshStorageEvidence(
+            fixture.storageMeasurementPath,
+            15_990_000_000L,
+            15_990_000_000L
+          )
+        else
+          IntegrationServices.refreshStorageEvidence(
+            fixture.storageMeasurementPath,
+            42_000_000_000L,
+            2_000_000L
+          )
       ordinaryDenied <- db.storageAdmission
         .reserve(java.util.UUID.randomUUID(), 1L, 1024L)
         .use(_ => IO.unit)

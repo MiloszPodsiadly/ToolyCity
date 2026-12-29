@@ -64,10 +64,18 @@ object Main extends IOApp:
         database <- DatabaseConfig.load
         messaging <- MessagingConfig.load
         warsawGps <- WarsawGpsRuntimeConfig.load
+        warsawStaticSchedule <- WarsawStaticScheduleRuntimeConfig.load
         _ <- validateRuntimeDeadlines(config, database)
         code <- server(
           config,
-          metrics => dependencies(database, messaging, metrics, warsawGps)
+          metrics =>
+            dependencies(
+              database,
+              messaging,
+              metrics,
+              warsawGps,
+              warsawStaticSchedule
+            )
         ).useForever
       yield code
     case "migrate" :: Nil =>
@@ -226,7 +234,9 @@ object Main extends IOApp:
       database: DatabaseConfig,
       messaging: MessagingConfig,
       metrics: RuntimeMetrics,
-      warsawGps: WarsawGpsRuntimeConfig = WarsawGpsRuntimeConfig.disabled
+      warsawGps: WarsawGpsRuntimeConfig = WarsawGpsRuntimeConfig.disabled,
+      warsawStaticSchedule: WarsawStaticScheduleRuntimeConfig =
+        WarsawStaticScheduleRuntimeConfig.disabled
   ): Resource[IO, Map[Dependency, IO[Boolean]]] =
     for
       pool <- Database.resource(database, metrics, metrics)
@@ -277,6 +287,12 @@ object Main extends IOApp:
         Slf4jLogger.getLoggerFromName[IO]("toolycity.retention"),
         Some(metrics)
       )
+      staticSchedule <- WarsawStaticScheduleRefreshService.resource(
+        pool,
+        warsawStaticSchedule,
+        metrics,
+        Slf4jLogger.getLoggerFromName[IO]("toolycity.provider.warsaw-static-schedule")
+      )
       _ <- warsawGpsRuntime(
         pool,
         messaging,
@@ -295,7 +311,8 @@ object Main extends IOApp:
       ),
       Dependency.RealtimeTripLifecycle -> tripLifecycle
         .fold(IO.pure(false))(_.healthy),
-      Dependency.RetentionWorker -> retention.healthy
+      Dependency.RetentionWorker -> retention.healthy,
+      Dependency.WarsawStaticSchedule -> staticSchedule.healthy
     )
 
   private def warsawGpsRuntime(

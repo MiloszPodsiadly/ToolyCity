@@ -6,7 +6,7 @@ import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicBoolean
 import munit.FunSuite
 import toolycity.domain.*
-import toolycity.gtfs.{GtfsArchiveIdentity, ReplayableZipInput}
+import toolycity.gtfs.{GtfsArchiveIdentity, GtfsInputError, ReplayableZipInput}
 import toolycity.provider.ScheduleRequest
 
 class WarsawProviderCatalogSuite extends FunSuite:
@@ -25,7 +25,7 @@ class WarsawProviderCatalogSuite extends FunSuite:
       Vector("GTFS schedule data", "bus shapes")
     )
     assert(source.ownerApprovalRequired)
-    assert(!source.ownerApproved)
+    assert(source.ownerApprovalRequired)
     assert(source.terms.forall(_.uri.getScheme == "https"))
   }
 
@@ -139,4 +139,42 @@ class WarsawProviderCatalogSuite extends FunSuite:
         Some(WarsawProviderCatalog.sourceProvenance)
       )
     )
+  }
+
+  test("production ZIP input requires runtime source authorisation") {
+    val candidate = WarsawProviderCatalog.metadata
+    val approved = ProviderMetadata
+      .from(
+        candidate.providerId,
+        candidate.name,
+        candidate.coverage,
+        candidate.datasets,
+        candidate.feeds,
+        ProviderCertification.Verified,
+        ProviderOperationalState.Healthy
+      )
+      .toOption
+      .get
+    val request = ScheduleRequest
+      .from(
+        approved,
+        WarsawProviderCatalog.staticFeedId,
+        WarsawProviderCatalog.datasetId,
+        WarsawProviderCatalog.staticNamespace,
+        AdmissionPurpose.Production,
+        region = Some(WarsawProviderCatalog.regionId),
+        network = Some(WarsawProviderCatalog.networkId)
+      )
+      .toOption
+      .get
+    val source = ReplayableZipInput
+      .from[IO](() => Resource.pure(Stream.empty[IO]))
+      .toOption
+      .get
+
+    assertEquals(
+      WarsawStaticScheduleAdapter.input(request, source),
+      Left(GtfsInputError.MissingAuthorization)
+    )
+    assert(WarsawStaticScheduleAdapter.input(request, source, true).isRight)
   }

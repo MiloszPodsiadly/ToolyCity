@@ -19,6 +19,7 @@ enum RealtimePersistenceRejectionKind:
   case TripEvidenceUnavailable
   case MissingStableEntityKey
   case TypedStateCapacityExceeded
+  case VehicleIdentityCapacityExceeded
   case InvalidStoredData
 
 final class RealtimePersistenceRejected(
@@ -34,7 +35,8 @@ final case class RealtimeWriteResult(
     olderOrConflictingLatestWrites: Int,
     orderingUnavailable: Int,
     anonymousObservations: Int,
-    changedVehicles: Vector[VehicleId] = Vector.empty
+    changedVehicles: Vector[VehicleId] = Vector.empty,
+    newVehicleIdentities: Int = 0
 )
 
 final case class LatestVehiclePosition(
@@ -400,20 +402,9 @@ final class RealtimeRepository private (
         due.count.toLong,
         VehicleStateExpiryBytesPerCandidate
       )
-      def run(recovery: Boolean): IO[VehicleStateExpiryResult] =
-        val operationKind =
-          if recovery then "realtime_retention" else "realtime_history"
-        val reserved =
-          if recovery then
-            admission.reserveRetentionRecovery(reservedRows, reservedBytes)
-          else
-            admission.reserve(
-              java.util.UUID.randomUUID(),
-              reservedRows,
-              reservedBytes
-            )
-        reserved.use { reservation =>
-          reservation.beforeWrite *> transactions
+      withRetentionAdmission(reservedRows, reservedBytes) {
+        (reservation, operationKind) =>
+          transactions
             .transaction { connection =>
               StorageReservationGate.assertActive(
                 connection,
@@ -591,26 +582,67 @@ final class RealtimeRepository private (
             .flatTap(result =>
               reservation.commit(result.accountedRows, result.accountedBytes)
             )
-        }
-      def blocked(error: ScheduleImportFailure): IO[VehicleStateExpiryResult] =
-        error.storageAdmissionFailure match
-          case Some(kind) if kind.recoverable =>
-            IO.pure(VehicleStateExpiryResult(0, 0L, 0L, Some(kind)))
-          case _ => IO.raiseError(error)
-
-      run(recovery = false).handleErrorWith {
-        case denied: ScheduleImportFailure
-            if denied.storageAdmissionFailure.contains(
-              StorageAdmissionFailureKind.CapacityLimited
-            ) =>
-          run(recovery = true).handleErrorWith {
-            case recoveryDenied: ScheduleImportFailure =>
-              blocked(recoveryDenied)
-            case error => IO.raiseError(error)
-          }
-        case denied: ScheduleImportFailure => blocked(denied)
-        case error                         => IO.raiseError(error)
+      }.map {
+        case Right(result) => result
+        case Left(denied) if denied.storageAdmissionFailure.exists(_.recoverable) =>
+          VehicleStateExpiryResult(
+            0,
+            0L,
+            0L,
+            denied.storageAdmissionFailure
+          )
+        case Left(denied) => throw denied
       }
+
+  private def withRetentionAdmission[A](
+      rows: Long,
+      bytes: Long
+  )(
+      operation: (RealtimeStorageReservation, String) => IO[A]
+  ): IO[Either[ScheduleImportFailure, A]] =
+    def run(recovery: Boolean): IO[Either[ScheduleImportFailure, A]] =
+      val operationKind =
+        if recovery then "realtime_retention" else "realtime_history"
+      val resource =
+        if recovery then admission.reserveRetentionRecovery(rows, bytes)
+        else admission.reserve(java.util.UUID.randomUUID(), rows, bytes)
+
+      def handleAdmissionFailure(error: Throwable): IO[Either[ScheduleImportFailure, A]] =
+        error match
+          case denied: ScheduleImportFailure
+              if denied.storageAdmissionFailure.exists(_.recoverable) =>
+            IO.pure(Left(denied))
+          case other => IO.raiseError(other)
+
+      cats.effect.Ref.of[IO, Boolean](false).flatMap { operationStarted =>
+        resource
+          .use { reservation =>
+            reservation.beforeWrite.attempt.flatMap {
+              case Left(error) => IO.pure(Left(error))
+              case Right(_) =>
+                operationStarted.set(true) *>
+                  operation(reservation, operationKind).map(Right(_))
+            }
+          }
+          .attempt
+          .flatMap {
+            case Right(Left(error)) => handleAdmissionFailure(error)
+            case Right(Right(value)) => IO.pure(Right(value))
+            case Left(error) =>
+              operationStarted.get.flatMap {
+                case true  => IO.raiseError(error)
+                case false => handleAdmissionFailure(error)
+              }
+          }
+      }
+
+    run(recovery = false).flatMap {
+      case Left(denied)
+          if denied.storageAdmissionFailure.contains(
+            StorageAdmissionFailureKind.CapacityLimited
+          ) => run(recovery = true)
+      case result => IO.pure(result)
+    }
 
   private def deleteEligibleTripLifecycleDetails(
       connection: Connection,
@@ -1254,6 +1286,7 @@ final class RealtimeRepository private (
     var staleWrites = 0
     var orderingUnavailable = 0
     var anonymous = 0
+    var newVehicleIdentities = 0
     val changedVehicles =
       scala.collection.mutable.LinkedHashSet.empty[VehicleId]
 
@@ -1272,7 +1305,8 @@ final class RealtimeRepository private (
 
       observation.vehicleId match
         case Some(vehicleId) =>
-          putVehicleIdentity(connection, vehicleId, metadata.receivedAt)
+          if putVehicleIdentity(connection, vehicleId, metadata.receivedAt) then
+            newVehicleIdentities += 1
         case None => anonymous += 1
 
       val tripInstanceId = observation.tripReference.flatMap { reference =>
@@ -1352,7 +1386,8 @@ final class RealtimeRepository private (
       staleWrites,
       orderingUnavailable,
       anonymous,
-      changedVehicles.toVector
+      changedVehicles.toVector,
+      newVehicleIdentities
     )
 
   def processVehicleEvent(
@@ -1371,8 +1406,8 @@ final class RealtimeRepository private (
         )
       case (Right(Some((updateMode, records))), Some(validated))
           if records.size == 1 => {
-        val estimatedRows = 9L
-        val estimatedBytes = 40960L
+        val estimatedRows = 13L
+        val estimatedBytes = 73728L
         admission
           .reservePooled(
             estimatedRows,
@@ -1580,6 +1615,17 @@ final class RealtimeRepository private (
           Some(scopeId)
         )
       }
+      if write.newVehicleIdentities > 0 then
+        StorageReservationGate.consume(
+          connection,
+          reservation.reservationId,
+          "realtime_history",
+          reservation.ownerId,
+          reservation.fenceEpoch,
+          rows = 4L * write.newVehicleIdentities,
+          bytes = 32768L * write.newVehicleIdentities,
+          phase = "realtime"
+        )
       persistTripLifecycleObservation(
         connection,
         scopeId,
@@ -3900,24 +3946,24 @@ final class RealtimeRepository private (
             .map(age => TripLifecycleFinalizationBatch(0, age.nonEmpty, age))
         else
           val dueCount = due.count
-          val bytesPerSummary = 8192L
+          val rowsPerFinalization = 2L
+          val bytesPerFinalization = 16_384L
+          val reservedRows = Math.multiplyExact(
+            dueCount.toLong,
+            rowsPerFinalization
+          )
           val reservedBytes = Math.multiplyExact(
             dueCount.toLong,
-            bytesPerSummary
+            bytesPerFinalization
           )
-          admission
-            .reserve(
-              java.util.UUID.randomUUID(),
-              dueCount.toLong,
-              reservedBytes
-            )
-            .use { reservation =>
-              reservation.beforeWrite *> transactions
+          withRetentionAdmission(reservedRows, reservedBytes) {
+            (reservation, operationKind) =>
+              transactions
                 .transaction { connection =>
                   StorageReservationGate.assertActive(
                     connection,
                     reservation.reservationId,
-                    "realtime_history",
+                    operationKind,
                     reservation.ownerId,
                     reservation.fenceEpoch
                   )
@@ -3934,17 +3980,21 @@ final class RealtimeRepository private (
                     statement.setInt(2, dueCount)
                   }(_.getLong(1))
                   if lifecycleIds.nonEmpty then
+                    val actualRows = Math.multiplyExact(
+                      lifecycleIds.size.toLong,
+                      rowsPerFinalization
+                    )
                     val actualBytes = Math.multiplyExact(
                       lifecycleIds.size.toLong,
-                      bytesPerSummary
+                      bytesPerFinalization
                     )
                     StorageReservationGate.consume(
                       connection,
                       reservation.reservationId,
-                      "realtime_history",
+                      operationKind,
                       reservation.ownerId,
                       reservation.fenceEpoch,
-                      lifecycleIds.size.toLong,
+                      actualRows,
                       actualBytes,
                       "realtime"
                     )
@@ -3964,11 +4014,20 @@ final class RealtimeRepository private (
                 }
                 .flatTap(batch =>
                   reservation.commit(
-                    batch.finalized.toLong,
-                    Math.multiplyExact(batch.finalized.toLong, bytesPerSummary)
+                    Math.multiplyExact(
+                      batch.finalized.toLong,
+                      rowsPerFinalization
+                    ),
+                    Math.multiplyExact(
+                      batch.finalized.toLong,
+                      bytesPerFinalization
+                    )
                   )
                 )
-            }
+          }.flatMap {
+            case Right(batch) => IO.pure(batch)
+            case Left(denied) => IO.raiseError(denied)
+          }
       }
 
   private def countDueTripLifecycles(
@@ -6565,17 +6624,17 @@ final class RealtimeRepository private (
       connection: Connection,
       id: VehicleId,
       receivedAt: Instant
-  ): Unit =
+  ): Boolean =
     val (kind, value) = namespace(id.namespace)
-    execute(
+    val inserted = query(
       connection,
       """INSERT INTO toolycity.realtime_vehicle_identity
         |  (provider_id, namespace_kind, namespace_value, dataset_namespace_id,
         |   authority_namespace_id, vehicle_id, first_received_at, last_received_at)
         |VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         |ON CONFLICT (provider_id, namespace_kind, namespace_value, vehicle_id)
-        |DO UPDATE SET first_received_at = LEAST(toolycity.realtime_vehicle_identity.first_received_at, EXCLUDED.first_received_at),
-        |  last_received_at = GREATEST(toolycity.realtime_vehicle_identity.last_received_at, EXCLUDED.last_received_at)""".stripMargin
+        |DO NOTHING
+        |RETURNING 1""".stripMargin
     ) { statement =>
       statement.setString(1, id.namespace.providerId.value)
       statement.setString(2, kind)
@@ -6589,6 +6648,103 @@ final class RealtimeRepository private (
       statement.setString(6, id.value)
       statement.setObject(7, receivedAt.atOffset(ZoneOffset.UTC))
       statement.setObject(8, receivedAt.atOffset(ZoneOffset.UTC))
+    }(_.getInt(1)).nonEmpty
+
+    if inserted then
+      reserveVehicleIdentityCapacity(connection, id, kind, value)
+    else
+      execute(
+        connection,
+        """UPDATE toolycity.realtime_vehicle_identity
+          |SET first_received_at = LEAST(first_received_at, ?),
+          |    last_received_at = GREATEST(last_received_at, ?)
+          |WHERE provider_id = ? AND namespace_kind = ?
+          |  AND namespace_value = ? AND vehicle_id = ?""".stripMargin
+      ) { statement =>
+        statement.setObject(1, receivedAt.atOffset(ZoneOffset.UTC))
+        statement.setObject(2, receivedAt.atOffset(ZoneOffset.UTC))
+        statement.setString(3, id.namespace.providerId.value)
+        statement.setString(4, kind)
+        statement.setString(5, value)
+        statement.setString(6, id.value)
+      }
+    inserted
+
+  private def reserveVehicleIdentityCapacity(
+      connection: Connection,
+      id: VehicleId,
+      namespaceKind: String,
+      namespaceValue: String
+  ): Unit =
+    execute(
+      connection,
+      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
+        |  (capacity_scope, provider_id, retained_identities)
+        |VALUES ('provider', ?, 0)
+        |ON CONFLICT ON CONSTRAINT realtime_vehicle_identity_capacity_scope_unique
+        |DO NOTHING""".stripMargin
+    )(_.setString(1, id.namespace.providerId.value))
+    execute(
+      connection,
+      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
+        |  (capacity_scope, provider_id, namespace_kind, namespace_value,
+        |   retained_identities)
+        |VALUES ('namespace', ?, ?, ?, 0)
+        |ON CONFLICT ON CONSTRAINT realtime_vehicle_identity_capacity_scope_unique
+        |DO NOTHING""".stripMargin
+    ) { statement =>
+      statement.setString(1, id.namespace.providerId.value)
+      statement.setString(2, namespaceKind)
+      statement.setString(3, namespaceValue)
+    }
+    val capacityScopes = Vector(
+      ("global", Option.empty[String], Option.empty[String], Option.empty[String]),
+      ("provider", Some(id.namespace.providerId.value), None, None),
+      (
+        "namespace",
+        Some(id.namespace.providerId.value),
+        Some(namespaceKind),
+        Some(namespaceValue)
+      )
+    )
+    capacityScopes.foreach { (scope, providerId, kind, value) =>
+      val changed = query(
+        connection,
+        """UPDATE toolycity.realtime_vehicle_identity_capacity
+          |SET retained_identities = retained_identities + 1
+          |WHERE capacity_scope = ?
+          |  AND provider_id IS NOT DISTINCT FROM ?
+          |  AND namespace_kind IS NOT DISTINCT FROM ?
+          |  AND namespace_value IS NOT DISTINCT FROM ?
+          |  AND retained_identities < capacity_limit
+          |RETURNING 1""".stripMargin
+      ) { statement =>
+        statement.setString(1, scope)
+        setOptionalString(statement, 2, providerId)
+        setOptionalString(statement, 3, kind)
+        setOptionalString(statement, 4, value)
+      }(_.getInt(1)).nonEmpty
+
+      if !changed then
+        val exists = query(
+          connection,
+          """SELECT 1
+            |FROM toolycity.realtime_vehicle_identity_capacity
+            |WHERE capacity_scope = ?
+            |  AND provider_id IS NOT DISTINCT FROM ?
+            |  AND namespace_kind IS NOT DISTINCT FROM ?
+            |  AND namespace_value IS NOT DISTINCT FROM ?""".stripMargin
+        ) { statement =>
+          statement.setString(1, scope)
+          setOptionalString(statement, 2, providerId)
+          setOptionalString(statement, 3, kind)
+          setOptionalString(statement, 4, value)
+        }(_.getInt(1)).nonEmpty
+        if !exists then
+          throw new IllegalStateException(
+            "realtime vehicle identity capacity row is unavailable"
+          )
+        throw new RealtimePersistenceRejected(VehicleIdentityCapacityExceeded)
     }
 
   private def putTripInstance(

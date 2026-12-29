@@ -1065,6 +1065,9 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                             Some(fixture.progressObservedAt),
                             phase.attempts,
                             fixture.regionDueDetailsDeletedDuringTraffic,
+                            fixture.regionDueLifecyclesFinalizedDuringTraffic,
+                            fixture.regionUnmatchedDeletedDuringTraffic,
+                            fixture.regionUnmatchedObservationCountsAtStart,
                             MixedLifecycleRetentionWorkload.RegionCount
                           )
                         (phase, projection) -> Some(
@@ -1185,10 +1188,21 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       observedAt: Option[FiniteDuration],
       attempts: Vector[Attempt],
       regionDetailDeletes: Vector[Int],
+      regionFinalizations: Vector[Int],
+      regionUnmatchedDeletes: Vector[Int],
+      regionUnmatchedAtWindowStart: Vector[Int],
       expectedRegions: Int
   ): Boolean =
     expectedRegions > 0 && regionDetailDeletes.size == expectedRegions &&
       regionDetailDeletes.forall(_ > 0) &&
+      regionFinalizations.size == expectedRegions &&
+      regionFinalizations.forall(_ > 0) &&
+      regionUnmatchedAtWindowStart.size == expectedRegions &&
+      regionUnmatchedAtWindowStart.forall(_ > 0) &&
+      regionUnmatchedDeletes.size == expectedRegions &&
+      regionUnmatchedDeletes.zip(regionUnmatchedAtWindowStart).forall {
+        case (deleted, starting) => deleted == starting
+      } &&
       observedAt.exists(mixedProgressOverlappedPublisher(_, attempts))
 
   private[realtime] def awaitBeforeTrafficEnds[A](
@@ -2407,12 +2421,17 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       result.mixedLifecycleRetentionCheck.fold(
         "mixed_lifecycle_retention=not_run"
       ) { mixed =>
-        s"mixed_lifecycle_retention passed=${mixed.passed} due_finalized=${mixed.check.dueSummaryCount}/${mixed.fixture.dueLifecycleCount} due_lifecycle_remaining=${mixed.check.dueLifecycleRemaining} due_detail_rows_deleted=${mixed.fixture.dueDetailRows - mixed.check.dueDetailRowsRemaining}/${mixed.fixture.dueDetailRows} due_detail_rows_remaining=${mixed.check.dueDetailRowsRemaining} due_detail_deleted_during_traffic=${mixed.check.dueDetailsDeletedDuringTraffic} region_details_deleted_during_traffic=${mixed.fixture.regionDueDetailsDeletedDuringTraffic.mkString(",")} unmatched_deleted_during_traffic=${mixed.check.unmatchedDeletedDuringTraffic}/${mixed.fixture.unmatchedObservationCount} region_unmatched_deleted_during_traffic=${mixed.fixture.regionUnmatchedDeletedDuringTraffic.mkString(",")} finalized_during_traffic=${mixed.check.dueLifecyclesFinalizedDuringTraffic} region_finalized_during_traffic=${mixed.fixture.regionDueLifecyclesFinalizedDuringTraffic.mkString(",")} progress_observed_ms_after_start=${(mixed.fixture.progressObservedAt - result.measuredPhase.startedAt).toMillis} progress_overlapped_publisher=${mixed.fixture.progressOverlappedPublisher} retention_worker_poll_ms=1000 retention_worker_batch_rows=4 lifecycle_worker_poll_ms=1000 lifecycle_worker_batch_rows=4 retention_rows_remaining=${mixed.check.retentionLifecycleRemaining} retention_summaries_remaining=${mixed.check.retentionSummaryRemaining} protected_current=${mixed.check.protectedCurrentTripDetails}/${mixed.check.protectedCurrentLifecycleCount} protected_grace=${mixed.check.protectedGraceCount} active_schedule_versions=${mixed.check.activeScheduleVersionCount} protected_overnight=${mixed.check.protectedOvernightCount} replay_fence=${mixed.check.protectedReplayCount} replay_summary=${mixed.check.protectedReplaySummaryCount} region_due_summaries=${mixed.check.regionDueSummaryCounts.mkString(",")}"
+        s"mixed_lifecycle_retention passed=${mixed.passed} due_finalized=${mixed.check.dueSummaryCount}/${mixed.fixture.dueLifecycleCount} due_lifecycle_remaining=${mixed.check.dueLifecycleRemaining} region_lifecycle_start=${mixed.fixture.regionDueLifecycleCountsAtStart.mkString(",")} region_lifecycle_remaining=${mixed.check.regionDueLifecycleRemaining.mkString(",")} due_detail_rows_deleted=${mixed.fixture.dueDetailRows - mixed.check.dueDetailRowsRemaining}/${mixed.fixture.dueDetailRows} due_detail_rows_remaining=${mixed.check.dueDetailRowsRemaining} region_detail_start=${mixed.fixture.regionDueDetailRowsAtStart.mkString(",")} region_detail_remaining=${mixed.check.regionDueDetailsRemaining.mkString(",")} due_detail_deleted_during_traffic=${mixed.check.dueDetailsDeletedDuringTraffic} region_details_deleted_during_traffic=${mixed.fixture.regionDueDetailsDeletedDuringTraffic.mkString(",")} unmatched_deleted_during_traffic=${mixed.check.unmatchedDeletedDuringTraffic}/${mixed.fixture.unmatchedObservationCount} region_unmatched_start=${mixed.fixture.regionUnmatchedObservationCountsAtStart.mkString(",")} region_unmatched_deleted_during_traffic=${mixed.fixture.regionUnmatchedDeletedDuringTraffic.mkString(",")} region_unmatched_remaining=${mixed.check.regionUnmatchedObservationsRemaining.mkString(",")} finalized_during_traffic=${mixed.check.dueLifecyclesFinalizedDuringTraffic} region_finalized_start=${mixed.fixture.regionDueFinalizedCountsAtStart.mkString(",")} region_finalized_during_traffic=${mixed.fixture.regionDueLifecyclesFinalizedDuringTraffic.mkString(",")} region_finalized_summaries_final=${mixed.check.regionDueSummaryCounts.mkString(",")} window_started_ms=${result.measuredPhase.startedAt.toMillis} window_ended_ms=${result.measuredPhase.completedAt.toMillis} progress_observed_ms_after_start=${(mixed.fixture.progressObservedAt - result.measuredPhase.startedAt).toMillis} progress_observed_ms_before_end=${(result.measuredPhase.completedAt - mixed.fixture.progressObservedAt).toMillis} progress_overlapped_publisher=${mixed.fixture.progressOverlappedPublisher} retention_worker_poll_ms=1000 retention_worker_batch_rows=4 lifecycle_worker_poll_ms=1000 lifecycle_worker_batch_rows=4 retention_rows_remaining=${mixed.check.retentionLifecycleRemaining} retention_summaries_remaining=${mixed.check.retentionSummaryRemaining} protected_current=${mixed.check.protectedCurrentTripDetails}/${mixed.check.protectedCurrentLifecycleCount} protected_grace=${mixed.check.protectedGraceCount} active_schedule_versions=${mixed.check.activeScheduleVersionCount} protected_overnight=${mixed.check.protectedOvernightCount} replay_fence=${mixed.check.protectedReplayCount} replay_summary=${mixed.check.protectedReplaySummaryCount}"
           .prependedAll(
             "retention_candidate_explain_analyze_buffers=" +
               mixed.fixture.retentionCandidatePlan.mkString(" | ") +
               "\n"
           )
+      },
+      result.mixedLifecycleRetentionCheck.fold(
+        "mixed_lifecycle_unmatched_window=not_run"
+      ) { mixed =>
+        s"mixed_lifecycle_unmatched_window start_by_region=${mixed.fixture.regionUnmatchedObservationCountsAtStart.mkString(",")} deleted_by_region=${mixed.fixture.regionUnmatchedDeletedDuringTraffic.mkString(",")} remaining_by_region=${mixed.check.regionUnmatchedObservationsRemaining.mkString(",")}"
       },
       s"postgres_database_bytes_before=${result.databaseBytesBefore} after=${result.databaseBytesAfter} delta=${result.databaseBytesAfter - result.databaseBytesBefore}",
       s"postgres_volume_bytes_before=${result.postgresVolumeBytesBefore} after=${result.postgresVolumeBytesAfter} kafka_volume_bytes_before=${result.kafkaVolumeBytesBefore} after=${result.kafkaVolumeBytesAfter}",

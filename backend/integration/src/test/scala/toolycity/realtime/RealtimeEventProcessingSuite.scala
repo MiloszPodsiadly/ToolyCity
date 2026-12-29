@@ -2,6 +2,7 @@ package toolycity.realtime
 
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
+import java.nio.charset.StandardCharsets
 import java.util.Properties
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.sql.Connection
@@ -10,6 +11,7 @@ import munit.CatsEffectSuite
 import org.apache.kafka.clients.admin.{AdminClient, OffsetSpec, RecordsToDelete}
 import org.apache.kafka.clients.consumer.OffsetAndMetadata
 import org.apache.kafka.common.TopicPartition
+import org.apache.kafka.common.utils.Utils
 import org.testcontainers.DockerClientFactory
 import org.typelevel.log4cats.slf4j.Slf4jLogger
 import scala.concurrent.duration.*
@@ -320,6 +322,35 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
       committed.getOrElse(-1L)
     }
   }
+
+  private def vehicleSnapshotForPartition(
+      now: Instant,
+      partition: Int
+  ): toolycity.domain.FeedSnapshot[toolycity.domain.VehicleObservation] =
+    val candidate = (0 until 10_000).iterator.map { index =>
+      RealtimePublisherFixtures.vehicleSnapshotAt(
+        now.minusSeconds(29L),
+        now,
+        vehicleValue = s"identity-capacity-next-$index",
+        entityValue = s"identity-capacity-next-event-$index"
+      )
+    }.find { snapshot =>
+      val key = RealtimeEventV1
+        .fromSnapshot(snapshot)
+        .toOption
+        .flatMap(_.headOption)
+        .getOrElse(
+          throw new IllegalArgumentException("partition fixture is invalid")
+        )
+        .partitionKey
+        .getBytes(StandardCharsets.UTF_8)
+      Utils.toPositive(Utils.murmur2(key)) % 13 == partition
+    }
+    candidate.getOrElse(
+      throw new IllegalStateException(
+        "no vehicle identity fixture mapped to the requested Kafka partition"
+      )
+    )
 
   private def committedOffsetNow(
       bootstrapServers: String,
@@ -2974,6 +3005,7 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
       RealtimePersistenceRejectionKind.PartitionOutOfRange,
       RealtimePersistenceRejectionKind.TripEvidenceUnavailable,
       RealtimePersistenceRejectionKind.TypedStateCapacityExceeded,
+      RealtimePersistenceRejectionKind.VehicleIdentityCapacityExceeded,
       RealtimePersistenceRejectionKind.InvalidStoredData
     )
 
@@ -3714,6 +3746,9 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
     val typedCapacityFailure = new RealtimePersistenceRejected(
       RealtimePersistenceRejectionKind.TypedStateCapacityExceeded
     )
+    val vehicleIdentityCapacityFailure = new RealtimePersistenceRejected(
+      RealtimePersistenceRejectionKind.VehicleIdentityCapacityExceeded
+    )
     val evidenceFailure = new RealtimePersistenceRejected(
       RealtimePersistenceRejectionKind.TripEvidenceUnavailable
     )
@@ -3769,6 +3804,12 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
       )
       assertEquals(
         RealtimeEventConsumer.classifyWorkerFailure(typedCapacityFailure),
+        RealtimeEventConsumer.WorkerFailureClass.RealtimeCapacity
+      )
+      assertEquals(
+        RealtimeEventConsumer.classifyWorkerFailure(
+          vehicleIdentityCapacityFailure
+        ),
         RealtimeEventConsumer.WorkerFailureClass.RealtimeCapacity
       )
       assertEquals(
@@ -4337,6 +4378,127 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
             yield result
           }
         }
+      }
+    }
+  }
+
+  test("consumer retries a Kafka offset when a new vehicle identity is full") {
+    IntegrationServices.kafka.use { kafka =>
+      withDatabaseFixture { (database, fixture) =>
+            val bootstrap = kafka.getBootstrapServers
+            val now = Instant
+              .now()
+              .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+            val first = RealtimePublisherFixtures.vehicleSnapshotAt(
+              now.minusSeconds(30L),
+              now,
+              vehicleValue = "identity-capacity-first",
+              entityValue = "identity-capacity-first-event"
+            )
+            val logger = Slf4jLogger.getLoggerFromName[IO](
+              "toolycity-realtime-identity-capacity-test"
+            )
+            val retryPolicy = RealtimeEventConsumer.SupervisorRetryPolicy(
+              10.millis,
+              40.millis,
+              0.0
+            )
+
+            for
+              metrics <- IntegrationServices.runtimeMetrics
+              _ <- toolycity.KafkaTopicLifecycle.initializeTopics(bootstrap)
+              _ <- RealtimeEventConsumer
+                .resourceWithRetry(
+                  bootstrap,
+                  database,
+                  logger,
+                  Some(metrics),
+                  retryPolicy,
+                  IO.sleep,
+                  IO.pure(0.5)
+                )
+                .use { consumer =>
+                  for
+                    firstPublished <- RealtimeEventPublisher
+                      .resource(
+                        bootstrap,
+                        RealtimeSnapshotAdmission.fromCatalog(database.catalog),
+                        RealtimeKafkaStorageAdmission.fixedTopicBudget
+                      )
+                      .use(_.publish(first))
+                    _ <- awaitCounts(database, 1L)
+                    _ <- awaitCommittedOffset(
+                      bootstrap,
+                      new TopicPartition(
+                        firstPublished.events.head.acknowledgement.topic,
+                        firstPublished.events.head.acknowledgement.partition
+                      ),
+                      firstPublished.events.head.acknowledgement.offset + 1L
+                    )
+                    next = vehicleSnapshotForPartition(
+                      now,
+                      firstPublished.events.head.acknowledgement.partition
+                    )
+                    _ <- adminStatements(
+                      fixture,
+                      """UPDATE toolycity.realtime_vehicle_identity_capacity
+                        |SET capacity_limit = 1
+                        |WHERE capacity_scope IN ('provider', 'namespace')
+                        |  AND provider_id = 'publisher-fixture'""".stripMargin
+                    )
+                    nextPublished <- RealtimeEventPublisher
+                      .resource(
+                        bootstrap,
+                        RealtimeSnapshotAdmission.fromCatalog(database.catalog),
+                        RealtimeKafkaStorageAdmission.fixedTopicBudget
+                      )
+                      .use(_.publish(next))
+                    _ <- awaitWorkerEvent(
+                      metrics,
+                      "consumer",
+                      "temporary_failure",
+                      1L
+                    )
+                    _ <- awaitEventOutcome(metrics, "vehicle", "retried", 1L)
+                    _ <- awaitConsumerDegraded(consumer)
+                    beforeRecovery <- counts(database)
+                    committedBeforeRecovery <- committedOffsetNow(
+                      bootstrap,
+                      new TopicPartition(
+                        nextPublished.events.head.acknowledgement.topic,
+                        nextPublished.events.head.acknowledgement.partition
+                      )
+                    )
+                    _ <- adminStatements(
+                      fixture,
+                      """UPDATE toolycity.realtime_vehicle_identity_capacity
+                        |SET capacity_limit = 2
+                        |WHERE capacity_scope IN ('provider', 'namespace')
+                        |  AND provider_id = 'publisher-fixture'""".stripMargin
+                    )
+                    afterRecovery <- awaitCounts(database, 2L)
+                    committedAfterRecovery <- awaitCommittedOffset(
+                      bootstrap,
+                      new TopicPartition(
+                        nextPublished.events.head.acknowledgement.topic,
+                        nextPublished.events.head.acknowledgement.partition
+                      ),
+                      nextPublished.events.head.acknowledgement.offset + 1L
+                    )
+                    _ <- awaitConsumerHealthy(consumer)
+                  yield
+                    assertEquals(beforeRecovery, (1L, 1L, 1L))
+                    assertEquals(
+                      committedBeforeRecovery,
+                      Some(firstPublished.events.head.acknowledgement.offset + 1L)
+                    )
+                    assertEquals(afterRecovery, (2L, 2L, 2L))
+                    assertEquals(
+                      committedAfterRecovery,
+                      nextPublished.events.head.acknowledgement.offset + 1L
+                    )
+                }
+            yield ()
       }
     }
   }

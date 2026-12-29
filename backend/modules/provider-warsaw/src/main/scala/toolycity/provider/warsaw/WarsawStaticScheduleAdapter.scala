@@ -11,7 +11,8 @@ import toolycity.provider.ScheduleRequest
 object WarsawStaticScheduleAdapter:
   def input[F[_]](
       request: ScheduleRequest,
-      source: ReplayableZipInput[F]
+      source: ReplayableZipInput[F],
+      sourceAuthorized: Boolean = false
   ): Either[GtfsInputError, GtfsScheduleInput[F]] =
     if request == null || source == null ||
       request.providerId != WarsawProviderCatalog.providerId ||
@@ -19,7 +20,7 @@ object WarsawStaticScheduleAdapter:
       request.datasetId != WarsawProviderCatalog.datasetId ||
       request.identityNamespace != WarsawProviderCatalog.staticNamespace ||
       request.purpose == AdmissionPurpose.Production &&
-      !WarsawProviderCatalog.staticSource.ownerApproved
+      !sourceAuthorized
     then Left(GtfsInputError.MissingAuthorization)
     else
       GtfsScheduleInput.from(

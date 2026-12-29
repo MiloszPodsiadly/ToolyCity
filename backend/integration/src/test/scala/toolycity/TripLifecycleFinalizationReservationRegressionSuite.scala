@@ -40,6 +40,64 @@ final class TripLifecycleFinalizationReservationRegressionSuite
     }
   }
 
+  test("due finalization uses protected capacity at PostgreSQL limit") {
+    IntegrationServices.postgres.use { fixture =>
+      IntegrationServices.migrate(fixture) *>
+        IntegrationServices.refreshStorageEvidence(
+          fixture.storageMeasurementPath,
+          15_990_000_000L,
+          15_990_000_000L
+        ) *>
+        Database
+          .resource(fixture.database)
+          .use { db =>
+            for
+              _ <- insertTerminalLifecycles(db)
+              ordinary <- db.storageAdmission
+                .reserve(java.util.UUID.randomUUID(), 2L, 16_384L)
+                .use(_ => IO.unit)
+                .attempt
+              finalized <- db.realtime.finalizeDueTripLifecycles(10)
+              counts <- lifecycleCounts(db)
+              reservation <- db.transaction { connection =>
+                Using.resource(
+                  connection.prepareStatement(
+                    """SELECT operation_kind, reserved_rows, reserved_bytes,
+                      |       consumed_rows, consumed_bytes, state
+                      |FROM toolycity.storage_reservation
+                      |WHERE operation_kind = 'realtime_retention'
+                      |ORDER BY created_at DESC LIMIT 1""".stripMargin
+                  )
+                ) { statement =>
+                  Using.resource(statement.executeQuery()) { rows =>
+                    if !rows.next() then
+                      throw new IllegalStateException(
+                        "finalization recovery reservation is missing"
+                      )
+                    (
+                      rows.getString(1),
+                      rows.getLong(2),
+                      rows.getLong(3),
+                      rows.getLong(4),
+                      rows.getLong(5),
+                      rows.getString(6)
+                    )
+                  }
+                }
+              }
+            yield
+              assert(ordinary.isLeft)
+              assertEquals(finalized.finalized, 1)
+              assertEquals(finalized.workRemains, false)
+              assertEquals(counts, (1L, 0L, 1L))
+              assertEquals(
+                reservation,
+                ("realtime_retention", 2L, 16_384L, 2L, 16_384L, "committed")
+              )
+          }
+    }
+  }
+
   private def insertTerminalLifecycles(db: Database): IO[Unit] =
     db.transaction { connection =>
       Using.resource(

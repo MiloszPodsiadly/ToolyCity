@@ -18,7 +18,11 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       dueLifecycleCount: Int,
       retentionLifecycleCount: Int,
       dueDetailRows: Int,
+      regionDueLifecycleCountsAtStart: Vector[Int],
+      regionDueDetailRowsAtStart: Vector[Int],
+      regionDueFinalizedCountsAtStart: Vector[Int],
       unmatchedObservationCount: Int,
+      regionUnmatchedObservationCountsAtStart: Vector[Int],
       dueDetailsDeletedDuringTraffic: Int,
       dueLifecyclesFinalizedDuringTraffic: Int,
       unmatchedDeletedDuringTraffic: Int,
@@ -34,7 +38,10 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       dueLifecycleRemaining: Long,
       dueSummaryCount: Long,
       dueDetailRowsRemaining: Long,
+      regionDueLifecycleRemaining: Vector[Long],
+      regionDueDetailsRemaining: Vector[Long],
       unmatchedObservationsRemaining: Long,
+      regionUnmatchedObservationsRemaining: Vector[Long],
       retentionLifecycleRemaining: Long,
       retentionSummaryRemaining: Long,
       protectedCurrentTripDetails: Long,
@@ -54,6 +61,10 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       dueLifecycleRemaining == 0L &&
         dueSummaryCount == fixture.dueLifecycleCount.toLong &&
         dueDetailRowsRemaining == 0L &&
+        regionDueLifecycleRemaining.size == RegionCount &&
+        regionDueLifecycleRemaining.forall(_ == 0L) &&
+        regionDueDetailsRemaining.size == RegionCount &&
+        regionDueDetailsRemaining.forall(_ == 0L) &&
         unmatchedObservationsRemaining == 0L &&
         retentionLifecycleRemaining == 0L &&
         retentionSummaryRemaining == 0L &&
@@ -67,6 +78,14 @@ private[realtime] object MixedLifecycleRetentionWorkload:
         regionDueSummaryCounts == Vector.fill(RegionCount)(
           DueTripsPerRegion.toLong
         ) &&
+        fixture.regionDueLifecycleCountsAtStart.size == RegionCount &&
+        fixture.regionDueLifecycleCountsAtStart.forall(_ == DueTripsPerRegion) &&
+        fixture.regionDueDetailRowsAtStart.size == RegionCount &&
+        fixture.regionDueDetailRowsAtStart.forall(_ > 0) &&
+        fixture.regionDueFinalizedCountsAtStart.size == RegionCount &&
+        fixture.regionDueFinalizedCountsAtStart.forall(_ == 0) &&
+        regionUnmatchedObservationsRemaining.size == RegionCount &&
+        regionUnmatchedObservationsRemaining.forall(_ == 0L) &&
         dueDetailsDeletedDuringTraffic > 0 &&
         regionDueDetailsDeletedDuringTraffic.size == RegionCount &&
         regionDueDetailsDeletedDuringTraffic.forall(_ > 0) &&
@@ -82,7 +101,12 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       dueLifecycleRemaining: Long,
       dueSummaryCount: Long,
       dueDetailRowsRemaining: Long,
+      regionDueLifecycleRemaining: Vector[Long],
+      regionDueDetailsRemaining: Vector[Long],
+      regionDueActiveCounts: Vector[Long],
+      regionDueFinalizedCounts: Vector[Long],
       unmatchedObservationsRemaining: Long,
+      regionUnmatchedObservationsRemaining: Vector[Long],
       retentionLifecycleRemaining: Long,
       retentionSummaryRemaining: Long,
       protectedCurrentTripDetails: Long,
@@ -98,6 +122,10 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       dueLifecycleRemaining == 0L &&
         dueSummaryCount == fixture.dueLifecycleCount.toLong &&
         dueDetailRowsRemaining == 0L &&
+        regionDueLifecycleRemaining.size == RegionCount &&
+        regionDueLifecycleRemaining.forall(_ == 0L) &&
+        regionDueDetailsRemaining.size == RegionCount &&
+        regionDueDetailsRemaining.forall(_ == 0L) &&
         unmatchedObservationsRemaining == 0L &&
         retentionLifecycleRemaining == 0L &&
         retentionSummaryRemaining == 0L &&
@@ -108,30 +136,38 @@ private[realtime] object MixedLifecycleRetentionWorkload:
         protectedOvernightCount == RegionCount.toLong &&
         protectedReplayCount == fixture.dueLifecycleCount.toLong &&
         protectedReplaySummaryCount == fixture.dueLifecycleCount.toLong &&
+        regionDueFinalizedCounts == Vector.fill(RegionCount)(
+          DueTripsPerRegion.toLong
+        ) &&
         regionDueSummaryCounts == Vector.fill(RegionCount)(
           DueTripsPerRegion.toLong
-        )
+        ) &&
+        regionUnmatchedObservationsRemaining.size == RegionCount &&
+        regionUnmatchedObservationsRemaining.forall(_ == 0L)
 
     def toCheck(fixture: Fixture): Check =
       Check(
-        dueLifecycleRemaining,
-        dueSummaryCount,
-        dueDetailRowsRemaining,
-        unmatchedObservationsRemaining,
-        retentionLifecycleRemaining,
-        retentionSummaryRemaining,
-        protectedCurrentTripDetails,
-        protectedCurrentLifecycleCount,
-        protectedGraceCount,
-        activeScheduleVersionCount,
-        protectedOvernightCount,
-        protectedReplayCount,
-        protectedReplaySummaryCount,
-        regionDueSummaryCounts,
-        fixture.dueDetailsDeletedDuringTraffic,
-        fixture.dueLifecyclesFinalizedDuringTraffic,
-        fixture.unmatchedDeletedDuringTraffic,
-        fixture.regionDueDetailsDeletedDuringTraffic
+        dueLifecycleRemaining = dueLifecycleRemaining,
+        dueSummaryCount = dueSummaryCount,
+        dueDetailRowsRemaining = dueDetailRowsRemaining,
+        regionDueLifecycleRemaining = regionDueLifecycleRemaining,
+        regionDueDetailsRemaining = regionDueDetailsRemaining,
+        unmatchedObservationsRemaining = unmatchedObservationsRemaining,
+        regionUnmatchedObservationsRemaining = regionUnmatchedObservationsRemaining,
+        retentionLifecycleRemaining = retentionLifecycleRemaining,
+        retentionSummaryRemaining = retentionSummaryRemaining,
+        protectedCurrentTripDetails = protectedCurrentTripDetails,
+        protectedCurrentLifecycleCount = protectedCurrentLifecycleCount,
+        protectedGraceCount = protectedGraceCount,
+        activeScheduleVersionCount = activeScheduleVersionCount,
+        protectedOvernightCount = protectedOvernightCount,
+        protectedReplayCount = protectedReplayCount,
+        protectedReplaySummaryCount = protectedReplaySummaryCount,
+        regionDueSummaryCounts = regionDueSummaryCounts,
+        dueDetailsDeletedDuringTraffic = fixture.dueDetailsDeletedDuringTraffic,
+        dueLifecyclesFinalizedDuringTraffic = fixture.dueLifecyclesFinalizedDuringTraffic,
+        unmatchedDeletedDuringTraffic = fixture.unmatchedDeletedDuringTraffic,
+        regionDueDetailsDeletedDuringTraffic = fixture.regionDueDetailsDeletedDuringTraffic
       )
 
   private final case class TripFixture(
@@ -167,6 +203,7 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       dueTerminalRemaining: Long,
       regionDueDetailsRemaining: Vector[Long],
       regionDueFinalized: Vector[Long],
+      regionDueActiveCounts: Vector[Long],
       regionUnmatchedRemaining: Vector[Long],
       observedAt: FiniteDuration
   )
@@ -190,6 +227,9 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       dueLifecycleCount: Int,
       retentionLifecycleCount: Int,
       dueDetailRows: Int,
+      regionDueLifecycleCountsAtStart: Vector[Int],
+      regionDueDetailRowsAtStart: Vector[Int],
+      regionDueFinalizedCountsAtStart: Vector[Int],
       unmatchedObservationCount: Int
   )
 
@@ -205,21 +245,46 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       expectedDetailRows = RegionCount * (
         HotTripHistoryRows + (DueTripsPerRegion - 1) * SmallTripHistoryRows
       )
+      expectedDetailsPerRegion = HotTripHistoryRows +
+        (DueTripsPerRegion - 1) * SmallTripHistoryRows
       initial <- readCounts(database, runId)
       _ <- IO.raiseWhen(
-        initial.dueDetailRowsRemaining != expectedDetailRows.toLong
+        initial.dueDetailRowsRemaining != expectedDetailRows.toLong ||
+          initial.regionDueLifecycleRemaining != Vector.fill(RegionCount)(
+            DueTripsPerRegion.toLong
+          ) ||
+          initial.regionDueActiveCounts != Vector.fill(RegionCount)(
+            DueTripsPerRegion.toLong
+          ) ||
+          initial.regionDueDetailsRemaining != Vector.fill(RegionCount)(
+            expectedDetailsPerRegion.toLong
+          ) ||
+          initial.regionDueFinalizedCounts != Vector.fill(RegionCount)(0L) ||
+          initial.dueSummaryCount != 0L ||
+          initial.unmatchedObservationsRemaining != 0L
       )(
         new IllegalStateException(
           "mixed workload seed counts differ: due=" +
-            initial.dueDetailRowsRemaining + "/" + expectedDetailRows
+            initial.dueDetailRowsRemaining + "/" + expectedDetailRows +
+            " region_lifecycles=" +
+            initial.regionDueLifecycleRemaining.mkString(",") +
+            " region_active=" + initial.regionDueActiveCounts.mkString(",") +
+            " region_details=" + initial.regionDueDetailsRemaining.mkString(",") +
+            " region_finalized=" + initial.regionDueFinalizedCounts.mkString(",") +
+            " summaries=" + initial.dueSummaryCount +
+            " unmatched=" + initial.unmatchedObservationsRemaining +
+            "/0 before the measured window"
         )
       )
     yield Prepared(
-      runId,
-      DueTripCount,
-      RetentionLifecycleCount,
-      expectedDetailRows,
-      UnmatchedObservationCount
+      runId = runId,
+      dueLifecycleCount = DueTripCount,
+      retentionLifecycleCount = RetentionLifecycleCount,
+      dueDetailRows = expectedDetailRows,
+      regionDueLifecycleCountsAtStart = initial.regionDueActiveCounts.map(_.toInt),
+      regionDueDetailRowsAtStart = initial.regionDueDetailsRemaining.map(_.toInt),
+      regionDueFinalizedCountsAtStart = initial.regionDueFinalizedCounts.map(_.toInt),
+      unmatchedObservationCount = UnmatchedObservationCount
     )
 
   def activateAndAwaitConcurrentProgress(
@@ -233,52 +298,129 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       )
     else
       val activate =
-        Vector
-          .tabulate(RegionCount)(index =>
-            markDueLifecyclesTerminal(
-              database,
-              regionFixture(prepared.runId, index)
-            )
-          )
-          .sequence_ *>
-          awaitDueFinalization(database, prepared.runId) *>
-          makeDueLifecycleDetailsEligible(database, prepared.runId).flatMap {
-            retentionCandidatePlan =>
-              awaitConcurrentWorkerProgress(
-                database,
-                prepared.runId,
-                prepared.dueDetailRows,
-                trafficEnded
-              ).map { progress =>
-                Fixture(
-                  prepared.runId,
-                  prepared.dueLifecycleCount,
-                  prepared.retentionLifecycleCount,
-                  prepared.dueDetailRows,
-                  prepared.unmatchedObservationCount,
-                  prepared.dueDetailRows - progress.dueDetailsRemaining.toInt,
-                  progress.dueFinalized.toInt,
-                  prepared.unmatchedObservationCount -
-                    progress.unmatchedRemaining.toInt,
-                  progress.regionDueDetailsRemaining.map { remaining =>
-                    (HotTripHistoryRows + (DueTripsPerRegion - 1) *
-                      SmallTripHistoryRows) - remaining.toInt
-                  },
-                  progress.regionDueFinalized.map(_.toInt),
-                  progress.regionUnmatchedRemaining.map { remaining =>
-                    UnmatchedObservationCount / RegionCount - remaining.toInt
-                  },
-                  progress.observedAt,
-                  false,
-                  retentionCandidatePlan
+        activateUnmatchedObservations(database, prepared.runId).flatMap {
+          unmatchedAtWindowStart =>
+            readConcurrentProgress(database, prepared.runId).flatMap { baseline =>
+              val expectedRegionUnmatched = unmatchedAtWindowStart.map(_.toLong)
+              val baselineValid =
+                baseline.regionDueActiveCounts == prepared.regionDueLifecycleCountsAtStart.map(_.toLong) &&
+                  baseline.regionDueFinalized == prepared.regionDueFinalizedCountsAtStart.map(_.toLong) &&
+                  baseline.regionDueDetailsRemaining == prepared.regionDueDetailRowsAtStart.map(_.toLong) &&
+                  baseline.regionUnmatchedRemaining == expectedRegionUnmatched &&
+                  baseline.unmatchedRemaining == unmatchedAtWindowStart.sum.toLong
+              IO.raiseWhen(!baselineValid)(
+                new IllegalStateException(
+                  "mixed workload measured-window baseline changed before activation: " +
+                    "active=" + baseline.regionDueActiveCounts.mkString(",") +
+                    " finalized=" + baseline.regionDueFinalized.mkString(",") +
+                    " details=" + baseline.regionDueDetailsRemaining.mkString(",") +
+                    " unmatched=" + baseline.regionUnmatchedRemaining.mkString(",")
                 )
-              }
-          }
+              ) *>
+                Vector
+                  .tabulate(RegionCount)(index =>
+                    markDueLifecyclesTerminal(
+                      database,
+                      regionFixture(prepared.runId, index)
+                    )
+                  )
+                  .sequence_ *>
+                awaitDueFinalization(database, prepared.runId) *>
+                makeDueLifecycleDetailsEligible(database, prepared.runId).flatMap {
+                  retentionCandidatePlan =>
+                    awaitConcurrentWorkerProgress(
+                      database,
+                      prepared.runId,
+                      prepared.dueDetailRows,
+                      trafficEnded
+                    ).map { progress =>
+                      val unmatchedAtStart = unmatchedAtWindowStart.sum
+                      val regionDetailsDeleted = baseline.regionDueDetailsRemaining
+                        .zip(progress.regionDueDetailsRemaining)
+                        .map { case (starting, remaining) =>
+                          (starting - remaining).toInt
+                        }
+                      val regionLifecyclesFinalized = baseline.regionDueFinalized
+                        .zip(progress.regionDueFinalized)
+                        .map { case (starting, finalized) =>
+                          (finalized - starting).toInt
+                        }
+                      Fixture(
+                        runId = prepared.runId,
+                        dueLifecycleCount = prepared.dueLifecycleCount,
+                        retentionLifecycleCount = prepared.retentionLifecycleCount,
+                        dueDetailRows = prepared.dueDetailRows,
+                        regionDueLifecycleCountsAtStart = baseline.regionDueActiveCounts.map(_.toInt),
+                        regionDueDetailRowsAtStart = baseline.regionDueDetailsRemaining.map(_.toInt),
+                        regionDueFinalizedCountsAtStart = baseline.regionDueFinalized.map(_.toInt),
+                        unmatchedObservationCount = unmatchedAtStart,
+                        regionUnmatchedObservationCountsAtStart = unmatchedAtWindowStart,
+                        dueDetailsDeletedDuringTraffic = regionDetailsDeleted.sum,
+                        dueLifecyclesFinalizedDuringTraffic = regionLifecyclesFinalized.sum,
+                        unmatchedDeletedDuringTraffic = unmatchedAtStart - progress.unmatchedRemaining.toInt,
+                        regionDueDetailsDeletedDuringTraffic = regionDetailsDeleted,
+                        regionDueLifecyclesFinalizedDuringTraffic = regionLifecyclesFinalized,
+                        regionUnmatchedDeletedDuringTraffic = unmatchedAtWindowStart.zip(progress.regionUnmatchedRemaining)
+                          .map { case (starting, remaining) =>
+                            starting - remaining.toInt
+                          },
+                        progressObservedAt = progress.observedAt,
+                        progressOverlappedPublisher = false,
+                        retentionCandidatePlan = retentionCandidatePlan
+                      )
+                    }
+                }
+            }
+        }
 
       RealtimePipelinePerformanceProfile.awaitBeforeTrafficEnds(
         activate,
         trafficEnded
       )
+
+  private def activateUnmatchedObservations(
+      database: Database,
+      runId: String
+  ): IO[Vector[Int]] =
+    val regions = Vector.tabulate(RegionCount)(index => regionFixture(runId, index))
+    val expectedPerRegion = UnmatchedObservationCount / RegionCount
+    val receivedAt = Instant
+      .now()
+      .minusSeconds(20L * 60L)
+      .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val insert = regions.traverse_ { region =>
+      val vehicle = right(VehicleId.from(region.namespace, "vehicle-unmatched"))
+      val observations = (0 until expectedPerRegion).toVector.map { index =>
+        (
+          "orphan-" + runId + "-" + region.index + "-" + index,
+          unresolvedReference(
+            region.namespace,
+            "orphan-" + runId + "-" + index
+          ),
+          vehicle,
+          Some(receivedAt.plusSeconds(index.toLong))
+        )
+      }
+      persistObservations(database, region, observations)
+    }
+    insert *> database.transaction { connection =>
+      val countsAtWindowStart = Vector.tabulate(RegionCount)(index =>
+        count(
+          connection,
+          """SELECT count(*) FROM toolycity.realtime_vehicle_observations
+            |WHERE provider_id = ? AND trip_instance_id IS NULL
+            |  AND source_trip_id LIKE ?""".stripMargin,
+          runId + "-region-" + index,
+          "%orphan-" + runId + "-%"
+        ).toInt
+      )
+      if countsAtWindowStart != Vector.fill(RegionCount)(expectedPerRegion) then
+        throw new IllegalStateException(
+          "mixed unmatched fixture was not fully present at the measured-window boundary: " +
+            countsAtWindowStart.mkString(",")
+        )
+      countsAtWindowStart
+    }
 
   def awaitAndVerify(
       database: Database,
@@ -315,28 +457,6 @@ private[realtime] object MixedLifecycleRetentionWorkload:
     val historyVehicle = right(
       VehicleId.from(region.namespace, "vehicle-history")
     )
-    val unmatchedReceivedAt =
-      Instant
-        .now()
-        .minusSeconds(20L * 60L)
-        .truncatedTo(
-          java.time.temporal.ChronoUnit.MICROS
-        )
-    val orphanWrites =
-      (0 until UnmatchedObservationCount / RegionCount).toVector.traverse_ {
-        index =>
-          persistObservation(
-            database,
-            region,
-            "orphan-" + runId + "-" + region.index + "-" + index,
-            unresolvedReference(
-              region.namespace,
-              "orphan-" + runId + "-" + index
-            ),
-            historyVehicle,
-            Some(unmatchedReceivedAt.plusSeconds(index.toLong))
-          )
-      }
     val dueHistory = region.dueTrips.zipWithIndex.traverse_ {
       case (trip, index) =>
         val rows =
@@ -380,7 +500,7 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       graceVehicle,
       None
     )
-    orphanWrites *> dueHistory *> current *> overnight *> grace
+    dueHistory *> current *> overnight *> grace
 
   private def persistObservation(
       database: Database,
@@ -390,7 +510,19 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       vehicle: VehicleId,
       receivedAtOverride: Option[Instant]
   ): IO[Unit] =
-    val receivedAt = receivedAtOverride.getOrElse(nextReceivedAt())
+    persistObservations(
+      database,
+      region,
+      Vector((suffix, reference, vehicle, receivedAtOverride))
+    )
+
+  private def persistObservations(
+      database: Database,
+      region: RegionFixture,
+      observations: Vector[(String, TripReference, VehicleId, Option[Instant])]
+  ): IO[Unit] =
+    if observations.isEmpty then IO.unit
+    else {
     val source = right(
       RealtimeSourceContext.from(
         region.datasetId,
@@ -398,47 +530,50 @@ private[realtime] object MixedLifecycleRetentionWorkload:
         region.vehicleFeedId
       )
     )
-    val observationMetadata = right(
-      ObservationMetadata.from(
-        source,
-        ObservationIdentityEvidence.NoStableId,
-        Some(receivedAt),
-        None,
-        None,
-        receivedAt
+    val records = observations.map { case (suffix, reference, vehicle, overrideAt) =>
+      val receivedAt = overrideAt.getOrElse(nextReceivedAt())
+      val observationMetadata = right(
+        ObservationMetadata.from(
+          source,
+          ObservationIdentityEvidence.NoStableId,
+          Some(receivedAt),
+          None,
+          None,
+          receivedAt
+        )
       )
-    )
-    val observation = right(
-      PositionedVehicleObservation.from(
-        observationMetadata,
-        region.position,
-        PositionEvidence.Estimated,
-        Some(vehicle),
-        Some(reference),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None
+      val observation = right(
+        PositionedVehicleObservation.from(
+          observationMetadata,
+          region.position,
+          PositionEvidence.Estimated,
+          Some(vehicle),
+          Some(reference),
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None
+        )
       )
-    )
-    val entity = right(
-      FeedEntityId.from(region.vehicleFeedId, "mixed-" + suffix)
-    )
-    val record = right(
-      FeedRecord.from(
-        Some(right(FeedEntityKey.from(region.scope, entity))),
-        observation
+      val entity = right(
+        FeedEntityId.from(region.vehicleFeedId, "mixed-" + suffix)
       )
-    )
+      right(
+        FeedRecord.from(
+          Some(right(FeedEntityKey.from(region.scope, entity))),
+          observation
+        )
+      )
+    }
     val batch = right(
       FeedSnapshotResult.records(
         SnapshotUpdateMode.Full,
         SnapshotCompleteness.Complete,
-        Vector(record)
+        records
       )
     )
     val snapshot = right(
@@ -446,28 +581,30 @@ private[realtime] object MixedLifecycleRetentionWorkload:
         region.scope,
         batch,
         None,
-        receivedAt
+        observations.map(_._4.getOrElse(Instant.now())).max
       )
     )
     RealtimePersistenceTestSupport
       .processVehicleSnapshot(database, snapshot, Some(Instant.now()))
       .flatMap { result =>
-        if result.storedObservations == 1 then IO.unit
+        if result.storedObservations == observations.size then IO.unit
         else
           IO.raiseError(
             new IllegalStateException(
-              "mixed workload observation was not durably stored"
+              "mixed workload observations were not durably stored: " +
+                result.storedObservations + "/" + observations.size
             )
           )
       }
       .handleErrorWith(error =>
         IO.raiseError(
           new IllegalStateException(
-            "mixed workload observation failed: " + suffix,
+            "mixed workload observations failed for region " + region.index,
             error
           )
         )
       )
+    }
 
   private def nextReceivedAt(): Instant =
     val now = Instant.now()
@@ -900,6 +1037,15 @@ private[realtime] object MixedLifecycleRetentionWorkload:
           Vector.tabulate(RegionCount)(index =>
             count(
               connection,
+              """SELECT count(*) FROM toolycity.realtime_trip_lifecycle
+              |WHERE provider_id = ? AND trip_id LIKE 'due-%'
+              |  AND lifecycle_state IN ('active', 'stale')""".stripMargin,
+              runId + "-region-" + index
+            )
+          ),
+          Vector.tabulate(RegionCount)(index =>
+            count(
+              connection,
               """SELECT count(*) FROM toolycity.realtime_vehicle_observations
               |WHERE provider_id = ? AND trip_instance_id IS NULL
               |  AND source_trip_id LIKE ?""".stripMargin,
@@ -948,6 +1094,44 @@ private[realtime] object MixedLifecycleRetentionWorkload:
             |WHERE instance.provider_id LIKE ? AND instance.trip_id LIKE 'due-%'""".stripMargin,
           regionPattern
         ),
+        Vector.tabulate(RegionCount)(index =>
+          count(
+            connection,
+            """SELECT count(*) FROM toolycity.realtime_trip_lifecycle
+              |WHERE provider_id = ? AND trip_id LIKE 'due-%'
+              |  AND lifecycle_state <> 'purged'""".stripMargin,
+            runId + "-region-" + index
+          )
+        ),
+        Vector.tabulate(RegionCount)(index =>
+          count(
+            connection,
+            """SELECT count(*)
+              |FROM toolycity.realtime_vehicle_observations AS observation
+              |JOIN toolycity.realtime_trip_instances AS instance
+              |  ON instance.trip_instance_id = observation.trip_instance_id
+              |WHERE instance.provider_id = ? AND instance.trip_id LIKE 'due-%'""".stripMargin,
+            runId + "-region-" + index
+          )
+        ),
+        Vector.tabulate(RegionCount)(index =>
+          count(
+            connection,
+            """SELECT count(*) FROM toolycity.realtime_trip_lifecycle
+              |WHERE provider_id = ? AND trip_id LIKE 'due-%'
+              |  AND lifecycle_state IN ('active', 'stale')""".stripMargin,
+            runId + "-region-" + index
+          )
+        ),
+        Vector.tabulate(RegionCount)(index =>
+          count(
+            connection,
+            """SELECT count(*) FROM toolycity.realtime_trip_lifecycle
+              |WHERE provider_id = ? AND trip_id LIKE 'due-%'
+              |  AND lifecycle_state IN ('finalized', 'purged')""".stripMargin,
+            runId + "-region-" + index
+          )
+        ),
         count(
           connection,
           """SELECT count(*) FROM toolycity.realtime_vehicle_observations
@@ -955,6 +1139,16 @@ private[realtime] object MixedLifecycleRetentionWorkload:
             |  AND source_trip_id LIKE ?""".stripMargin,
           regionPattern,
           "%orphan-" + runId + "-%"
+        ),
+        Vector.tabulate(RegionCount)(index =>
+          count(
+            connection,
+            """SELECT count(*) FROM toolycity.realtime_vehicle_observations
+              |WHERE provider_id = ? AND trip_instance_id IS NULL
+              |  AND source_trip_id LIKE ?""".stripMargin,
+            runId + "-region-" + index,
+            "%orphan-" + runId + "-%"
+          )
         ),
         count(
           connection,

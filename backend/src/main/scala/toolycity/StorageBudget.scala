@@ -203,6 +203,10 @@ final class StorageBudget private (
         )
         freeAfter = available - pendingAndGrowth
         status = this.status(Some(total))
+        postgresLimit =
+          if request.kind == StorageGrowthKind.RetentionRecovery then
+            allocation.postgres
+          else allocation.postgres - retentionRecoveryReserveBytes
         _ <- Either.cond(
           freeAfter >= allocation.reserve,
           (),
@@ -212,11 +216,14 @@ final class StorageBudget private (
           )
         )
         _ <- Either.cond(
-          postgresTotal <= allocation.postgres,
+          postgresTotal <= postgresLimit,
           (),
           StorageGrowthRejection(
             StorageGrowthRejectionKind.CapacityLimited,
-            "PostgreSQL storage allocation would be exceeded"
+            if request.kind == StorageGrowthKind.RetentionRecovery then
+              "PostgreSQL storage allocation would be exceeded"
+            else
+              "PostgreSQL ordinary-growth limit would consume protected retention capacity"
           )
         )
         _ <- Either.cond(
@@ -402,9 +409,18 @@ final class StorageBudget private (
           )
         )
 
+  private def retentionRecoveryReserveBytes: Long =
+    math.min(
+      StorageBudget.RetentionRecoveryReserveMaximumBytes,
+      allocation.postgres / 10L
+    )
+
 object StorageBudget:
   val ceiling = 50_000_000_000L
   val normalTarget = 30_000_000_000L
+  // Holds up to twenty maximum-size realtime recovery leases. Admission still
+  // charges every lease against the same committed and outstanding watermarks.
+  val RetentionRecoveryReserveMaximumBytes = 100_000_000L
 
   def decimalGb(value: Long): Option[Long] =
     Option

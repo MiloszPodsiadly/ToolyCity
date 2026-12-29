@@ -266,12 +266,23 @@ private[toolycity] object GtfsSchedulePreparation:
       attributionsCsv: Option[String],
       licensesCsv: Option[String]
   ): Either[DomainError, ScheduleSourceProvenance] =
+    def mergedEvidence(
+        declared: Option[String],
+        archive: Option[String]
+    ): Option[String] =
+      (declared, archive) match
+        case (Some(left), Some(right)) if left == right => Some(left)
+        case (Some(left), Some(right))                 => Some(s"$left\n$right")
+        case (value @ Some(_), None)                   => value
+        case (None, value @ Some(_))                   => value
+        case (None, None)                              => None
+
     ScheduleSourceProvenance.from(
       source.flatMap(_.sourceUri),
       Some(digest),
       source.fold(Vector.empty[ScheduleSourceTermsReference])(_.terms),
-      attributionsCsv,
-      licensesCsv
+      mergedEvidence(source.flatMap(_.attributionsCsv), attributionsCsv),
+      mergedEvidence(source.flatMap(_.licensesCsv), licensesCsv)
     )
 
   private def limitProviderError(request: ScheduleRequest): ProviderError =

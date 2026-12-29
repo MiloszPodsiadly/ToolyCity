@@ -19,8 +19,7 @@ final class WarsawStaticSource private[warsaw] (
     val publisherName: String,
     val publisherUri: URI,
     val terms: Vector[WarsawSourceTermsReference],
-    val ownerApprovalRequired: Boolean,
-    val ownerApproved: Boolean
+  val ownerApprovalRequired: Boolean
 )
 
 object WarsawProviderCatalog:
@@ -68,8 +67,7 @@ object WarsawProviderCatalog:
           publisherDeclared = true
         )
       ),
-      ownerApprovalRequired = true,
-      ownerApproved = false
+      ownerApprovalRequired = true
     )
 
   val sourceProvenance: ScheduleSourceProvenance = checked(
@@ -84,8 +82,10 @@ object WarsawProviderCatalog:
           term.publisherDeclared
         )
       ),
-      None,
-      None
+      Some(
+        "Miasto Stołeczne Warszawa; Mikołaj Kuranowski; OpenStreetMap contributors"
+      ),
+      Some("ZTM Warszawa Data Usage Terms; ODbL for bus shapes")
     )
   )
 
