@@ -986,7 +986,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       redis: dev.profunktor.redis4cats.RedisCommands[IO, String, String],
       profile: Profile,
       ownerGeneration: Long,
-      firstOfferQueued: Option[Deferred[IO, Unit]] = None
+      firstOfferQueued: Option[Deferred[IO, Unit]] = None,
+      trafficEnded: Option[Deferred[IO, Unit]] = None
   ): IO[(PhaseResult, ProjectionResult)] =
     for
       tracking <- Ref.of[IO, ProjectionIndex](ProjectionIndex())
@@ -1008,7 +1009,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
             count = profile.measuredEvents,
             tracking = Some(tracking),
             phaseFinished = Some(phaseFinished),
-            firstOfferQueued = firstOfferQueued
+            firstOfferQueued = firstOfferQueued,
+            trafficEnded = trafficEnded
           )
           projection <- observerFiber.joinWithNever
         yield phase -> projection
@@ -1032,24 +1034,48 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       runMeasuredPhase(publisher, redis, profile, ownerGeneration)
         .map(_ -> None)
     else
-      Deferred[IO, Unit].flatMap { firstOfferQueued =>
-        Resource
-          .make(
-            runMeasuredPhase(
-              publisher,
-              redis,
-              profile,
-              ownerGeneration,
-              Some(firstOfferQueued)
-            ).start
-          )(_.cancel)
-          .use { fiber =>
-            firstOfferQueued.get *> MixedLifecycleRetentionWorkload
-              .seed(database)
-              .flatMap(fixture =>
-                fiber.joinWithNever.map(phase => phase -> Some(fixture))
-              )
-          }
+      MixedLifecycleRetentionWorkload.prepare(database).flatMap { prepared =>
+        (Deferred[IO, Unit], Deferred[IO, Unit]).tupled.flatMap {
+          (firstOfferQueued, trafficEnded) =>
+            Resource
+              .make(
+                runMeasuredPhase(
+                  publisher,
+                  redis,
+                  profile,
+                  ownerGeneration,
+                  Some(firstOfferQueued),
+                  Some(trafficEnded)
+                ).start
+              ) { fiber =>
+                trafficEnded.complete(()).void *> fiber.cancel
+              }
+              .use { fiber =>
+                firstOfferQueued.get *>
+                  MixedLifecycleRetentionWorkload
+                    .activateAndAwaitConcurrentProgress(
+                      database,
+                      prepared,
+                      trafficEnded
+                    )
+                    .flatMap { fixture =>
+                      fiber.joinWithNever.map { case (phase, projection) =>
+                        val overlapsPublisher =
+                          mixedProgressGatePassed(
+                            Some(fixture.progressObservedAt),
+                            phase.attempts,
+                            fixture.regionDueDetailsDeletedDuringTraffic,
+                            MixedLifecycleRetentionWorkload.RegionCount
+                          )
+                        (phase, projection) -> Some(
+                          fixture.copy(
+                            progressOverlappedPublisher = overlapsPublisher
+                          )
+                        )
+                      }
+                    }
+              }
+        }
       }
 
   private def verifyMixedWorkload(
@@ -1075,71 +1101,108 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       count: Int,
       tracking: Option[Ref[IO, ProjectionIndex]],
       phaseFinished: Option[Deferred[IO, Unit]],
-      firstOfferQueued: Option[Deferred[IO, Unit]] = None
+      firstOfferQueued: Option[Deferred[IO, Unit]] = None,
+      trafficEnded: Option[Deferred[IO, Unit]] = None
   ): IO[PhaseResult] =
-    Supervisor[IO](await = false).use { supervisor =>
-      for
-        queue <- Queue.bounded[IO, Option[Offer]](OfferQueueCapacity)
-        attempts <- Ref.of[IO, Map[Int, Attempt]](Map.empty)
-        completedCount <- Ref.of[IO, Int](0)
-        allCompleted <- Deferred[IO, Unit]
-        inFlight <- Ref.of[IO, Int](0)
-        peakInFlight <- Ref.of[IO, Int](0)
-        queueDepth <- Ref.of[IO, Int](0)
-        queueGate <- Semaphore[IO](1L)
-        peakQueue <- Ref.of[IO, Int](0)
-        state = PhaseState(
-          queue,
-          attempts,
-          completedCount,
-          allCompleted,
-          inFlight,
-          peakInFlight,
-          queueDepth,
-          queueGate,
-          peakQueue,
-          tracking,
-          count
-        )
-        readyWorkers <- Ref.of[IO, Int](0)
-        allWorkersReady <- Deferred[IO, Unit]
-        previousReceivedAt <- Ref.of[IO, Option[Instant]](None)
-        _ <- Stream
-          .range(0, PublisherWorkers)
-          .covary[IO]
-          .evalMap(_ =>
-            supervisor.supervise(
-              runOfferWorker(publisher, state, readyWorkers, allWorkersReady)
-            )
+    Supervisor[IO](await = false)
+      .use { supervisor =>
+        for
+          queue <- Queue.bounded[IO, Option[Offer]](OfferQueueCapacity)
+          attempts <- Ref.of[IO, Map[Int, Attempt]](Map.empty)
+          completedCount <- Ref.of[IO, Int](0)
+          allCompleted <- Deferred[IO, Unit]
+          inFlight <- Ref.of[IO, Int](0)
+          peakInFlight <- Ref.of[IO, Int](0)
+          queueDepth <- Ref.of[IO, Int](0)
+          queueGate <- Semaphore[IO](1L)
+          peakQueue <- Ref.of[IO, Int](0)
+          state = PhaseState(
+            queue,
+            attempts,
+            completedCount,
+            allCompleted,
+            inFlight,
+            peakInFlight,
+            queueDepth,
+            queueGate,
+            peakQueue,
+            tracking,
+            count
           )
-          .compile
-          .drain
-        _ <- allWorkersReady.get
-        startedAt <- IO.monotonic
-        generatorFinished <- (runOfferGenerator(
-          state,
-          profile,
-          firstIndex,
-          count,
+          readyWorkers <- Ref.of[IO, Int](0)
+          allWorkersReady <- Deferred[IO, Unit]
+          previousReceivedAt <- Ref.of[IO, Option[Instant]](None)
+          _ <- Stream
+            .range(0, PublisherWorkers)
+            .covary[IO]
+            .evalMap(_ =>
+              supervisor.supervise(
+                runOfferWorker(publisher, state, readyWorkers, allWorkersReady)
+              )
+            )
+            .compile
+            .drain
+          _ <- allWorkersReady.get
+          startedAt <- IO.monotonic
+          generatorFinished <- (runOfferGenerator(
+            state,
+            profile,
+            firstIndex,
+            count,
+            startedAt,
+            previousReceivedAt,
+            firstOfferQueued
+          ) *> IO.monotonic).timeout(profile.timeout)
+          _ <- allCompleted.get.timeout(profile.timeout)
+          _ <- trafficEnded.traverse_(_.complete(()).void)
+          completedAt <- IO.monotonic
+          _ <- phaseFinished.traverse_(_.complete(()).void)
+          _ <- List.fill(PublisherWorkers)(None).traverse_(queue.offer)
+          completed <- attempts.get.map(_.values.toVector.sortBy(_.index))
+          queuePeak <- peakQueue.get
+          flightPeak <- peakInFlight.get
+        yield PhaseResult(
+          completed,
           startedAt,
-          previousReceivedAt,
-          firstOfferQueued
-        ) *> IO.monotonic).timeout(profile.timeout)
-        _ <- allCompleted.get.timeout(profile.timeout)
-        completedAt <- IO.monotonic
-        _ <- phaseFinished.traverse_(_.complete(()).void)
-        _ <- List.fill(PublisherWorkers)(None).traverse_(queue.offer)
-        completed <- attempts.get.map(_.values.toVector.sortBy(_.index))
-        queuePeak <- peakQueue.get
-        flightPeak <- peakInFlight.get
-      yield PhaseResult(
-        completed,
-        startedAt,
-        generatorFinished,
-        completedAt,
-        queuePeak,
-        flightPeak
-      )
+          generatorFinished,
+          completedAt,
+          queuePeak,
+          flightPeak
+        )
+      }
+      .guarantee(trafficEnded.traverse_(_.complete(()).void))
+
+  private[realtime] def mixedProgressOverlappedPublisher(
+      observedAt: FiniteDuration,
+      attempts: Vector[Attempt]
+  ): Boolean =
+    attempts.exists { attempt =>
+      attempt.startedAt.exists(_ <= observedAt) &&
+      attempt.brokerAckAt.exists(observedAt <= _)
+    }
+
+  private[realtime] def mixedProgressGatePassed(
+      observedAt: Option[FiniteDuration],
+      attempts: Vector[Attempt],
+      regionDetailDeletes: Vector[Int],
+      expectedRegions: Int
+  ): Boolean =
+    expectedRegions > 0 && regionDetailDeletes.size == expectedRegions &&
+      regionDetailDeletes.forall(_ > 0) &&
+      observedAt.exists(mixedProgressOverlappedPublisher(_, attempts))
+
+  private[realtime] def awaitBeforeTrafficEnds[A](
+      work: IO[A],
+      trafficEnded: Deferred[IO, Unit]
+  ): IO[A] =
+    IO.race(work, trafficEnded.get).flatMap {
+      case Left(value) => IO.pure(value)
+      case Right(_)    =>
+        IO.raiseError(
+          new IllegalStateException(
+            "measured traffic ended before lifecycle/retention progress was observed"
+          )
+        )
     }
 
   private def completeAttempt(state: PhaseState, attempt: Attempt): IO[Unit] =
@@ -2344,7 +2407,7 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       result.mixedLifecycleRetentionCheck.fold(
         "mixed_lifecycle_retention=not_run"
       ) { mixed =>
-        s"mixed_lifecycle_retention passed=${mixed.passed} due_finalized=${mixed.check.dueSummaryCount}/${mixed.fixture.dueLifecycleCount} due_lifecycle_remaining=${mixed.check.dueLifecycleRemaining} due_detail_rows_deleted=${mixed.fixture.dueDetailRows - mixed.check.dueDetailRowsRemaining}/${mixed.fixture.dueDetailRows} due_detail_rows_remaining=${mixed.check.dueDetailRowsRemaining} due_detail_deleted_during_traffic=${mixed.check.dueDetailsDeletedDuringTraffic} region_details_deleted_during_traffic=${mixed.fixture.regionDueDetailsDeletedDuringTraffic.mkString(",")} unmatched_deleted_during_traffic=${mixed.check.unmatchedDeletedDuringTraffic}/${mixed.fixture.unmatchedObservationCount} finalized_during_traffic=${mixed.check.dueLifecyclesFinalizedDuringTraffic} retention_rows_remaining=${mixed.check.retentionLifecycleRemaining} retention_summaries_remaining=${mixed.check.retentionSummaryRemaining} protected_current=${mixed.check.protectedCurrentTripDetails}/${mixed.check.protectedCurrentLifecycleCount} protected_grace=${mixed.check.protectedGraceCount} active_schedule_versions=${mixed.check.activeScheduleVersionCount} protected_overnight=${mixed.check.protectedOvernightCount} replay_fence=${mixed.check.protectedReplayCount} replay_summary=${mixed.check.protectedReplaySummaryCount} region_due_summaries=${mixed.check.regionDueSummaryCounts.mkString(",")}"
+        s"mixed_lifecycle_retention passed=${mixed.passed} due_finalized=${mixed.check.dueSummaryCount}/${mixed.fixture.dueLifecycleCount} due_lifecycle_remaining=${mixed.check.dueLifecycleRemaining} due_detail_rows_deleted=${mixed.fixture.dueDetailRows - mixed.check.dueDetailRowsRemaining}/${mixed.fixture.dueDetailRows} due_detail_rows_remaining=${mixed.check.dueDetailRowsRemaining} due_detail_deleted_during_traffic=${mixed.check.dueDetailsDeletedDuringTraffic} region_details_deleted_during_traffic=${mixed.fixture.regionDueDetailsDeletedDuringTraffic.mkString(",")} unmatched_deleted_during_traffic=${mixed.check.unmatchedDeletedDuringTraffic}/${mixed.fixture.unmatchedObservationCount} region_unmatched_deleted_during_traffic=${mixed.fixture.regionUnmatchedDeletedDuringTraffic.mkString(",")} finalized_during_traffic=${mixed.check.dueLifecyclesFinalizedDuringTraffic} region_finalized_during_traffic=${mixed.fixture.regionDueLifecyclesFinalizedDuringTraffic.mkString(",")} progress_observed_ms_after_start=${(mixed.fixture.progressObservedAt - result.measuredPhase.startedAt).toMillis} progress_overlapped_publisher=${mixed.fixture.progressOverlappedPublisher} retention_worker_poll_ms=1000 retention_worker_batch_rows=4 lifecycle_worker_poll_ms=1000 lifecycle_worker_batch_rows=4 retention_rows_remaining=${mixed.check.retentionLifecycleRemaining} retention_summaries_remaining=${mixed.check.retentionSummaryRemaining} protected_current=${mixed.check.protectedCurrentTripDetails}/${mixed.check.protectedCurrentLifecycleCount} protected_grace=${mixed.check.protectedGraceCount} active_schedule_versions=${mixed.check.activeScheduleVersionCount} protected_overnight=${mixed.check.protectedOvernightCount} replay_fence=${mixed.check.protectedReplayCount} replay_summary=${mixed.check.protectedReplaySummaryCount} region_due_summaries=${mixed.check.regionDueSummaryCounts.mkString(",")}"
           .prependedAll(
             "retention_candidate_explain_analyze_buffers=" +
               mixed.fixture.retentionCandidatePlan.mkString(" | ") +

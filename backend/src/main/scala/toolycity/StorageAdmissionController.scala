@@ -67,8 +67,8 @@ final class StorageAdmissionController private (
     with RealtimeStorageAdmission:
   private val scheduleMaxRows = 100_000_001L
   private val scheduleMaxBytes = 14_000_000_000L
-  private val realtimeMaxRows = 1000L
-  private val realtimeMaxBytes = 5_000_000L
+  private val realtimeMaxRows = RealtimeStorageAdmission.MaxOperationRows
+  private val realtimeMaxBytes = RealtimeStorageAdmission.MaxOperationBytes
   private val sharedPoolCount = 15
   private val sharedPoolRows = realtimeMaxRows
   private val sharedPoolBytes = realtimeMaxBytes
@@ -177,6 +177,26 @@ final class StorageAdmissionController private (
           "realtime_history",
           reservationId.toString,
           StorageGrowthKind.RealtimeHistory,
+          rows,
+          estimatedBytes,
+          realtimeMaxRows,
+          realtimeMaxBytes
+        )
+      )(_.release)
+      .map(identity)
+
+  override private[toolycity] def reserveRetentionRecovery(
+      rows: Long,
+      estimatedBytes: Long
+  ): Resource[IO, RealtimeStorageReservation] =
+    val reservationId = UUID.randomUUID()
+    Resource
+      .make(
+        reserveDurably(
+          reservationId,
+          "realtime_retention",
+          reservationId.toString,
+          StorageGrowthKind.RetentionRecovery,
           rows,
           estimatedBytes,
           realtimeMaxRows,

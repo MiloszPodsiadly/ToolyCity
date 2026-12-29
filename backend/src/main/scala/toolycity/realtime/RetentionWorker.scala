@@ -135,7 +135,8 @@ object RetentionWorker:
             lifecycle.detailRowsDeleted,
             lifecycle.summariesDeleted,
             lifecycle.markersDeleted,
-            lifecycle.oldestDueAgeSeconds
+            lifecycle.oldestDueAgeSeconds,
+            lifecycle.storageBlocked.nonEmpty
           )
         )
       ) *>
@@ -173,12 +174,28 @@ object RetentionWorker:
               IO.monotonic.flatMap { finished =>
                 val workRemains = result.workRemains || lifecycle.workRemains
                 recordCycle(result, lifecycle, finished - started) *>
-                  reportHealthy *>
                   firstCycle.complete(()).void *>
-                  IO.sleep(
-                    if workRemains then settings.backlogDelay
-                    else settings.pollInterval
-                  )
+                  (lifecycle.storageBlocked match
+                    case Some(reason) =>
+                      runningHealthy.set(false) *>
+                        IO(
+                          metrics.foreach(
+                            _.realtimeWorkerEvent(
+                              "retention",
+                              "temporary_failure"
+                            )
+                          )
+                        ) *>
+                        logger.warn(
+                          s"Retention worker storage admission is blocked: ${reason.toString}"
+                        ) *>
+                        IO.sleep(settings.retryDelay)
+                    case None =>
+                      reportHealthy *>
+                        IO.sleep(
+                          if workRemains then settings.backlogDelay
+                          else settings.pollInterval
+                        ))
               }
             }
         }

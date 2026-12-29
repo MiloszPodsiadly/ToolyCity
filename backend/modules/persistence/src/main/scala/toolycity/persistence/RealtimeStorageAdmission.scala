@@ -3,6 +3,10 @@ package toolycity.persistence
 import cats.effect.{IO, Resource}
 import java.util.UUID
 
+object RealtimeStorageAdmission:
+  val MaxOperationRows = 1000L
+  val MaxOperationBytes = 5_000_000L
+
 trait RealtimeStorageAdmission:
   def reserve(
       reservationId: UUID,
@@ -22,6 +26,11 @@ trait RealtimeStorageAdmission:
       lane: String
   ): Resource[IO, RealtimeStorageReservation] =
     reservePooled(rows, estimatedBytes)
+
+  private[toolycity] def reserveRetentionRecovery(
+      rows: Long,
+      estimatedBytes: Long
+  ): Resource[IO, RealtimeStorageReservation]
 
 trait RealtimeStorageReservation:
   def reservationId: UUID

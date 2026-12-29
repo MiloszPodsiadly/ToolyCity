@@ -7,7 +7,11 @@ import munit.CatsEffectSuite
 import scala.concurrent.duration.*
 import scala.util.Using
 import toolycity.domain.*
-import toolycity.persistence.RealtimeProjectionTarget
+import toolycity.persistence.{
+  RealtimeProjectionTarget,
+  ScheduleImportFailure,
+  StorageAdmissionFailureKind
+}
 import toolycity.provider.{ScheduleRecord, ScheduleRequest}
 
 final class TripLifecycleCoverageRegressionSuite extends CatsEffectSuite:
@@ -52,6 +56,461 @@ final class TripLifecycleCoverageRegressionSuite extends CatsEffectSuite:
           .use(db => verifyVehicleStateExpiryRace(db, fixture, scenario))
     }
   }
+
+  test("vehicle state expiry consumes state and projection intent growth") {
+    val scenario = coverageScenario()
+    IntegrationServices.postgres.use { fixture =>
+      IntegrationServices.migrate(fixture) *>
+        Database
+          .resource(fixture.database)
+          .use(db => verifyVehicleStateExpiryAccounting(db, fixture, scenario))
+    }
+  }
+
+  test("large vehicle state expiry requests stay within reservation caps") {
+    val scenario = coverageScenario()
+    IntegrationServices.postgres.use { fixture =>
+      IntegrationServices.migrate(fixture) *>
+        Database
+          .resource(fixture.database)
+          .use(db => verifyVehicleStateExpiryBatchLimits(db, fixture, scenario))
+    }
+  }
+
+  test("vehicle state expiry uses protected headroom after normal denial") {
+    val scenario = coverageScenario()
+    IntegrationServices.postgres.use { fixture =>
+      IntegrationServices.migrate(fixture) *>
+        Database
+          .resource(fixture.database)
+          .use(db => verifyVehicleExpiryRecovery(db, fixture, scenario))
+    }
+  }
+
+  test("vehicle expiry remains blocked at the managed ceiling") {
+    val scenario = coverageScenario()
+    IntegrationServices.postgres.use { fixture =>
+      IntegrationServices.migrate(fixture) *>
+        Database
+          .resource(fixture.database)
+          .use(db => verifyVehicleExpiryHardStop(db, fixture, scenario))
+    }
+  }
+
+  private def verifyVehicleExpiryRecovery(
+      db: Database,
+      fixture: IntegrationServices.Postgres,
+      scenario: CoverageScenario
+  ): IO[Unit] =
+    val receivedAt = InstantNow.value.minusSeconds(400L)
+    val vehicleId = right(VehicleId.from(scenario.namespace, "expiry-recovery"))
+    val snapshot = observationSnapshot(
+      scenario.estimated.scope,
+      scenario.datasetId,
+      scenario.vehicleFeedId,
+      scenario.namespace,
+      "expiry-recovery",
+      scenario.estimatedReference,
+      receivedAt,
+      Some(scenario.position),
+      Some(vehicleId)
+    )
+    for
+      _ <- prepareSchedule(db, fixture, scenario)
+      seeded <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+        db,
+        snapshot,
+        Some(receivedAt)
+      )
+      _ <- IntegrationServices.refreshStorageEvidence(
+        fixture.storageMeasurementPath,
+        42_000_000_000L,
+        2_000_000L
+      )
+      ordinaryDenied <- db.storageAdmission
+        .reserve(java.util.UUID.randomUUID(), 1L, 1024L)
+        .use(_ => IO.unit)
+        .attempt
+      cleanup <- db.realtime.cleanupTripLifecycleRetention(10)
+      state <- latestVehicleState(db, scenario, vehicleId)
+      reservation <- latestRealtimeReservation(db, "realtime_retention")
+      operationKind <- latestRealtimeOperationKind(db)
+    yield
+      assertEquals(seeded.storedObservations, 1)
+      assertEquals(
+        ordinaryDenied.left.toOption.collect {
+          case failure: ScheduleImportFailure => failure.storageAdmissionFailure
+        }.flatten,
+        Some(StorageAdmissionFailureKind.CapacityLimited)
+      )
+      assertEquals(cleanup.vehicleStateReferencesExpired, 2)
+      assert(!cleanup.workRemains)
+      assertEquals(cleanup.storageBlocked, None)
+      assertEquals(state._2, false)
+      assertEquals(reservation, (2L, 16384L, 2L, 16384L, "committed"))
+      assertEquals(operationKind, "realtime_retention")
+
+  private def verifyVehicleExpiryHardStop(
+      db: Database,
+      fixture: IntegrationServices.Postgres,
+      scenario: CoverageScenario
+  ): IO[Unit] =
+    val receivedAt = InstantNow.value.minusSeconds(400L)
+    val vehicleId = right(
+      VehicleId.from(scenario.namespace, "expiry-hard-stop")
+    )
+    val snapshot = observationSnapshot(
+      scenario.estimated.scope,
+      scenario.datasetId,
+      scenario.vehicleFeedId,
+      scenario.namespace,
+      "expiry-hard-stop",
+      scenario.estimatedReference,
+      receivedAt,
+      Some(scenario.position),
+      Some(vehicleId)
+    )
+    for
+      _ <- prepareSchedule(db, fixture, scenario)
+      _ <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+        db,
+        snapshot,
+        Some(receivedAt)
+      )
+      _ <- IntegrationServices.refreshStorageEvidence(
+        fixture.storageMeasurementPath,
+        49_999_999_000L,
+        2_000_000L
+      )
+      cleanup <- db.realtime.cleanupTripLifecycleRetention(10)
+      state <- latestVehicleState(db, scenario, vehicleId)
+      reservationStateCounts <- db.transaction { connection =>
+        Using.resource(
+          connection.prepareStatement(
+            """SELECT count(*) FILTER (WHERE operation_kind = 'realtime_retention'),
+              |       count(*) FILTER (
+              |         WHERE operation_kind = 'realtime_retention'
+              |           AND state = 'active'
+              |       )
+              |FROM toolycity.storage_reservation""".stripMargin
+          )
+        ) { statement =>
+          Using.resource(statement.executeQuery()) { rows =>
+            assert(rows.next())
+            (rows.getLong(1), rows.getLong(2))
+          }
+        }
+      }
+    yield
+      assertEquals(cleanup.vehicleStateReferencesExpired, 0)
+      assert(cleanup.workRemains)
+      assertEquals(
+        cleanup.storageBlocked,
+        Some(StorageAdmissionFailureKind.CapacityLimited)
+      )
+      assert(state._2)
+      assertEquals(reservationStateCounts, (0L, 0L))
+
+  private def verifyVehicleStateExpiryBatchLimits(
+      db: Database,
+      fixture: IntegrationServices.Postgres,
+      scenario: CoverageScenario
+  ): IO[Unit] =
+    val receivedAt = InstantNow.value.minusSeconds(400L)
+    val vehicleId = right(
+      VehicleId.from(scenario.namespace, "expiry-batch-seed")
+    )
+    val snapshot = observationSnapshot(
+      scenario.estimated.scope,
+      scenario.datasetId,
+      scenario.vehicleFeedId,
+      scenario.namespace,
+      "expiry-batch-seed",
+      scenario.estimatedReference,
+      receivedAt,
+      Some(scenario.position),
+      Some(vehicleId)
+    )
+    for
+      _ <- prepareSchedule(db, fixture, scenario)
+      seeded <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+        db,
+        snapshot,
+        Some(receivedAt)
+      )
+      _ <- seedVehicleExpiryBatchRows(db, scenario, vehicleId, 1000)
+      dueCounts <- dueVehicleExpiryCounts(db, scenario)
+      first <- db.realtime.cleanupTripLifecycleRetention(1001)
+      firstReservation <- latestRealtimeReservation(db)
+      second <- db.realtime.cleanupTripLifecycleRetention(10000)
+      secondReservation <- latestRealtimeReservation(db)
+      third <- db.realtime.cleanupTripLifecycleRetention(10000)
+      fourth <- db.realtime.cleanupTripLifecycleRetention(10000)
+    yield
+      assertEquals(seeded.storedObservations, 1)
+      assertEquals(first.vehicleStateReferencesExpired, 305)
+      assert(first.workRemains)
+      assertEquals(second.vehicleStateReferencesExpired, 305)
+      assert(second.workRemains)
+      assertEquals(
+        firstReservation,
+        (610L, 4_997_120L, 610L, 4_997_120L, "committed")
+      )
+      assertEquals(secondReservation, firstReservation)
+      assertEquals(third.vehicleStateReferencesExpired, 305)
+      assert(third.workRemains)
+      assert(fourth.vehicleStateReferencesExpired > 0)
+      assert(!fourth.workRemains)
+      assert(dueCounts._2 >= 1001L)
+      assertEquals(
+        first.vehicleStateReferencesExpired.toLong +
+          second.vehicleStateReferencesExpired.toLong +
+          third.vehicleStateReferencesExpired.toLong +
+          fourth.vehicleStateReferencesExpired.toLong,
+        dueCounts._2
+      )
+
+  private def dueVehicleExpiryCounts(
+      db: Database,
+      scenario: CoverageScenario
+  ): IO[(Long, Long)] =
+    db.transaction { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          """SELECT count(*)::bigint,
+            |       COALESCE(sum(
+            |         CASE WHEN position_observation_id IS NOT NULL
+            |           AND position_received_at <= clock_timestamp() - interval '300 seconds'
+            |           THEN 1 ELSE 0 END +
+            |         CASE WHEN status_observation_id IS NOT NULL
+            |           AND status_received_at <= clock_timestamp() - interval '300 seconds'
+            |           THEN 1 ELSE 0 END
+            |       ), 0)::bigint
+            |FROM toolycity.realtime_latest_vehicle_state
+            |WHERE provider_id = ? AND namespace_kind = 'dataset'
+            |  AND namespace_value = ?
+            |  AND ((position_observation_id IS NOT NULL
+            |        AND position_received_at <= clock_timestamp() - interval '300 seconds')
+            |    OR (status_observation_id IS NOT NULL
+            |        AND status_received_at <= clock_timestamp() - interval '300 seconds'))""".stripMargin
+        )
+      ) { statement =>
+        statement.setString(1, scenario.providerId.value)
+        statement.setString(2, scenario.namespace.value)
+        Using.resource(statement.executeQuery()) { rows =>
+          assert(rows.next())
+          (rows.getLong(1), rows.getLong(2))
+        }
+      }
+    }
+
+  private def seedVehicleExpiryBatchRows(
+      db: Database,
+      scenario: CoverageScenario,
+      seedVehicleId: VehicleId,
+      additionalRows: Int
+  ): IO[Unit] =
+    db.transaction { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          """WITH seed AS (
+            |  SELECT provider_id, namespace_kind, namespace_value,
+            |         position, position_observed_at, position_evidence,
+            |         position_received_at, position_observation_id,
+            |         position_dataset_id
+            |  FROM toolycity.realtime_latest_vehicle_state
+            |  WHERE provider_id = ? AND namespace_kind = 'dataset'
+            |    AND namespace_value = ? AND vehicle_id = ?
+            |)
+            |INSERT INTO toolycity.realtime_vehicle_identity
+            |  (provider_id, namespace_kind, namespace_value,
+            |   dataset_namespace_id, authority_namespace_id, vehicle_id,
+            |   first_received_at, last_received_at)
+            |SELECT seed.provider_id, seed.namespace_kind, seed.namespace_value,
+            |       seed.namespace_value, NULL, 'expiry-batch-' || item.number,
+            |       seed.position_received_at, seed.position_received_at
+            |FROM seed CROSS JOIN generate_series(1, ?) AS item(number)""".stripMargin
+        )
+      ) { statement =>
+        statement.setString(1, scenario.providerId.value)
+        statement.setString(2, scenario.namespace.value)
+        statement.setString(3, seedVehicleId.value)
+        statement.setInt(4, additionalRows)
+        assertEquals(statement.executeUpdate(), additionalRows)
+      }
+      Using.resource(
+        connection.prepareStatement(
+          """WITH seed AS (
+            |  SELECT provider_id, namespace_kind, namespace_value,
+            |         position, position_observed_at, position_evidence,
+            |         position_received_at, position_observation_id,
+            |         position_dataset_id
+            |  FROM toolycity.realtime_latest_vehicle_state
+            |  WHERE provider_id = ? AND namespace_kind = 'dataset'
+            |    AND namespace_value = ? AND vehicle_id = ?
+            |)
+            |INSERT INTO toolycity.realtime_latest_vehicle_state
+            |  (provider_id, namespace_kind, namespace_value, vehicle_id,
+            |   position, position_observed_at, position_evidence,
+            |   position_received_at, position_observation_id,
+            |   position_dataset_id, projection_revision)
+            |SELECT seed.provider_id, seed.namespace_kind, seed.namespace_value,
+            |       identity.vehicle_id, seed.position, seed.position_observed_at,
+            |       seed.position_evidence, seed.position_received_at,
+            |       seed.position_observation_id, seed.position_dataset_id, 1
+            |FROM seed
+            |JOIN toolycity.realtime_vehicle_identity AS identity
+            |  ON identity.provider_id = seed.provider_id
+            | AND identity.namespace_kind = seed.namespace_kind
+            | AND identity.namespace_value = seed.namespace_value
+            |WHERE identity.vehicle_id ~ '^expiry-batch-[0-9]+$'""".stripMargin
+        )
+      ) { statement =>
+        statement.setString(1, scenario.providerId.value)
+        statement.setString(2, scenario.namespace.value)
+        statement.setString(3, seedVehicleId.value)
+        assertEquals(statement.executeUpdate(), additionalRows)
+      }
+    }
+
+  private def verifyVehicleStateExpiryAccounting(
+      db: Database,
+      fixture: IntegrationServices.Postgres,
+      scenario: CoverageScenario
+  ): IO[Unit] =
+    val receivedAt = InstantNow.value.minusSeconds(400L)
+    val statusReceivedAt = receivedAt.plusSeconds(1L)
+    val vehicleId = right(
+      VehicleId.from(scenario.namespace, "expiry-accounting")
+    )
+    val positionSnapshot = observationSnapshot(
+      scenario.estimated.scope,
+      scenario.datasetId,
+      scenario.vehicleFeedId,
+      scenario.namespace,
+      "expiry-accounting-position",
+      scenario.estimatedReference,
+      receivedAt,
+      Some(scenario.position),
+      Some(vehicleId)
+    )
+    val statusSnapshot = observationSnapshot(
+      scenario.estimated.scope,
+      scenario.datasetId,
+      scenario.vehicleFeedId,
+      scenario.namespace,
+      "expiry-accounting-status",
+      scenario.estimatedReference,
+      statusReceivedAt,
+      None,
+      Some(vehicleId),
+      Some(VehicleStopStatus.At)
+    )
+    for
+      _ <- prepareSchedule(db, fixture, scenario)
+      positionWrite <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+        db,
+        positionSnapshot,
+        Some(receivedAt)
+      )
+      statusWrite <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+        db,
+        statusSnapshot,
+        Some(statusReceivedAt)
+      )
+      _ <- IO.blocking {
+        val admin = fixture.database.target.dataSource(fixture.admin)
+        Using.resource(admin.getConnection()) { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """DELETE FROM toolycity.realtime_projection_intent
+                |WHERE provider_id = ? AND namespace_kind = 'dataset'
+                |  AND namespace_value = ? AND vehicle_id = ?""".stripMargin
+            )
+          ) { statement =>
+            statement.setString(1, scenario.providerId.value)
+            statement.setString(2, scenario.namespace.value)
+            statement.setString(3, vehicleId.value)
+            assertEquals(statement.executeUpdate(), 1)
+          }
+        }
+      }
+      watermarkBefore <- storageGrowthWatermark(db)
+      cleanup <- db.realtime.cleanupTripLifecycleRetention(10)
+      state <- latestVehicleState(db, scenario, vehicleId)
+      watermarkAfter <- storageGrowthWatermark(db)
+      reservation <- latestRealtimeReservation(db)
+    yield
+      assertEquals(positionWrite.storedObservations, 1)
+      assertEquals(statusWrite.storedObservations, 1)
+      assertEquals(cleanup.vehicleStateReferencesExpired, 2)
+      assert(!cleanup.workRemains)
+      assertEquals(state._1, None)
+      assert(!state._2)
+      assert(!state._4)
+      assertEquals(state._6, Some(statusReceivedAt))
+      assertEquals(state._8, state._7)
+      assertEquals(reservation, (2L, 16384L, 2L, 16384L, "committed"))
+      assertEquals(watermarkAfter - watermarkBefore, 16384L)
+
+  private def storageGrowthWatermark(db: Database): IO[Long] =
+    db.transaction { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          "SELECT committed_growth_watermark FROM toolycity.storage_budget_state WHERE singleton"
+        )
+      ) { statement =>
+        Using.resource(statement.executeQuery()) { rows =>
+          assert(rows.next())
+          rows.getLong(1)
+        }
+      }
+    }
+
+  private def latestRealtimeReservation(
+      db: Database,
+      operationKind: String = "realtime_history"
+  ): IO[(Long, Long, Long, Long, String)] =
+    db.transaction { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          """SELECT reserved_rows, reserved_bytes, consumed_rows, consumed_bytes, state
+            |FROM toolycity.storage_reservation
+            |WHERE operation_kind = ?
+            |ORDER BY created_at DESC, reservation_id DESC
+            |LIMIT 1""".stripMargin
+        )
+      ) { statement =>
+        statement.setString(1, operationKind)
+        Using.resource(statement.executeQuery()) { rows =>
+          assert(rows.next())
+          (
+            rows.getLong(1),
+            rows.getLong(2),
+            rows.getLong(3),
+            rows.getLong(4),
+            rows.getString(5)
+          )
+        }
+      }
+    }
+
+  private def latestRealtimeOperationKind(db: Database): IO[String] =
+    db.transaction { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          """SELECT operation_kind FROM toolycity.storage_reservation
+            |WHERE operation_kind IN ('realtime_history', 'realtime_retention')
+            |ORDER BY created_at DESC, reservation_id DESC
+            |LIMIT 1""".stripMargin
+        )
+      ) { statement =>
+        Using.resource(statement.executeQuery()) { rows =>
+          assert(rows.next())
+          rows.getString(1)
+        }
+      }
+    }
 
   private def verifyVehicleStateExpiryRace(
       db: Database,

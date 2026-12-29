@@ -23,6 +23,10 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       dueLifecyclesFinalizedDuringTraffic: Int,
       unmatchedDeletedDuringTraffic: Int,
       regionDueDetailsDeletedDuringTraffic: Vector[Int],
+      regionDueLifecyclesFinalizedDuringTraffic: Vector[Int],
+      regionUnmatchedDeletedDuringTraffic: Vector[Int],
+      progressObservedAt: FiniteDuration,
+      progressOverlappedPublisher: Boolean,
       retentionCandidatePlan: Vector[String]
   )
 
@@ -67,6 +71,11 @@ private[realtime] object MixedLifecycleRetentionWorkload:
         regionDueDetailsDeletedDuringTraffic.size == RegionCount &&
         regionDueDetailsDeletedDuringTraffic.forall(_ > 0) &&
         dueLifecyclesFinalizedDuringTraffic > 0 &&
+        fixture.regionDueLifecyclesFinalizedDuringTraffic.size == RegionCount &&
+        fixture.regionDueLifecyclesFinalizedDuringTraffic.forall(_ > 0) &&
+        fixture.regionUnmatchedDeletedDuringTraffic.size == RegionCount &&
+        fixture.regionUnmatchedDeletedDuringTraffic.forall(_ > 0) &&
+        fixture.progressOverlappedPublisher &&
         unmatchedDeletedDuringTraffic == fixture.unmatchedObservationCount
 
   private final case class Counts(
@@ -156,10 +165,13 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       unmatchedRemaining: Long,
       dueFinalized: Long,
       dueTerminalRemaining: Long,
-      regionDueDetailsRemaining: Vector[Long]
+      regionDueDetailsRemaining: Vector[Long],
+      regionDueFinalized: Vector[Long],
+      regionUnmatchedRemaining: Vector[Long],
+      observedAt: FiniteDuration
   )
 
-  private val RegionCount = 2
+  private[realtime] val RegionCount = 2
   private val DueTripsPerRegion = 6
   private val DueTripCount = RegionCount * DueTripsPerRegion
   private val RetentionLifecycleCount = 6
@@ -173,7 +185,15 @@ private[realtime] object MixedLifecycleRetentionWorkload:
   private val MixedProgressTimeout = 20.seconds
   private val lastGeneratedReceivedAtMicros = new AtomicLong(0L)
 
-  def seed(database: Database): IO[Fixture] =
+  final case class Prepared(
+      runId: String,
+      dueLifecycleCount: Int,
+      retentionLifecycleCount: Int,
+      dueDetailRows: Int,
+      unmatchedObservationCount: Int
+  )
+
+  def prepare(database: Database): IO[Prepared] =
     val runId = UUID.randomUUID().toString.replace("-", "")
     val regionFixtures =
       Vector.tabulate(RegionCount)(index => regionFixture(runId, index))
@@ -181,7 +201,6 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       _ <- regionFixtures.traverse_(importRegion(database, _))
       _ <- regionFixtures.traverse_(seedRegionObservations(database, runId, _))
       _ <- regionFixtures.traverse_(insertRetentionMarkers(database, runId, _))
-      _ <- regionFixtures.traverse_(markDueLifecyclesTerminal(database, _))
       _ <- regionFixtures.traverse_(markGraceLifecycleWithinGrace(database, _))
       expectedDetailRows = RegionCount * (
         HotTripHistoryRows + (DueTripsPerRegion - 1) * SmallTripHistoryRows
@@ -195,31 +214,71 @@ private[realtime] object MixedLifecycleRetentionWorkload:
             initial.dueDetailRowsRemaining + "/" + expectedDetailRows
         )
       )
-      _ <- awaitDueFinalization(database, runId)
-      retentionCandidatePlan <- makeDueLifecycleDetailsEligible(
-        database,
-        runId
-      )
-      progress <- awaitConcurrentWorkerProgress(
-        database,
-        runId,
-        expectedDetailRows
-      )
-    yield Fixture(
+    yield Prepared(
       runId,
       DueTripCount,
       RetentionLifecycleCount,
       expectedDetailRows,
-      UnmatchedObservationCount,
-      expectedDetailRows - progress.dueDetailsRemaining.toInt,
-      progress.dueFinalized.toInt,
-      UnmatchedObservationCount - progress.unmatchedRemaining.toInt,
-      progress.regionDueDetailsRemaining.map { remaining =>
-        (HotTripHistoryRows + (DueTripsPerRegion - 1) * SmallTripHistoryRows) -
-          remaining.toInt
-      },
-      retentionCandidatePlan
+      UnmatchedObservationCount
     )
+
+  def activateAndAwaitConcurrentProgress(
+      database: Database,
+      prepared: Prepared,
+      trafficEnded: cats.effect.Deferred[IO, Unit]
+  ): IO[Fixture] =
+    if prepared == null || trafficEnded == null then
+      IO.raiseError(
+        new IllegalArgumentException("mixed traffic gate is missing")
+      )
+    else
+      val activate =
+        Vector
+          .tabulate(RegionCount)(index =>
+            markDueLifecyclesTerminal(
+              database,
+              regionFixture(prepared.runId, index)
+            )
+          )
+          .sequence_ *>
+          awaitDueFinalization(database, prepared.runId) *>
+          makeDueLifecycleDetailsEligible(database, prepared.runId).flatMap {
+            retentionCandidatePlan =>
+              awaitConcurrentWorkerProgress(
+                database,
+                prepared.runId,
+                prepared.dueDetailRows,
+                trafficEnded
+              ).map { progress =>
+                Fixture(
+                  prepared.runId,
+                  prepared.dueLifecycleCount,
+                  prepared.retentionLifecycleCount,
+                  prepared.dueDetailRows,
+                  prepared.unmatchedObservationCount,
+                  prepared.dueDetailRows - progress.dueDetailsRemaining.toInt,
+                  progress.dueFinalized.toInt,
+                  prepared.unmatchedObservationCount -
+                    progress.unmatchedRemaining.toInt,
+                  progress.regionDueDetailsRemaining.map { remaining =>
+                    (HotTripHistoryRows + (DueTripsPerRegion - 1) *
+                      SmallTripHistoryRows) - remaining.toInt
+                  },
+                  progress.regionDueFinalized.map(_.toInt),
+                  progress.regionUnmatchedRemaining.map { remaining =>
+                    UnmatchedObservationCount / RegionCount - remaining.toInt
+                  },
+                  progress.observedAt,
+                  false,
+                  retentionCandidatePlan
+                )
+              }
+          }
+
+      RealtimePipelinePerformanceProfile.awaitBeforeTrafficEnds(
+        activate,
+        trafficEnded
+      )
 
   def awaitAndVerify(
       database: Database,
@@ -615,7 +674,8 @@ private[realtime] object MixedLifecycleRetentionWorkload:
   private def awaitConcurrentWorkerProgress(
       database: Database,
       runId: String,
-      initialDueDetailRows: Int
+      initialDueDetailRows: Int,
+      trafficEnded: cats.effect.Deferred[IO, Unit]
   ): IO[ConcurrentProgress] =
     def poll: IO[ConcurrentProgress] =
       readConcurrentProgress(database, runId).flatMap { progress =>
@@ -629,6 +689,10 @@ private[realtime] object MixedLifecycleRetentionWorkload:
           )
         if progress.dueFinalized > 0L && deletedDuringTraffic > 0L &&
           progress.unmatchedRemaining == 0L && everyRegionProgressed
+          && progress.regionDueFinalized.size == RegionCount &&
+          progress.regionDueFinalized.forall(_ > 0L) &&
+          progress.regionUnmatchedRemaining.size == RegionCount &&
+          progress.regionUnmatchedRemaining.forall(_ == 0L)
         then IO.pure(progress)
         else IO.sleep(100.millis) *> poll
       }
@@ -778,53 +842,77 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       database: Database,
       runId: String
   ): IO[ConcurrentProgress] =
-    database.transaction { connection =>
-      ConcurrentProgress(
-        count(
-          connection,
-          """SELECT count(*)
+    database
+      .transaction { connection =>
+        ConcurrentProgress(
+          count(
+            connection,
+            """SELECT count(*)
             |FROM toolycity.realtime_vehicle_observations AS observation
             |JOIN toolycity.realtime_trip_instances AS instance
             |  ON instance.trip_instance_id = observation.trip_instance_id
             |WHERE instance.provider_id LIKE ? AND instance.trip_id LIKE 'due-%'""".stripMargin,
-          runId + "-region-%"
-        ),
-        count(
-          connection,
-          """SELECT count(*) FROM toolycity.realtime_vehicle_observations
+            runId + "-region-%"
+          ),
+          count(
+            connection,
+            """SELECT count(*) FROM toolycity.realtime_vehicle_observations
             |WHERE provider_id LIKE ? AND trip_instance_id IS NULL
             |  AND source_trip_id LIKE ?""".stripMargin,
-          runId + "-region-%",
-          "%orphan-" + runId + "-%"
-        ),
-        count(
-          connection,
-          """SELECT count(*) FROM toolycity.realtime_trip_lifecycle
+            runId + "-region-%",
+            "%orphan-" + runId + "-%"
+          ),
+          count(
+            connection,
+            """SELECT count(*) FROM toolycity.realtime_trip_lifecycle
             |WHERE provider_id LIKE ? AND trip_id LIKE 'due-%'
             |  AND lifecycle_state IN ('finalized', 'purged')""".stripMargin,
-          runId + "-region-%"
-        ),
-        count(
-          connection,
-          """SELECT count(*) FROM toolycity.realtime_trip_lifecycle
+            runId + "-region-%"
+          ),
+          count(
+            connection,
+            """SELECT count(*) FROM toolycity.realtime_trip_lifecycle
             |WHERE provider_id LIKE ? AND trip_id LIKE 'due-%'
             |  AND lifecycle_state = 'terminal'
             |  AND terminal_cutoff_at <= transaction_timestamp()""".stripMargin,
-          runId + "-region-%"
-        ),
-        Vector.tabulate(RegionCount)(index =>
-          count(
-            connection,
-            """SELECT count(*)
+            runId + "-region-%"
+          ),
+          Vector.tabulate(RegionCount)(index =>
+            count(
+              connection,
+              """SELECT count(*)
               |FROM toolycity.realtime_vehicle_observations AS observation
               |JOIN toolycity.realtime_trip_instances AS instance
               |  ON instance.trip_instance_id = observation.trip_instance_id
               |WHERE instance.provider_id = ? AND instance.trip_id LIKE 'due-%'""".stripMargin,
-            runId + "-region-" + index
-          )
+              runId + "-region-" + index
+            )
+          ),
+          Vector.tabulate(RegionCount)(index =>
+            count(
+              connection,
+              """SELECT count(*) FROM toolycity.realtime_trip_lifecycle
+              |WHERE provider_id = ? AND trip_id LIKE 'due-%'
+              |  AND lifecycle_state IN ('finalized', 'purged')""".stripMargin,
+              runId + "-region-" + index
+            )
+          ),
+          Vector.tabulate(RegionCount)(index =>
+            count(
+              connection,
+              """SELECT count(*) FROM toolycity.realtime_vehicle_observations
+              |WHERE provider_id = ? AND trip_instance_id IS NULL
+              |  AND source_trip_id LIKE ?""".stripMargin,
+              runId + "-region-" + index,
+              "%orphan-" + runId + "-%"
+            )
+          ),
+          Duration.Zero
         )
+      }
+      .flatMap(progress =>
+        IO.monotonic.map(at => progress.copy(observedAt = at))
       )
-    }
 
   private def readCounts(database: Database, runId: String): IO[Counts] =
     database.transaction { connection =>

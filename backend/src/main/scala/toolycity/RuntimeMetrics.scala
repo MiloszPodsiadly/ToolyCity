@@ -43,6 +43,7 @@ final class RuntimeMetrics private (
   private val retentionDeletedRows = new LongAdder
   private val retentionWorkerCycles = new LongAdder
   private val retentionWorkerWorkRemains = new AtomicInteger(-1)
+  private val retentionWorkerStorageBlocked = new AtomicInteger(-1)
   private val tripLifecycleVehicleStateReferencesExpired = new LongAdder
   private val tripLifecycleRetentionDetailsDeleted = new LongAdder
   private val tripLifecycleRetentionSummariesDeleted = new LongAdder
@@ -193,10 +194,12 @@ final class RuntimeMetrics private (
       detailsDeleted: Int,
       summariesDeleted: Int,
       markersDeleted: Int,
-      oldestDueAgeSeconds: Option[Long]
+      oldestDueAgeSeconds: Option[Long],
+      storageBlocked: Boolean = false
   ): Unit =
     retentionWorkerCycles.increment()
     retentionWorkerWorkRemains.set(if workRemains then 1 else 0)
+    retentionWorkerStorageBlocked.set(if storageBlocked then 1 else 0)
     tripLifecycleVehicleStateReferencesExpired.add(
       nonNegative(vehicleStateReferencesExpired.toLong)
     )
@@ -551,6 +554,7 @@ final class RuntimeMetrics private (
       s"toolycity_retention_deleted_rows_total ${retentionDeletedRows.sum()}",
       s"toolycity_retention_worker_cycles_total ${retentionWorkerCycles.sum()}",
       s"toolycity_retention_worker_work_remains ${retentionWorkerWorkRemains.get()}",
+      s"toolycity_retention_worker_storage_blocked ${retentionWorkerStorageBlocked.get()}",
       s"toolycity_trip_lifecycle_vehicle_state_references_expired_total ${tripLifecycleVehicleStateReferencesExpired.sum()}",
       s"toolycity_trip_lifecycle_retention_details_deleted_total ${tripLifecycleRetentionDetailsDeleted.sum()}",
       s"toolycity_trip_lifecycle_retention_summaries_deleted_total ${tripLifecycleRetentionSummariesDeleted.sum()}",
@@ -739,9 +743,10 @@ final class RuntimeMetrics private (
     age.fold(Double.NaN)(_.toNanos.toDouble / 1e9)
 
   private def growthLabelName(growth: StorageGrowthKind): String = growth match
-    case StorageGrowthKind.ScheduleImport  => "schedule_import"
-    case StorageGrowthKind.RealtimeHistory => "realtime_history"
-    case StorageGrowthKind.KafkaRetention  => "kafka_retention"
+    case StorageGrowthKind.ScheduleImport    => "schedule_import"
+    case StorageGrowthKind.RealtimeHistory   => "realtime_history"
+    case StorageGrowthKind.RetentionRecovery => "retention_recovery"
+    case StorageGrowthKind.KafkaRetention    => "kafka_retention"
 
   private def denialLabelName(reason: StorageAdmissionDenial): String =
     reason match

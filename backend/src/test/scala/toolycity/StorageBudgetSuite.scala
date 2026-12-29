@@ -254,6 +254,9 @@ class StorageBudgetSuite extends ScalaCheckSuite:
       10000L
     )
     val realtime = schedule.copy(kind = StorageGrowthKind.RealtimeHistory)
+    val retentionRecovery = schedule.copy(
+      kind = StorageGrowthKind.RetentionRecovery
+    )
     def admitted(total: Long, request: StorageGrowthRequest): Boolean =
       StorageBudget.initial
         .projectGrowth(
@@ -269,6 +272,9 @@ class StorageBudgetSuite extends ScalaCheckSuite:
     assert(!admitted(34_999_999_001L, schedule))
     assert(admitted(39_999_999_000L, realtime))
     assert(!admitted(39_999_999_001L, realtime))
+    assert(admitted(40_000_000_000L, retentionRecovery))
+    assert(admitted(49_999_998_000L, retentionRecovery))
+    assert(!admitted(49_999_999_001L, retentionRecovery))
   }
 
   test("growth admission rejects weak evidence, low free space and overflow") {

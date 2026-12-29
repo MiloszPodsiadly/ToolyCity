@@ -278,6 +278,9 @@ class HealthSuite extends CatsEffectSuite:
       )
       _ = assert(body.contains("toolycity_schedule_import_batches_total 1"))
       _ = assert(
+        body.contains("toolycity_retention_worker_storage_blocked 0")
+      )
+      _ = assert(
         body.contains(
           "toolycity_storage_admissions_total{growth=\"realtime_history\",outcome=\"accepted\"} 1"
         )

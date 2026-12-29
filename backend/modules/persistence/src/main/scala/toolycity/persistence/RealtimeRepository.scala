@@ -129,6 +129,13 @@ private final case class DueVehicleStateExpiry(
     count: Int
 )
 
+private final case class VehicleStateExpiryResult(
+    referencesExpired: Int,
+    accountedRows: Long,
+    accountedBytes: Long,
+    storageBlocked: Option[StorageAdmissionFailureKind] = None
+)
+
 private final case class TypedCleanupScope(
     providerId: String,
     datasetId: String,
@@ -163,7 +170,8 @@ final case class TripLifecycleRetentionBatch(
     summariesDeleted: Int,
     markersDeleted: Int,
     workRemains: Boolean,
-    oldestDueAgeSeconds: Option[Long]
+    oldestDueAgeSeconds: Option[Long],
+    storageBlocked: Option[StorageAdmissionFailureKind] = None
 )
 
 private final case class TypedEntityState(
@@ -188,6 +196,19 @@ final class RealtimeRepository private (
   private val MaxSnapshotRecords = 1000
   private val MaxLatestPositions = 500
   private val TypedStateStorageOverheadBytes = 1024L
+  private val VehicleStateExpiryStateBytes = 8192L
+  private val VehicleStateExpiryIntentBytes = 8192L
+  private val VehicleStateExpiryRowsPerCandidate = 2L
+  private val VehicleStateExpiryBytesPerCandidate =
+    VehicleStateExpiryStateBytes + VehicleStateExpiryIntentBytes
+  private val MaxVehicleStateExpiryCandidates = math
+    .min(
+      RealtimeStorageAdmission.MaxOperationRows /
+        VehicleStateExpiryRowsPerCandidate,
+      RealtimeStorageAdmission.MaxOperationBytes /
+        VehicleStateExpiryBytesPerCandidate
+    )
+    .toInt
   private val VehicleProjectionPayloadSql =
     """CASE WHEN (
       |  (state.position_observation_id IS NOT NULL
@@ -293,8 +314,12 @@ final class RealtimeRepository private (
         )
       )
     else
-      countDueVehicleStateExpiry(maximumRows).flatMap { due =>
-        expireDueVehicleStateReferences(due).flatMap { referencesExpired =>
+      val expiryBatchRows = math.min(
+        maximumRows,
+        MaxVehicleStateExpiryCandidates
+      )
+      countDueVehicleStateExpiry(expiryBatchRows).flatMap { due =>
+        expireDueVehicleStateReferences(due).flatMap { expiry =>
           transactions.transaction { connection =>
             val detailsDeleted = deleteEligibleTripLifecycleDetails(
               connection,
@@ -315,12 +340,13 @@ final class RealtimeRepository private (
             val workRemains = tripLifecycleRetentionWorkRemains(connection)
             val oldestDueAge = tripLifecycleRetentionOldestDueAge(connection)
             TripLifecycleRetentionBatch(
-              referencesExpired,
+              expiry.referencesExpired,
               detailsDeleted,
               summariesDeleted,
               markersDeleted,
               workRemains,
-              oldestDueAge
+              oldestDueAge,
+              expiry.storageBlocked
             )
           }
         }
@@ -363,31 +389,50 @@ final class RealtimeRepository private (
 
   private def expireDueVehicleStateReferences(
       due: DueVehicleStateExpiry
-  ): IO[Int] =
-    if due.count == 0 then IO.pure(0)
+  ): IO[VehicleStateExpiryResult] =
+    if due.count == 0 then IO.pure(VehicleStateExpiryResult(0, 0L, 0L))
     else
-      val bytesPerReference = 256L
-      admission
-        .reserve(
-          java.util.UUID.randomUUID(),
-          due.count.toLong,
-          Math.multiplyExact(due.count.toLong, bytesPerReference)
-        )
-        .use { reservation =>
+      val reservedRows = Math.multiplyExact(
+        due.count.toLong,
+        VehicleStateExpiryRowsPerCandidate
+      )
+      val reservedBytes = Math.multiplyExact(
+        due.count.toLong,
+        VehicleStateExpiryBytesPerCandidate
+      )
+      def run(recovery: Boolean): IO[VehicleStateExpiryResult] =
+        val operationKind =
+          if recovery then "realtime_retention" else "realtime_history"
+        val reserved =
+          if recovery then
+            admission.reserveRetentionRecovery(reservedRows, reservedBytes)
+          else
+            admission.reserve(
+              java.util.UUID.randomUUID(),
+              reservedRows,
+              reservedBytes
+            )
+        reserved.use { reservation =>
           reservation.beforeWrite *> transactions
             .transaction { connection =>
               StorageReservationGate.assertActive(
                 connection,
                 reservation.reservationId,
-                "realtime_history",
+                operationKind,
                 reservation.ownerId,
                 reservation.fenceEpoch
               )
-              query(
+              val result = query(
                 connection,
                 """WITH due AS MATERIALIZED (
                   |  SELECT provider_id, namespace_kind, namespace_value,
-                  |         vehicle_id
+                  |         vehicle_id,
+                  |         position_observation_id IS NOT NULL
+                  |           AND position_received_at <=
+                  |               (?::timestamptz - interval '300 seconds') AS position_due,
+                  |         status_observation_id IS NOT NULL
+                  |           AND status_received_at <=
+                  |               (?::timestamptz - interval '300 seconds') AS status_due
                   |  FROM toolycity.realtime_latest_vehicle_state
                   |  WHERE (position_observation_id IS NOT NULL
                   |         AND position_received_at <= (?::timestamptz - interval '300 seconds'))
@@ -467,7 +512,8 @@ final class RealtimeRepository private (
                   |          AND state.status_received_at <= (?::timestamptz - interval '300 seconds')))
                   |  RETURNING state.provider_id, state.namespace_kind,
                   |            state.namespace_value, state.vehicle_id,
-                  |            state.projection_revision
+                  |            state.projection_revision,
+                  |            due.position_due, due.status_due
                   |), intents AS (
                   |  INSERT INTO toolycity.realtime_projection_intent
                   |    (provider_id, namespace_kind, namespace_value, vehicle_id,
@@ -482,7 +528,12 @@ final class RealtimeRepository private (
                   |        EXCLUDED.projection_revision
                   |  RETURNING 1
                   |)
-                  |SELECT count(*)::integer FROM intents""".stripMargin
+                  |SELECT (SELECT count(*)::bigint FROM changed),
+                  |       (SELECT COALESCE(sum(
+                  |          CASE WHEN position_due THEN 1 ELSE 0 END +
+                  |          CASE WHEN status_due THEN 1 ELSE 0 END
+                  |       ), 0)::integer FROM changed),
+                  |       (SELECT count(*)::bigint FROM intents)""".stripMargin
               ) { statement =>
                 var index = 1
                 def cutoff(): Unit =
@@ -490,21 +541,76 @@ final class RealtimeRepository private (
                   index += 1
                 cutoff()
                 cutoff()
+                cutoff()
+                cutoff()
                 statement.setInt(index, due.count)
                 index += 1
                 (0 until 13).foreach(_ => cutoff())
                 cutoff()
                 cutoff()
-              }(_.getInt(1)).headOption.getOrElse(0)
+              } { rows =>
+                (
+                  rows.getLong(1),
+                  rows.getInt(2),
+                  rows.getLong(3)
+                )
+              }.headOption.getOrElse((0L, 0, 0L))
+              val (changedRows, referencesExpired, intentRows) = result
+              if intentRows != changedRows then
+                throw new IllegalStateException(
+                  "vehicle state expiry did not persist every projection intent"
+                )
+              val accountedRows = Math.addExact(changedRows, intentRows)
+              val accountedBytes = Math.addExact(
+                Math.multiplyExact(
+                  changedRows,
+                  VehicleStateExpiryStateBytes
+                ),
+                Math.multiplyExact(
+                  intentRows,
+                  VehicleStateExpiryIntentBytes
+                )
+              )
+              if accountedRows > 0L then
+                StorageReservationGate.consume(
+                  connection,
+                  reservation.reservationId,
+                  operationKind,
+                  reservation.ownerId,
+                  reservation.fenceEpoch,
+                  accountedRows,
+                  accountedBytes,
+                  "realtime"
+                )
+              VehicleStateExpiryResult(
+                referencesExpired,
+                accountedRows,
+                accountedBytes
+              )
             }
-            .flatTap(_ => reservation.commit(0L, 0L))
+            .flatTap(result =>
+              reservation.commit(result.accountedRows, result.accountedBytes)
+            )
         }
-        .handleErrorWith {
-          case error: ScheduleImportFailure
-              if error.storageAdmissionFailure.exists(_.recoverable) =>
-            IO.pure(0)
-          case error => IO.raiseError(error)
-        }
+      def blocked(error: ScheduleImportFailure): IO[VehicleStateExpiryResult] =
+        error.storageAdmissionFailure match
+          case Some(kind) if kind.recoverable =>
+            IO.pure(VehicleStateExpiryResult(0, 0L, 0L, Some(kind)))
+          case _ => IO.raiseError(error)
+
+      run(recovery = false).handleErrorWith {
+        case denied: ScheduleImportFailure
+            if denied.storageAdmissionFailure.contains(
+              StorageAdmissionFailureKind.CapacityLimited
+            ) =>
+          run(recovery = true).handleErrorWith {
+            case recoveryDenied: ScheduleImportFailure =>
+              blocked(recoveryDenied)
+            case error => IO.raiseError(error)
+          }
+        case denied: ScheduleImportFailure => blocked(denied)
+        case error                         => IO.raiseError(error)
+      }
 
   private def deleteEligibleTripLifecycleDetails(
       connection: Connection,

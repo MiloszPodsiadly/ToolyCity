@@ -19,7 +19,7 @@ enum StorageAssessment:
   case Unavailable, Invalid
 
 enum StorageGrowthKind:
-  case ScheduleImport, RealtimeHistory, KafkaRetention
+  case ScheduleImport, RealtimeHistory, RetentionRecovery, KafkaRetention
 
 final case class StorageGrowthRequest(
     kind: StorageGrowthKind,
@@ -367,6 +367,10 @@ final class StorageBudget private (
       case StorageGrowthKind.RealtimeHistory =>
         status == StorageStatus.Normal || status == StorageStatus.Warning ||
         status == StorageStatus.Elevated
+      case StorageGrowthKind.RetentionRecovery =>
+        status == StorageStatus.Normal || status == StorageStatus.Warning ||
+        status == StorageStatus.Elevated || status == StorageStatus.Critical ||
+        status == StorageStatus.Emergency
       case StorageGrowthKind.KafkaRetention =>
         status == StorageStatus.Normal || status == StorageStatus.Warning ||
         status == StorageStatus.Elevated
