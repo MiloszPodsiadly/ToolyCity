@@ -134,7 +134,7 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
         Route.from(
           routeId,
           Some("Central route"),
-          None,
+          Some("T1"),
           TransportMode.Other("CITY-TRAM"),
           Some(right(DirectionId.from(namespace, "eastbound"))),
           Some(agencyId)
@@ -143,6 +143,16 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
       val v2RouteId = right(RouteId.from(namespace, "route-v2"))
       val v2Route = right(
         Route.from(v2RouteId, None, Some("R2"), TransportMode.Unknown, None)
+      )
+      val noTripsRouteId = right(RouteId.from(namespace, "route-without-trips"))
+      val noTripsRoute = right(
+        Route.from(
+          noTripsRouteId,
+          Some("Harbor route"),
+          Some("H7"),
+          TransportMode.Bus,
+          None
+        )
       )
       val areaId = right(StopAreaId.from(namespace, "area-01"))
       val position =
@@ -285,7 +295,16 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
           secondShapeId,
           v1,
           Vector(
-            right(ShapePoint.from(right(ShapeSequence.from(1)), position, None))
+            right(
+              ShapePoint.from(right(ShapeSequence.from(1)), position, None)
+            ),
+            right(
+              ShapePoint.from(
+                right(ShapeSequence.from(2)),
+                secondShapePosition,
+                None
+              )
+            )
           )
         )
       )
@@ -345,6 +364,36 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
           Some(shapeId),
           stopTimes,
           Vector(frequency),
+          Some(warsaw)
+        )
+      )
+      val westbound = right(DirectionId.from(namespace, "westbound"))
+      val northbound = right(DirectionId.from(namespace, "northbound"))
+      val variantTrip = right(
+        Trip.from(
+          right(TripId.from(namespace, "trip-westbound")),
+          v1,
+          routeId,
+          serviceId,
+          Some(westbound),
+          Some("East - Central"),
+          Some(secondShapeId),
+          stopTimes,
+          Vector.empty,
+          Some(warsaw)
+        )
+      )
+      val missingShapeTrip = right(
+        Trip.from(
+          right(TripId.from(namespace, "trip-missing-shape")),
+          v1,
+          routeId,
+          serviceId,
+          Some(northbound),
+          Some("North - Central"),
+          None,
+          stopTimes,
+          Vector.empty,
           Some(warsaw)
         )
       )
@@ -456,6 +505,7 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
                 ScheduleRecord.AgencyValue(agency),
                 ScheduleRecord.OperatorValue(operator),
                 ScheduleRecord.RouteValue(route),
+                ScheduleRecord.RouteValue(noTripsRoute),
                 ScheduleRecord.StopAreaValue(area),
                 ScheduleRecord.StopValue(stop),
                 ScheduleRecord.StopValue(secondStop),
@@ -465,7 +515,9 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
                 ScheduleRecord.CalendarValue(calendar1),
                 ScheduleRecord.ShapeValue(shape1),
                 ScheduleRecord.ShapeValue(shape2),
-                ScheduleRecord.TripValue(trip)
+                ScheduleRecord.TripValue(trip),
+                ScheduleRecord.TripValue(variantTrip),
+                ScheduleRecord.TripValue(missingShapeTrip)
               )
             )
             _ <- IntegrationServices.importSchedule(
@@ -525,6 +577,178 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
                   |WHERE provider_id = ?""".stripMargin
               )(_.setString(1, providerId.value))
             }
+            publicServiceDate = LocalDate.parse("2026-12-25")
+            _ <- db.scheduleImports.activate(v1, publicServiceDate)
+            activeForPublicDate <- db.scheduleImports.activeVersion(
+              datasetId,
+              publicServiceDate
+            )
+            publicViewport = right(
+              BoundingBox.from(
+                right(Latitude.from(52.2297)),
+                right(Longitude.from(21.0122)),
+                right(Latitude.from(52.2300)),
+                right(Longitude.from(21.0123))
+              )
+            )
+            publicFirst <- db.schedules.publicStopsInViewport(
+              Vector(datasetId),
+              publicServiceDate,
+              publicViewport,
+              None,
+              2
+            )
+            _ = assertEquals(
+              publicFirst.activeVersions,
+              activeForPublicDate.toVector
+            )
+            _ = assertEquals(
+              publicFirst.stops.map(_.stop.id),
+              Vector(edgeStopId, nearStopId)
+            )
+            _ = assert(publicFirst.hasMore)
+            publicSecond <- db.schedules.publicStopsInViewport(
+              Vector(datasetId),
+              publicServiceDate,
+              publicViewport,
+              publicFirst.stops.lastOption.map(row =>
+                toolycity.persistence.StopPageKey(
+                  row.versionId.datasetId.providerId,
+                  row.versionId.datasetId,
+                  row.stop.id
+                )
+              ),
+              2
+            )
+            _ = assertEquals(publicSecond.stops.map(_.stop.id), Vector(stopId))
+            _ = assert(!publicSecond.hasMore)
+            publicNearby <- db.schedules.publicNearbyStops(
+              Vector(datasetId),
+              publicServiceDate,
+              position,
+              right(NearbyRadius.fromMetres(40.0)),
+              None,
+              10
+            )
+            _ = assertEquals(
+              publicNearby.stops.map(_.stop.id),
+              Vector(edgeStopId, nearStopId, stopId)
+            )
+            publicRouteFirst <- db.schedules.publicRoutes(
+              Vector(datasetId),
+              publicServiceDate,
+              None,
+              1
+            )
+            _ = assertEquals(publicRouteFirst.activeVersions, Vector(v1))
+            _ = assertEquals(
+              publicRouteFirst.routes.map(_.route.id),
+              Vector(routeId)
+            )
+            _ = assert(publicRouteFirst.hasMore)
+            publicRouteSecond <- db.schedules.publicRoutes(
+              Vector(datasetId),
+              publicServiceDate,
+              publicRouteFirst.routes.lastOption.map(row =>
+                toolycity.persistence.RoutePageKey(
+                  row.versionId.datasetId.providerId,
+                  row.versionId.datasetId,
+                  row.route.id
+                )
+              ),
+              1
+            )
+            _ = assertEquals(
+              publicRouteSecond.routes.map(_.route.id),
+              Vector(noTripsRouteId)
+            )
+            _ = assert(!publicRouteSecond.hasMore)
+            publicGeometry <- db.schedules.publicRouteGeometry(
+              datasetId,
+              publicServiceDate,
+              routeId,
+              None,
+              None
+            )
+            _ = assert(
+              publicGeometry.routeExists && !publicGeometry.hasMoreVariants
+            )
+            _ = assertEquals(publicGeometry.variants.size, 3)
+            _ = assertEquals(
+              publicGeometry.variants.map(_.shapeId),
+              Vector(Some(shapeId.value), None, Some(secondShapeId.value))
+            )
+            _ = assert(
+              publicGeometry.variants
+                .find(_.shapeId.contains(shapeId.value))
+                .exists(_.points.size == 2)
+            )
+            _ = assert(
+              publicGeometry.variants
+                .find(_.shapeId.isEmpty)
+                .exists(_.points.isEmpty)
+            )
+            missingSelectedGeometry <- db.schedules.publicRouteGeometry(
+              datasetId,
+              publicServiceDate,
+              routeId,
+              Some(northbound.value),
+              None
+            )
+            _ = assertEquals(
+              missingSelectedGeometry.variants.map(_.shapeId),
+              Vector(None)
+            )
+            invalidRouteGeometry <- db.schedules.publicRouteGeometry(
+              datasetId,
+              publicServiceDate,
+              right(RouteId.from(namespace, "unknown-route")),
+              None,
+              None
+            )
+            _ = assert(!invalidRouteGeometry.routeExists)
+            christmasDepartures <- db.schedules.publicDepartures(
+              Vector(
+                toolycity.persistence.DepartureServiceWindow(
+                  datasetId,
+                  stopId,
+                  publicServiceDate,
+                  86400L,
+                  93600L
+                )
+              ),
+              10
+            )
+            _ = assertEquals(christmasDepartures.departures, Vector.empty)
+            boxingDayDepartures <- db.schedules.publicDepartures(
+              Vector(
+                toolycity.persistence.DepartureServiceWindow(
+                  datasetId,
+                  stopId,
+                  LocalDate.parse("2026-12-26"),
+                  86400L,
+                  93600L
+                )
+              ),
+              10
+            )
+            _ = assertEquals(
+              boxingDayDepartures.activeVersions,
+              Vector(LocalDate.parse("2026-12-26") -> v1)
+            )
+            _ = assertEquals(boxingDayDepartures.departures.size, 6)
+            boxingFrequencyDepartures = boxingDayDepartures.departures.filter(
+              _.frequencySemantics.nonEmpty
+            )
+            _ = assert(
+              boxingFrequencyDepartures.forall(
+                _.frequencySemantics.contains("exact_headway_schedule")
+              )
+            )
+            _ = assertEquals(
+              boxingFrequencyDepartures.map(_.departureSeconds.render),
+              Vector("24:00:00", "24:10:00")
+            )
             storedVersion <- db.schedules.findVersion(v1)
             _ = assertEquals(storedVersion.flatMap(_.timeZone), Some(warsaw))
             _ = assertEquals(
@@ -653,7 +877,7 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
                 (4326, 2, 2, 21.0122, 52.2297, 21.0222, 52.2307)
               )
               assert(
-                !hasLineGeometry(
+                hasLineGeometry(
                   connection,
                   providerId.value,
                   datasetId.value,

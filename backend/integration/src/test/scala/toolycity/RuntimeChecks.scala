@@ -19,7 +19,7 @@ object RuntimeChecks:
       database: DatabaseConfig,
       messaging: MessagingConfig
   ): Resource[IO, Server] =
-    Main.server(
+    Main.applicationServer(
       config,
       metrics => Main.dependencies(database, messaging, metrics)
     )
@@ -69,6 +69,55 @@ object RuntimeChecks:
         .lastOrError
         .timeout(15.seconds)
       _ <- IO(assert(ready.body() == """{"status":"ready"}"""))
+      apiIndex <- get("/api/v1")
+      _ <- IO {
+        assert(apiIndex.statusCode() == 200)
+        assert(apiIndex.body().contains("\"apiVersion\":\"v1\""))
+      }
+      regions <- get("/api/v1/regions")
+      _ <- IO {
+        assert(regions.statusCode() == 200)
+        assert(regions.body().contains("\"id\":\"warsaw\""))
+        assert(regions.body().contains("\"id\":\"gzm\""))
+      }
+      openApi <- get("/api/v1/openapi.json")
+      _ <- IO {
+        assert(openApi.statusCode() == 200)
+        assert(openApi.body().contains("/api/v1/regions/{regionId}/stream"))
+        assert(openApi.body().contains("text/event-stream"))
+      }
+      unavailableStream <- get(
+        "/api/v1/regions/warsaw/stream?bbox=20.9%2C52.1%2C21.1%2C52.3"
+      )
+      _ <- IO {
+        assert(unavailableStream.statusCode() == 503)
+        assert(unavailableStream.body().contains("evidence_unavailable"))
+        assert(
+          unavailableStream
+            .headers()
+            .firstValue("Content-Type")
+            .orElse("")
+            .startsWith("application/json")
+        )
+      }
+      apiMetrics <- get("/metrics")
+      _ <- IO {
+        assert(apiMetrics.statusCode() == 200)
+        assert(
+          apiMetrics
+            .body()
+            .contains(
+              "toolycity_api_requests_total{endpoint=\"regions\",status_class=\"2xx\"}"
+            )
+        )
+        assert(
+          apiMetrics
+            .body()
+            .contains(
+              "toolycity_api_requests_total{endpoint=\"vehicle_stream\",status_class=\"5xx\"}"
+            )
+        )
+      }
     yield ()
 
   def awaitReady(http: HttpClient, server: Server, expected: Int): IO[Unit] =

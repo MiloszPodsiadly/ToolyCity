@@ -698,6 +698,10 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
       now.minusSeconds(1L),
       now
     )
+    val emptyAlertSnapshot = RealtimePublisherFixtures.emptyAlertSnapshotAt(
+      now.plusSeconds(5L),
+      now.plusSeconds(6L)
+    )
     val tripEvent = eventFor(tripSnapshot)
     val alertEvent = eventFor(alertSnapshot)
     val partialEmptyTrip = RealtimePublisherFixtures.emptyTripSnapshotAt(
@@ -765,6 +769,25 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
         )
         alertCurrent <- database.realtime.readTypedCurrentState(
           alertSnapshot.scope
+        )
+        alertSnapshotPage <- database.realtime.readTypedCurrentSnapshotPage(
+          alertSnapshot.scope,
+          None,
+          10
+        )
+        emptyAlert <- database.realtime.processServiceAlertEvent(
+          emptyAlertSnapshot,
+          identity(
+            eventFor(emptyAlertSnapshot),
+            now.plusSeconds(6L),
+            27L,
+            RealtimeEventConsumer.ServiceAlertTopic
+          )
+        )
+        emptyAlertPage <- database.realtime.readTypedCurrentSnapshotPage(
+          alertSnapshot.scope,
+          None,
+          10
         )
         partialEvent = eventFor(partialEmptyTrip)
         partial <- database.realtime.processTripUpdateEvent(
@@ -835,6 +858,20 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
           assert(tripCurrent.head.payload.contains("missing_schedule_evidence"))
           assertEquals(alertCurrent.size, 1)
           assert(alertCurrent.head.payload.contains("Stop disruption"))
+          assertEquals(
+            alertSnapshotPage.feedState.map(_.completeness),
+            Some("complete")
+          )
+          assertEquals(alertSnapshotPage.values.size, 1)
+          assert(
+            emptyAlert.isInstanceOf[RealtimeProcessingOutcome.AppliedSnapshot]
+          )
+          assertEquals(
+            emptyAlertPage.feedState.map(_.completeness),
+            Some("complete")
+          )
+          assertEquals(emptyAlertPage.feedState.map(_.updateMode), Some("full"))
+          assertEquals(emptyAlertPage.values.size, 0)
           assertEquals(
             partial,
             RealtimeProcessingOutcome.AppliedSnapshot(

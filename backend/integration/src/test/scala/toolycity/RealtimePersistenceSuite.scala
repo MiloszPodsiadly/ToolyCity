@@ -404,6 +404,159 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                   GeoPosition.from(52.2320, 21.0122).toEither.left.map(_.head)
                 )
               )
+              oldPointViewport = right(
+                BoundingBox.from(
+                  right(Latitude.from(52.2296)),
+                  right(Longitude.from(21.0120)),
+                  right(Latitude.from(52.2300)),
+                  right(Longitude.from(21.0124))
+                )
+              )
+              oldPointPage <- db.realtime.latestPositionsInViewportForScopes(
+                Vector(mainScope),
+                oldPointViewport,
+                100
+              )
+              _ = assertEquals(oldPointPage.positions, Vector.empty)
+              movedPointViewport = right(
+                BoundingBox.from(
+                  right(Latitude.from(52.2319)),
+                  right(Longitude.from(21.0120)),
+                  right(Latitude.from(52.2321)),
+                  right(Longitude.from(21.0124))
+                )
+              )
+              movedPointPage <- db.realtime.latestPositionsInViewportForScopes(
+                Vector(mainScope),
+                movedPointViewport,
+                100
+              )
+              _ = assertEquals(
+                movedPointPage.positions.map(_.vehicleId),
+                Vector(vehicle)
+              )
+              visiblePage <- db.realtime.latestPositionsInViewportForScopes(
+                Vector(mainScope),
+                viewport,
+                100
+              )
+              _ = assertEquals(
+                visiblePage.positions.map(_.vehicleId),
+                Vector(vehicle)
+              )
+              _ = assert(!visiblePage.hasMore)
+              _ = assertEquals(
+                visiblePage.positions.head.receivedAt,
+                now.plusSeconds(4)
+              )
+              _ = assertEquals(
+                visiblePage.positions.head.observedAt,
+                now.plusSeconds(3)
+              )
+              exactPosition <- db.realtime.latestPositionForScopes(
+                Vector(mainScope),
+                vehicle
+              )
+              _ = assertEquals(exactPosition.map(_.vehicleId), Some(vehicle))
+              _ = assertEquals(
+                exactPosition.map(_.receivedAt),
+                Some(now.plusSeconds(4))
+              )
+              denseVehicle = right(
+                VehicleId.from(namespace, "vehicle-dense-two")
+              )
+              denseSnapshot = snapshot(
+                mainScope,
+                datasetId,
+                feedId,
+                namespace,
+                Some(denseVehicle),
+                Some(now.plusSeconds(5)),
+                None,
+                now.plusSeconds(6),
+                Some(position),
+                Some(PositionEvidence.Observed),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("dense-entity"),
+                Some("dense-source"),
+                now.plusSeconds(6)
+              )
+              _ <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+                db,
+                denseSnapshot
+              )
+              densePage <- db.realtime.latestPositionsInViewportForScopes(
+                Vector(mainScope),
+                viewport,
+                1
+              )
+              _ = assertEquals(densePage.positions.size, 1)
+              _ = assert(densePage.hasMore)
+              expiredVehicle = right(
+                VehicleId.from(namespace, "vehicle-expired-public")
+              )
+              expiredSnapshot = snapshot(
+                mainScope,
+                datasetId,
+                feedId,
+                namespace,
+                Some(expiredVehicle),
+                Some(now.minusSeconds(400)),
+                None,
+                now.minusSeconds(301),
+                Some(position),
+                Some(PositionEvidence.Observed),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("expired-public-entity"),
+                Some("expired-public-source"),
+                now
+              )
+              _ <- RealtimePersistenceTestSupport.processVehicleSnapshot(
+                db,
+                expiredSnapshot
+              )
+              afterExpiry <- db.realtime.latestPositionsInViewportForScopes(
+                Vector(mainScope),
+                viewport,
+                100
+              )
+              _ = assert(
+                !afterExpiry.positions.exists(_.vehicleId == expiredVehicle)
+              )
+              expiredLookup <- db.realtime.latestPositionForScopes(
+                Vector(mainScope),
+                expiredVehicle
+              )
+              _ = assertEquals(expiredLookup, None)
+              regionPopulation <- db.realtime
+                .latestPositionsForScopesSnapshot(Vector(mainScope), 100)
+              _ = assert(!regionPopulation.hasMore)
+              _ = assertEquals(
+                regionPopulation.positions.map(_.vehicleId).toSet,
+                Set(vehicle, denseVehicle)
+              )
+              _ = assert(
+                regionPopulation.capturedAt.isAfter(now.minusSeconds(30))
+              )
+              boundedRegionPopulation <- db.realtime
+                .latestPositionsForScopesSnapshot(Vector(mainScope), 1)
+              _ = assertEquals(boundedRegionPopulation.positions.size, 1)
+              _ = assert(boundedRegionPopulation.hasMore)
+              wrongNamespaceLookup <- db.realtime
+                .latestPositionForScopes(
+                  Vector(mainScope),
+                  right(VehicleId.from(namespaceB, vehicle.value))
+                )
+                .attempt
+              _ = assert(wrongNamespaceLookup.isLeft)
 
               selectorVehicle = right(
                 VehicleId.from(namespace, "selector-vehicle")
