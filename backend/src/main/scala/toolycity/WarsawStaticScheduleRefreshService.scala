@@ -131,6 +131,12 @@ final class WarsawStaticScheduleRefreshService private (
     retrySleep: FiniteDuration => IO[Unit] = IO.sleep,
     wallClock: IO[Instant] = IO.realTimeInstant,
     monotonicClock: IO[FiniteDuration] = IO.monotonic,
+    serviceDate: () => LocalDate = () =>
+      LocalDate.now(
+        WarsawProviderCatalog.dataset.timeZone.getOrElse(
+          java.time.ZoneId.of("Europe/Warsaw")
+        )
+      ),
     retryFence: AtomicReference[Option[WarsawStaticScheduleRetryFence]] =
       new AtomicReference(None)
 ):
@@ -150,7 +156,7 @@ final class WarsawStaticScheduleRefreshService private (
     else
       serial.permit.use { _ =>
         retryFenceActive.flatMap {
-          case true  => setState(WarsawStaticScheduleState.Deferred)
+          case true  => reconcileDeferredReadiness
           case false => refreshWithRetry
         }
       }
@@ -236,8 +242,40 @@ final class WarsawStaticScheduleRefreshService private (
           addDeadline(now, value).fold[Option[WarsawStaticScheduleRetryFence]](
             Some(WarsawStaticScheduleRetryFence.Indefinite)
           )(deadline => Some(WarsawStaticScheduleRetryFence.Until(deadline)))
-      IO.delay(retryFence.set(nextFence)) *>
-        setState(WarsawStaticScheduleState.Deferred)
+      IO.delay(retryFence.set(nextFence)) *> reconcileDeferredReadiness
+    }
+
+  private def reconcileDeferredReadiness: IO[Unit] =
+    setDeferredReadiness(None) *>
+      imports
+        .activeVersion(WarsawProviderCatalog.datasetId, currentServiceDate)
+        .attempt
+        .flatMap {
+          case Right(activeVersion) => setDeferredReadiness(activeVersion)
+          case Left(error)          =>
+            logger.warn(error)(
+              "Warsaw static schedule deferred readiness could not be verified"
+            )
+        }
+
+  private def setDeferredReadiness(
+      activeVersion: Option[ScheduleVersionId]
+  ): IO[Unit] =
+    statusRef.update { previous =>
+      WarsawStaticScheduleStatus(
+        WarsawStaticScheduleState.Deferred,
+        activeVersion.nonEmpty,
+        activeVersion,
+        previous.lastSuccessAt
+      )
+    } *> statusRef.get.flatMap { current =>
+      IO.delay(
+        metrics.warsawStaticScheduleStatus(
+          current.state.metricName,
+          current.ready,
+          current.lastSuccessAt
+        )
+      )
     }
 
   private def fetchAndImport(forceUnconditional: Boolean = false): IO[Unit] =
@@ -602,11 +640,7 @@ final class WarsawStaticScheduleRefreshService private (
       IO.sleep(config.refreshInterval) *> IO.defer(scheduleLoop)
 
   private def currentServiceDate: LocalDate =
-    LocalDate.now(
-      WarsawProviderCatalog.dataset.timeZone.getOrElse(
-        java.time.ZoneId.of("Europe/Warsaw")
-      )
-    )
+    serviceDate()
 
   private def isRetryable(error: Throwable): Boolean = error match
     case _: WarsawStaticScheduleRetryable   => true
@@ -759,7 +793,13 @@ object WarsawStaticScheduleRefreshService:
       maxArchiveBytes: Long = MaxCompressedArchiveBytes,
       retrySleep: FiniteDuration => IO[Unit] = IO.sleep,
       wallClock: IO[Instant] = IO.realTimeInstant,
-      monotonicClock: IO[FiniteDuration] = IO.monotonic
+      monotonicClock: IO[FiniteDuration] = IO.monotonic,
+      serviceDate: () => LocalDate = () =>
+        LocalDate.now(
+          WarsawProviderCatalog.dataset.timeZone.getOrElse(
+            java.time.ZoneId.of("Europe/Warsaw")
+          )
+        )
   ): Resource[IO, WarsawStaticScheduleRefreshService] =
     if localEndpoint == null then
       Resource.eval(
@@ -782,7 +822,8 @@ object WarsawStaticScheduleRefreshService:
       )
     else if database == null || config == null || metrics == null ||
       logger == null || client == null || retryDelays == null ||
-      retryDelays.exists(_ < Duration.Zero) || maxArchiveBytes <= 0L
+      retryDelays.exists(_ < Duration.Zero) || maxArchiveBytes <= 0L ||
+      serviceDate == null
     then
       Resource.eval(
         IO.raiseError(
@@ -805,7 +846,8 @@ object WarsawStaticScheduleRefreshService:
         maxArchiveBytes,
         retrySleep,
         wallClock,
-        monotonicClock
+        monotonicClock,
+        serviceDate
       )
 
   private def inactive(
@@ -867,7 +909,13 @@ object WarsawStaticScheduleRefreshService:
       maxArchiveBytes: Long,
       retrySleep: FiniteDuration => IO[Unit] = IO.sleep,
       wallClock: IO[Instant] = IO.realTimeInstant,
-      monotonicClock: IO[FiniteDuration] = IO.monotonic
+      monotonicClock: IO[FiniteDuration] = IO.monotonic,
+      serviceDate: () => LocalDate = () =>
+        LocalDate.now(
+          WarsawProviderCatalog.dataset.timeZone.getOrElse(
+            java.time.ZoneId.of("Europe/Warsaw")
+          )
+        )
   ): Resource[IO, WarsawStaticScheduleRefreshService] =
     val approvedMetadata = ProviderMetadata
       .from(
@@ -929,7 +977,8 @@ object WarsawStaticScheduleRefreshService:
             validators,
             serial,
             metrics,
-            logger
+            logger,
+            serviceDate = serviceDate
           )
         else
           for
@@ -998,7 +1047,8 @@ object WarsawStaticScheduleRefreshService:
               logger,
               retrySleep,
               wallClock,
-              monotonicClock
+              monotonicClock,
+              serviceDate
             )
             _ <- Resource.eval(
               IO.delay(

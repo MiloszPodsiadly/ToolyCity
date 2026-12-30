@@ -42,6 +42,9 @@ final class WarsawStaticScheduleRefreshServiceSuite extends CatsEffectSuite:
       new AtomicReference[FiniteDuration](Duration.Zero)
     )
 
+  private def currentServiceDate: LocalDate =
+    LocalDate.now(WarsawProviderCatalog.dataset.timeZone.get)
+
   private def advance(clock: FakeRetryClock, by: FiniteDuration): IO[Unit] =
     IO {
       clock.wall.updateAndGet(_.plusNanos(by.toNanos))
@@ -550,6 +553,8 @@ final class WarsawStaticScheduleRefreshServiceSuite extends CatsEffectSuite:
                             initial.state,
                             WarsawStaticScheduleState.Deferred
                           )
+                          assert(!initial.ready)
+                          assertEquals(initial.activeVersionId, None)
                           assertEquals(earlyRequestCount, 1)
                           assertEquals(middleRequestCount, 1)
                           assertEquals(stub.requests.get(), 2)
@@ -661,6 +666,197 @@ final class WarsawStaticScheduleRefreshServiceSuite extends CatsEffectSuite:
                       yield ()
                     }
                 }
+            }
+          yield ()
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "restart reconciles an existing active schedule while a long Retry-After is deferred"
+  ) {
+    val archive = gtfsArchive("Warszawa restart readiness")
+    val serviceDate = new AtomicReference(currentServiceDate)
+    val clock = fakeRetryClock(Instant.parse("2026-12-30T12:00:00Z"))
+    IntegrationServices.postgres.use { fixture =>
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { database =>
+          for
+            metrics <- IntegrationServices.runtimeMetrics
+            logger <- IO.pure(
+              Slf4jLogger
+                .getLoggerFromName[IO](
+                  "toolycity-static-restart-readiness-test"
+                )
+            )
+            activeBeforeRestart <- LocalStub
+              .resource(StubReply(200, archive))
+              .use { stub =>
+                clientResource(3.seconds).use { client =>
+                  WarsawStaticScheduleRefreshService
+                    .resourceForTest(
+                      database,
+                      approved,
+                      metrics,
+                      logger,
+                      client,
+                      stub.endpoint,
+                      retryDelays = Vector(Duration.Zero),
+                      maxArchiveBytes = 1024L * 1024L,
+                      serviceDate = () => serviceDate.get()
+                    )
+                    .use { service =>
+                      service.awaitInitialRefresh *> service.status.map(
+                        _.activeVersionId
+                      )
+                    }
+                }
+              }
+            _ = assert(activeBeforeRestart.nonEmpty)
+            _ <- LocalStub
+              .resource(
+                StubReply(
+                  503,
+                  Array.emptyByteArray,
+                  retryAfter = Some("86400")
+                )
+              )
+              .use { stub =>
+                val restartClock = fakeRetryClock(clock.wall.get())
+                stub.observeClock(restartClock.wall) *>
+                  clientResource(3.seconds).use { client =>
+                    WarsawStaticScheduleRefreshService
+                      .resourceForTest(
+                        database,
+                        approved,
+                        metrics,
+                        logger,
+                        client,
+                        stub.endpoint,
+                        retryDelays = Vector(1.second, 5.seconds),
+                        maxArchiveBytes = 1024L * 1024L,
+                        retrySleep = delay => advance(restartClock, delay),
+                        wallClock = IO(restartClock.wall.get()),
+                        monotonicClock = IO(restartClock.monotonic.get()),
+                        serviceDate = () => serviceDate.get()
+                      )
+                      .use { service =>
+                        service.awaitInitialRefresh *> service.status.flatMap {
+                          status =>
+                            IO {
+                              assertEquals(
+                                status.state,
+                                WarsawStaticScheduleState.Deferred
+                              )
+                              assert(status.ready)
+                              assertEquals(
+                                status.activeVersionId,
+                                activeBeforeRestart
+                              )
+                              assertEquals(stub.requests.get(), 1)
+                            }
+                        }
+                      }
+                  }
+              }
+          yield ()
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "readiness expires during Retry-After deferral when the service date changes"
+  ) {
+    val serviceStart = currentServiceDate
+    val serviceEnd = serviceStart
+    val serviceDate = new AtomicReference(serviceStart)
+    val archive = gtfsArchive(
+      "Warszawa expiring readiness",
+      serviceStart,
+      serviceEnd
+    )
+    val clock = fakeRetryClock(Instant.parse("2026-12-30T12:00:00Z"))
+    IntegrationServices.postgres.use { fixture =>
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { database =>
+          for
+            metrics <- IntegrationServices.runtimeMetrics
+            logger <- IO.pure(
+              Slf4jLogger
+                .getLoggerFromName[IO](
+                  "toolycity-static-expiring-readiness-test"
+                )
+            )
+            _ <- LocalStub.resource(StubReply(200, archive)).use { stub =>
+              stub.observeClock(clock.wall) *> clientResource(3.seconds).use {
+                client =>
+                  WarsawStaticScheduleRefreshService
+                    .resourceForTest(
+                      database,
+                      approved,
+                      metrics,
+                      logger,
+                      client,
+                      stub.endpoint,
+                      retryDelays = Vector(1.second, 5.seconds),
+                      maxArchiveBytes = 1024L * 1024L,
+                      retrySleep = delay => advance(clock, delay),
+                      wallClock = IO(clock.wall.get()),
+                      monotonicClock = IO(clock.monotonic.get()),
+                      serviceDate = () => serviceDate.get()
+                    )
+                    .use { service =>
+                      for
+                        _ <- service.awaitInitialRefresh
+                        active <- service.status
+                        _ <- stub.set(
+                          StubReply(
+                            429,
+                            Array.emptyByteArray,
+                            retryAfter = Some("86400")
+                          )
+                        )
+                        _ <- service.refreshNow
+                        deferred <- service.status
+                        requestsBeforeDateChange <- IO(stub.requests.get())
+                        _ <- IO(
+                          serviceDate.set(serviceStart.plusDays(1L))
+                        )
+                        _ <- service.refreshNow
+                        expired <- service.status
+                        finalRequests <- IO(stub.requests.get())
+                        _ <- IO {
+                          assert(active.ready)
+                          assert(active.lastSuccessAt.nonEmpty)
+                          assertEquals(
+                            deferred.state,
+                            WarsawStaticScheduleState.Deferred
+                          )
+                          assert(deferred.ready)
+                          assertEquals(
+                            deferred.lastSuccessAt,
+                            active.lastSuccessAt
+                          )
+                          assertEquals(requestsBeforeDateChange, 2)
+                          assertEquals(
+                            expired.state,
+                            WarsawStaticScheduleState.Deferred
+                          )
+                          assert(!expired.ready)
+                          assertEquals(expired.activeVersionId, None)
+                          assertEquals(
+                            expired.lastSuccessAt,
+                            active.lastSuccessAt
+                          )
+                          assertEquals(finalRequests, 2)
+                        }
+                      yield ()
+                    }
+              }
             }
           yield ()
         }
@@ -1357,9 +1553,26 @@ final class WarsawStaticScheduleRefreshServiceSuite extends CatsEffectSuite:
   private def gtfsArchive(agencyName: String): Array[Byte] =
     zipArchive(gtfsTables(agencyName))
 
+  private def gtfsArchive(
+      agencyName: String,
+      startDate: LocalDate,
+      endDate: LocalDate
+  ): Array[Byte] = zipArchive(gtfsTables(agencyName, startDate, endDate))
+
   private def gtfsTables(agencyName: String): Vector[(String, String)] =
     val startYear = LocalDate.now().getYear - 1
     val endYear = LocalDate.now().getYear + 1
+    gtfsTables(
+      agencyName,
+      LocalDate.of(startYear, 1, 1),
+      LocalDate.of(endYear, 12, 31)
+    )
+
+  private def gtfsTables(
+      agencyName: String,
+      startDate: LocalDate,
+      endDate: LocalDate
+  ): Vector[(String, String)] =
     Vector(
       (
         "agency.txt",
@@ -1391,7 +1604,7 @@ final class WarsawStaticScheduleRefreshServiceSuite extends CatsEffectSuite:
       (
         "calendar.txt",
         "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" +
-          s"daily,1,1,1,1,1,1,1,${startYear}0101,${endYear}1231\n"
+          s"daily,1,1,1,1,1,1,1,${startDate.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)},${endDate.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)}\n"
       )
     )
   private def zipArchive(tables: Vector[(String, String)]): Array[Byte] =
