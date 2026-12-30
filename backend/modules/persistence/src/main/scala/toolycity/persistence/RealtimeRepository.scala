@@ -4,6 +4,7 @@ import cats.effect.IO
 import cats.syntax.all.*
 import java.sql.{Connection, PreparedStatement, ResultSet, Timestamp, Types}
 import java.time.{Instant, LocalDate, LocalDateTime, ZoneOffset}
+import scala.concurrent.duration.*
 import scala.util.Using
 import toolycity.domain.*
 
@@ -43,7 +44,24 @@ final case class LatestVehiclePosition(
     vehicleId: VehicleId,
     position: GeoPosition,
     observedAt: Instant,
-    evidence: PositionEvidence
+    receivedAt: Instant,
+    publishedAt: Option[Instant],
+    evidence: PositionEvidence,
+    datasetId: DatasetId,
+    feedId: FeedId,
+    regionId: Option[RegionId],
+    networkId: Option[NetworkId]
+)
+
+final case class LatestVehiclePositionPage(
+    positions: Vector[LatestVehiclePosition],
+    hasMore: Boolean
+)
+
+final case class LatestVehiclePositionSnapshot(
+    capturedAt: Instant,
+    positions: Vector[LatestVehiclePosition],
+    hasMore: Boolean
 )
 
 private final case class IdentityRequirement(
@@ -197,6 +215,7 @@ final class RealtimeRepository private (
 
   private val MaxSnapshotRecords = 1000
   private val MaxLatestPositions = 500
+  private val MaxPublicReadScopes = 16
   private val TypedStateStorageOverheadBytes = 1024L
   private val VehicleStateExpiryStateBytes = 8192L
   private val VehicleStateExpiryIntentBytes = 8192L
@@ -2200,6 +2219,45 @@ final class RealtimeRepository private (
   ): IO[Vector[RealtimeTypedCurrentState]] =
     readTypedCurrentStatePage(scope, None, maximumRows)
 
+  def readTypedFeedState(
+      scope: FeedSnapshotScope
+  ): IO[Option[RealtimeTypedFeedState]] =
+    val supported = scope != null && (scope.capability match
+      case TransitCapability.TripUpdates | TransitCapability.ServiceAlerts =>
+        true
+      case _ => false)
+    if !supported then
+      IO.raiseError(
+        new IllegalArgumentException("typed realtime feed read is invalid")
+      )
+    else
+      transactions.transaction { connection =>
+        val scopeId = lockAndAdmitSnapshotScope(connection, scope, None)
+        query(
+          connection,
+          """SELECT last_snapshot_received_at, last_snapshot_published_at,
+            |       last_generation_id, last_update_mode, last_completeness, retained_rows
+            |FROM toolycity.realtime_typed_feed_state
+            |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+            |  AND feed_scope_id = ? AND capability = ?""".stripMargin
+        ) { statement =>
+          statement.setString(1, scope.datasetId.providerId.value)
+          statement.setString(2, scope.datasetId.value)
+          statement.setString(3, scope.feedId.value)
+          statement.setLong(4, scopeId)
+          statement.setString(5, capabilityCode(scope.capability))
+        } { result =>
+          RealtimeTypedFeedState(
+            result.getTimestamp(1).toInstant,
+            Option(result.getTimestamp(2)).map(_.toInstant),
+            result.getString(3),
+            result.getString(4),
+            result.getString(5),
+            result.getInt(6)
+          )
+        }.headOption
+      }
+
   def readTypedCurrentStatePage(
       scope: FeedSnapshotScope,
       afterEntityKey: Option[String],
@@ -2257,6 +2315,92 @@ final class RealtimeRepository private (
             result.getTimestamp(9).toInstant
           )
         }
+      }
+
+  def readTypedCurrentSnapshotPage(
+      scope: FeedSnapshotScope,
+      afterEntityKey: Option[String],
+      maximumRows: Int = 100
+  ): IO[RealtimeTypedCurrentSnapshotPage] =
+    val supported = scope != null && (scope.capability match
+      case TransitCapability.TripUpdates | TransitCapability.ServiceAlerts =>
+        true
+      case _ => false)
+    if !supported || afterEntityKey == null || afterEntityKey.exists(value =>
+        value == null || value.length > 1024
+      ) || maximumRows <= 0 || maximumRows > 1000
+    then
+      IO.raiseError(
+        new IllegalArgumentException("typed realtime snapshot read is invalid")
+      )
+    else
+      transactions.transaction { connection =>
+        connection.setTransactionIsolation(
+          Connection.TRANSACTION_REPEATABLE_READ
+        )
+        val scopeId = lockAndAdmitSnapshotScope(connection, scope, None)
+        val feedState = query(
+          connection,
+          """SELECT last_snapshot_received_at, last_snapshot_published_at,
+            |       last_generation_id, last_update_mode, last_completeness, retained_rows
+            |FROM toolycity.realtime_typed_feed_state
+            |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+            |  AND feed_scope_id = ? AND capability = ?""".stripMargin
+        ) { statement =>
+          statement.setString(1, scope.datasetId.providerId.value)
+          statement.setString(2, scope.datasetId.value)
+          statement.setString(3, scope.feedId.value)
+          statement.setLong(4, scopeId)
+          statement.setString(5, capabilityCode(scope.capability))
+        } { result =>
+          RealtimeTypedFeedState(
+            result.getTimestamp(1).toInstant,
+            Option(result.getTimestamp(2)).map(_.toInstant),
+            result.getString(3),
+            result.getString(4),
+            result.getString(5),
+            result.getInt(6)
+          )
+        }.headOption
+        val afterKeyCondition = afterEntityKey.fold("")(_ =>
+          "AND entity_key COLLATE \"C\" > ? COLLATE \"C\""
+        )
+        val values = query(
+          connection,
+          s"""SELECT entity_key, capability, payload::text,
+            |       source_observed_at, source_published_at, source_received_at,
+            |       source_quality, current_revision, expires_at
+            |FROM toolycity.realtime_typed_entity_state
+            |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
+            |  AND feed_scope_id = ? AND capability = ? AND is_active
+            |  AND expires_at > clock_timestamp()
+            |  $afterKeyCondition
+            |ORDER BY entity_key COLLATE "C" LIMIT ?""".stripMargin
+        ) { statement =>
+          statement.setString(1, scope.datasetId.providerId.value)
+          statement.setString(2, scope.datasetId.value)
+          statement.setString(3, scope.feedId.value)
+          statement.setLong(4, scopeId)
+          statement.setString(5, capabilityCode(scope.capability))
+          val limitIndex = afterEntityKey.fold(6) { afterKey =>
+            statement.setString(6, afterKey)
+            7
+          }
+          statement.setInt(limitIndex, maximumRows)
+        } { result =>
+          RealtimeTypedCurrentState(
+            result.getString(1),
+            scope.capability,
+            result.getString(3),
+            Option(result.getTimestamp(4)).map(_.toInstant),
+            Option(result.getTimestamp(5)).map(_.toInstant),
+            result.getTimestamp(6).toInstant,
+            result.getString(7),
+            result.getLong(8),
+            result.getTimestamp(9).toInstant
+          )
+        }
+        RealtimeTypedCurrentSnapshotPage(feedState, values)
       }
 
   def readRealtimeProjectionBatch(
@@ -6206,55 +6350,245 @@ final class RealtimeRepository private (
       bounds: BoundingBox,
       limit: Int
   ): IO[Vector[LatestVehiclePosition]] =
-    if scope == null || bounds == null || limit <= 0 || limit > MaxLatestPositions
+    latestPositionsInViewportPage(scope, bounds, limit).map(_.positions)
+
+  def latestPositionsInViewportPage(
+      scope: FeedSnapshotScope,
+      bounds: BoundingBox,
+      limit: Int
+  ): IO[LatestVehiclePositionPage] =
+    latestPositionsInViewportForScopes(Vector(scope), bounds, limit)
+
+  /** Reads the complete bounded current population for authorized vehicle
+    * scopes from one PostgreSQL snapshot. The extra row makes overflow
+    * explicit; callers must reject `hasMore` rather than publish a prefix.
+    */
+  def latestPositionsForScopesSnapshot(
+      scopes: Vector[FeedSnapshotScope],
+      maximumRows: Int
+  ): IO[LatestVehiclePositionSnapshot] =
+    if scopes == null || scopes.isEmpty || scopes.size > MaxPublicReadScopes ||
+      maximumRows <= 0 || maximumRows > MaxLatestPositions ||
+      scopes.exists(_ == null) || scopes.distinct.size != scopes.size
     then IO.raiseError(new RealtimePersistenceRejected(UnsupportedCapability))
-    else if scope.purpose != AdmissionPurpose.Production then
+    else if scopes.exists(_.purpose != AdmissionPurpose.Production) then
       IO.raiseError(new RealtimePersistenceRejected(ControlledValidation))
-    else if scope.capability != TransitCapability.VehiclePositions then
-      IO.raiseError(new RealtimePersistenceRejected(UnsupportedCapability))
+    else if scopes.exists(_.capability != TransitCapability.VehiclePositions)
+    then IO.raiseError(new RealtimePersistenceRejected(UnsupportedCapability))
+    else
+      transactions.readTransaction(
+        750.millis,
+        Connection.TRANSACTION_REPEATABLE_READ
+      ) { connection =>
+        val capturedAt = query(
+          connection,
+          "SELECT transaction_timestamp()"
+        )(_ => ())(_.getTimestamp(1).toInstant).head
+        val resolved = scopes.map { scope =>
+          val scopeId = admittedScopeId(connection, scope, None)
+          requireIdentityAuthorization(
+            connection,
+            scope,
+            IdentityRequirement(
+              scope.identityNamespace,
+              SourceReferenceRole.Vehicle
+            )
+          )
+          (scope, scopeId)
+        }
+        val scopePredicate = resolved
+          .map(_ =>
+            "(evidence.provider_id = ? AND evidence.dataset_id = ? AND evidence.feed_id = ? AND evidence.feed_scope_id = ? AND evidence.scope_region_id IS NOT DISTINCT FROM ? AND evidence.scope_network_id IS NOT DISTINCT FROM ? AND evidence.scope_mode IS NOT DISTINCT FROM ? AND COALESCE(evidence.scope_mode_source_code, '') = COALESCE(?, ''))"
+          )
+          .mkString("(", " OR ", ")")
+        val rows = query(
+          connection,
+          s"""SELECT state.namespace_kind, state.namespace_value, state.vehicle_id,
+             |  ST_Y(state.position), ST_X(state.position), state.position_observed_at,
+             |  state.position_received_at, state.position_evidence, evidence.published_at,
+             |  evidence.provider_id, evidence.dataset_id, evidence.feed_id,
+             |  evidence.scope_region_id, evidence.scope_network_id
+             |FROM toolycity.realtime_latest_vehicle_state AS state
+             |JOIN toolycity.realtime_vehicle_observations AS evidence
+             |  ON evidence.received_at = state.position_received_at
+             | AND evidence.observation_id = state.position_observation_id
+             | AND evidence.provider_id = state.provider_id
+             | AND evidence.dataset_id = state.position_dataset_id
+             |WHERE evidence.admission_purpose = 'production'
+             |  AND $scopePredicate
+             |  AND state.position_observation_id IS NOT NULL
+             |  AND state.position_received_at + interval '300 seconds' > ?
+             |ORDER BY state.namespace_kind COLLATE "C", state.namespace_value COLLATE "C",
+             |  state.vehicle_id COLLATE "C"
+             |LIMIT ?""".stripMargin
+        ) { statement =>
+          var index = 1
+          resolved.foreach { (scope, scopeId) =>
+            statement.setString(index, scope.datasetId.providerId.value)
+            statement.setString(index + 1, scope.datasetId.value)
+            statement.setString(index + 2, scope.feedId.value)
+            statement.setLong(index + 3, scopeId)
+            setOptionalString(statement, index + 4, scope.region.map(_.value))
+            setOptionalString(statement, index + 5, scope.network.map(_.value))
+            val mode = scope.mode.map(modeCode)
+            setOptionalString(statement, index + 6, mode.map(_._1))
+            setOptionalString(statement, index + 7, mode.flatMap(_._2))
+            index += 8
+          }
+          statement.setTimestamp(index, Timestamp.from(capturedAt))
+          statement.setInt(index + 1, maximumRows + 1)
+        }(decodeLatestPosition)
+        LatestVehiclePositionSnapshot(
+          capturedAt,
+          rows.take(maximumRows),
+          rows.size > maximumRows
+        )
+      }
+
+  /** Reads a complete bounded viewport across authorized feed scopes in one
+    * PostgreSQL statement snapshot. `hasMore` is explicit so callers cannot
+    * mistake a capped result for a complete viewport.
+    */
+  def latestPositionsInViewportForScopes(
+      scopes: Vector[FeedSnapshotScope],
+      bounds: BoundingBox,
+      limit: Int
+  ): IO[LatestVehiclePositionPage] =
+    if scopes == null || scopes.isEmpty || scopes.size > MaxPublicReadScopes ||
+      bounds == null || limit <= 0 || limit > MaxLatestPositions ||
+      scopes.exists(_ == null) || scopes.distinct.size != scopes.size
+    then IO.raiseError(new RealtimePersistenceRejected(UnsupportedCapability))
+    else if scopes.exists(_.purpose != AdmissionPurpose.Production) then
+      IO.raiseError(new RealtimePersistenceRejected(ControlledValidation))
+    else if scopes.exists(_.capability != TransitCapability.VehiclePositions)
+    then IO.raiseError(new RealtimePersistenceRejected(UnsupportedCapability))
     else
       transactions.transaction { connection =>
-        val scopeId = admittedScopeId(
-          connection,
-          scope,
-          None
-        )
-        requireIdentityAuthorization(
-          connection,
-          scope,
-          IdentityRequirement(
-            scope.identityNamespace,
-            SourceReferenceRole.Vehicle
+        val resolved = scopes.map { scope =>
+          val scopeId = admittedScopeId(connection, scope, None)
+          requireIdentityAuthorization(
+            connection,
+            scope,
+            IdentityRequirement(
+              scope.identityNamespace,
+              SourceReferenceRole.Vehicle
+            )
           )
-        )
+          (scope, scopeId)
+        }
+        val scopePredicate = resolved
+          .map(_ =>
+            "(evidence.provider_id = ? AND evidence.dataset_id = ? AND evidence.feed_id = ? AND evidence.feed_scope_id = ?)"
+          )
+          .mkString("(", " OR ", ")")
+        val sql =
+          s"""SELECT state.namespace_kind, state.namespace_value, state.vehicle_id,
+             |  ST_Y(state.position), ST_X(state.position), state.position_observed_at,
+             |  state.position_received_at, state.position_evidence, evidence.published_at,
+             |  evidence.provider_id, evidence.dataset_id, evidence.feed_id,
+             |  evidence.scope_region_id, evidence.scope_network_id
+             |FROM toolycity.realtime_latest_vehicle_state AS state
+             |JOIN toolycity.realtime_vehicle_observations AS evidence
+             |  ON evidence.received_at = state.position_received_at
+             | AND evidence.observation_id = state.position_observation_id
+             | AND evidence.provider_id = state.provider_id
+             | AND evidence.dataset_id = state.position_dataset_id
+             |WHERE evidence.admission_purpose = 'production'
+             |  AND $scopePredicate
+             |  AND state.position_observation_id IS NOT NULL
+             |  AND state.position_received_at + interval '300 seconds' > clock_timestamp()
+             |  AND state.position && ST_MakeEnvelope(?, ?, ?, ?, 4326)
+             |  AND ST_Intersects(state.position, ST_MakeEnvelope(?, ?, ?, ?, 4326))
+             |ORDER BY state.namespace_kind COLLATE "C", state.namespace_value COLLATE "C",
+             |  state.vehicle_id COLLATE "C"
+             |LIMIT ?""".stripMargin
+        val rows = query(connection, sql) { statement =>
+          var index = 1
+          resolved.foreach { (scope, scopeId) =>
+            statement.setString(index, scope.datasetId.providerId.value)
+            statement.setString(index + 1, scope.datasetId.value)
+            statement.setString(index + 2, scope.feedId.value)
+            statement.setLong(index + 3, scopeId)
+            index += 4
+          }
+          setBounds(statement, index, bounds)
+          setBounds(statement, index + 4, bounds)
+          statement.setInt(index + 8, limit + 1)
+        }(decodeLatestPosition)
+        LatestVehiclePositionPage(rows.take(limit), rows.size > limit)
+      }
+
+  def latestPositionForScopes(
+      scopes: Vector[FeedSnapshotScope],
+      vehicleId: VehicleId
+  ): IO[Option[LatestVehiclePosition]] =
+    if scopes == null || scopes.isEmpty || scopes.size > MaxPublicReadScopes ||
+      scopes.exists(_ == null) || scopes.distinct.size != scopes.size ||
+      vehicleId.asInstanceOf[AnyRef] == null
+    then IO.raiseError(new RealtimePersistenceRejected(UnsupportedCapability))
+    else if scopes.exists(_.purpose != AdmissionPurpose.Production) then
+      IO.raiseError(new RealtimePersistenceRejected(ControlledValidation))
+    else if scopes.exists(_.capability != TransitCapability.VehiclePositions)
+    then IO.raiseError(new RealtimePersistenceRejected(UnsupportedCapability))
+    else if scopes.exists(_.identityNamespace != vehicleId.namespace) then
+      IO.raiseError(new RealtimePersistenceRejected(UnsupportedCapability))
+    else if scopes.exists(scope =>
+        scope.datasetId.providerId != vehicleId.namespace.providerId
+      )
+    then IO.raiseError(new RealtimePersistenceRejected(UnsupportedCapability))
+    else
+      transactions.transaction { connection =>
+        val resolved = scopes.map { scope =>
+          val scopeId = admittedScopeId(connection, scope, None)
+          requireIdentityAuthorization(
+            connection,
+            scope,
+            IdentityRequirement(
+              scope.identityNamespace,
+              SourceReferenceRole.Vehicle
+            )
+          )
+          (scope, scopeId)
+        }
+        val scopePredicate = resolved
+          .map(_ =>
+            "(evidence.provider_id = ? AND evidence.dataset_id = ? AND evidence.feed_id = ? AND evidence.feed_scope_id = ?)"
+          )
+          .mkString("(", " OR ", ")")
+        val (namespaceKind, namespaceValue) = namespace(vehicleId.namespace)
         query(
           connection,
-          """SELECT state.namespace_kind, state.namespace_value, state.vehicle_id,
-            |  ST_Y(state.position), ST_X(state.position), state.position_observed_at,
-            |  state.position_evidence
-            |FROM toolycity.realtime_latest_vehicle_state AS state
-            |JOIN toolycity.realtime_vehicle_observations AS evidence
-            |  ON evidence.received_at = state.position_received_at
-            | AND evidence.observation_id = state.position_observation_id
-            |WHERE evidence.admission_purpose = 'production'
-            |  AND evidence.provider_id = ? AND evidence.dataset_id = ?
-            |  AND evidence.feed_id = ? AND evidence.feed_scope_id = ?
-            |  AND state.position_observation_id IS NOT NULL
-            |  AND state.position_received_at + interval '300 seconds' > clock_timestamp()
-            |  AND state.position && ST_MakeEnvelope(?, ?, ?, ?, 4326)
-            |  AND ST_Intersects(state.position, ST_MakeEnvelope(?, ?, ?, ?, 4326))
-            |ORDER BY state.namespace_kind COLLATE "C", state.namespace_value COLLATE "C",
-            |  state.vehicle_id COLLATE "C"
-            |LIMIT ?""".stripMargin
+          s"""SELECT state.namespace_kind, state.namespace_value, state.vehicle_id,
+             |  ST_Y(state.position), ST_X(state.position), state.position_observed_at,
+             |  state.position_received_at, state.position_evidence, evidence.published_at,
+             |  evidence.provider_id, evidence.dataset_id, evidence.feed_id,
+             |  evidence.scope_region_id, evidence.scope_network_id
+             |FROM toolycity.realtime_latest_vehicle_state AS state
+             |JOIN toolycity.realtime_vehicle_observations AS evidence
+             |  ON evidence.received_at = state.position_received_at
+             | AND evidence.observation_id = state.position_observation_id
+             | AND evidence.provider_id = state.provider_id
+             | AND evidence.dataset_id = state.position_dataset_id
+             |WHERE evidence.admission_purpose = 'production'
+             |  AND state.provider_id = ? AND state.namespace_kind = ?
+             |  AND state.namespace_value = ? AND state.vehicle_id = ?
+             |  AND $scopePredicate
+             |  AND state.position_received_at + interval '300 seconds' > clock_timestamp()
+             |LIMIT 1""".stripMargin
         ) { statement =>
-          statement.setString(1, scope.datasetId.providerId.value)
-          statement.setString(2, scope.datasetId.value)
-          statement.setString(3, scope.feedId.value)
-          statement.setLong(4, scopeId)
-          setBounds(statement, 5, bounds)
-          setBounds(statement, 9, bounds)
-          statement.setInt(13, limit)
-        } { result => decodeLatestPosition(scope.datasetId.providerId, result) }
+          statement.setString(1, vehicleId.namespace.providerId.value)
+          statement.setString(2, namespaceKind)
+          statement.setString(3, namespaceValue)
+          statement.setString(4, vehicleId.value)
+          var index = 5
+          resolved.foreach { (scope, scopeId) =>
+            statement.setString(index, scope.datasetId.providerId.value)
+            statement.setString(index + 1, scope.datasetId.value)
+            statement.setString(index + 2, scope.feedId.value)
+            statement.setLong(index + 3, scopeId)
+            index += 4
+          }
+        }(decodeLatestPosition).headOption
       }
 
   private def validateSnapshot(
@@ -7254,10 +7588,8 @@ final class RealtimeRepository private (
     if value.exists(_.localDateTime.getNano % 1000 != 0) then
       throw new RealtimePersistenceRejected(TimestampPrecision)
 
-  private def decodeLatestPosition(
-      provider: ProviderId,
-      result: ResultSet
-  ): LatestVehiclePosition =
+  private def decodeLatestPosition(result: ResultSet): LatestVehiclePosition =
+    val provider = valid(ProviderId.from(result.getString(10)))
     val namespaceValue = result.getString(2)
     val sourceNamespace: SourceNamespace = result.getString(1) match
       case "dataset" => valid(DatasetId.from(provider, namespaceValue))
@@ -7272,16 +7604,29 @@ final class RealtimeRepository private (
         .left
         .map(_.head)
     )
-    val evidence = result.getString(7) match
+    val evidence = result.getString(8) match
       case "observed"  => PositionEvidence.Observed
       case "scheduled" => PositionEvidence.Scheduled
       case "estimated" => PositionEvidence.Estimated
       case _ => throw new RealtimePersistenceRejected(InvalidStoredData)
+    val datasetId = valid(DatasetId.from(provider, result.getString(11)))
+    val feedId = valid(FeedId.from(provider, result.getString(12)))
+    val regionId =
+      Option(result.getString(13)).map(value => valid(RegionId.from(value)))
+    val networkId =
+      Option(result.getString(14)).map(value => valid(NetworkId.from(value)))
     LatestVehiclePosition(
       vehicleId,
       position,
       result.getObject(6, classOf[java.time.OffsetDateTime]).toInstant,
-      evidence
+      result.getObject(7, classOf[java.time.OffsetDateTime]).toInstant,
+      Option(result.getObject(9, classOf[java.time.OffsetDateTime]))
+        .map(_.toInstant),
+      evidence,
+      datasetId,
+      feedId,
+      regionId,
+      networkId
     )
 
   private def namespace(value: SourceNamespace): (String, String) = value match

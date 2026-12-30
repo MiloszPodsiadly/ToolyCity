@@ -300,6 +300,24 @@ final class JdbcTransactionRunner private (
   def readTransaction[A](
       timeout: FiniteDuration
   )(work: Connection => A): IO[A] =
+    readTransaction(timeout, None)(work)
+
+  /** Runs bounded read-only evidence work from one repeatable PostgreSQL
+    * snapshot. The isolation level is set before the transaction begins so
+    * authorization checks and returned rows observe the same database state.
+    */
+  def readTransaction[A](
+      timeout: FiniteDuration,
+      isolationLevel: Int
+  )(work: Connection => A): IO[A] =
+    if isolationLevel != Connection.TRANSACTION_REPEATABLE_READ then
+      IO.raiseError(JdbcTransactionRunner.readDeadlineExceeded())
+    else readTransaction(timeout, Some(isolationLevel))(work)
+
+  private def readTransaction[A](
+      timeout: FiniteDuration,
+      isolationLevel: Option[Int]
+  )(work: Connection => A): IO[A] =
     if timeout <= Duration.Zero || work == null then
       IO.raiseError(JdbcTransactionRunner.readDeadlineExceeded())
     else
@@ -327,7 +345,13 @@ final class JdbcTransactionRunner private (
               else
                 val context = new JdbcTransactionRunner.ReadOperationContext
                 IO.interruptibleMany(
-                  runReadTransaction(connection, remaining, context, work)
+                  runReadTransaction(
+                    connection,
+                    remaining,
+                    context,
+                    isolationLevel,
+                    work
+                  )
                 ).onCancel(
                   IO.blocking(context.cancel()).handleError(_ => ())
                 )
@@ -444,6 +468,7 @@ final class JdbcTransactionRunner private (
       connection: Connection,
       timeout: FiniteDuration,
       context: JdbcTransactionRunner.ReadOperationContext,
+      isolationLevel: Option[Int],
       work: Connection => A
   ): A =
     var originalState: Option[ReadConnectionState] = None
@@ -463,6 +488,7 @@ final class JdbcTransactionRunner private (
         ForkJoinPool.commonPool(),
         JdbcTransactionRunner.networkTimeoutMillis(timeout)
       )
+      isolationLevel.foreach(connection.setTransactionIsolation)
       connection.setAutoCommit(false)
       transactionStarted = true
       deadlineNanos = System.nanoTime() + timeout.toNanos

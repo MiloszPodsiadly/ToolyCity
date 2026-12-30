@@ -6,9 +6,20 @@ import java.time.ZoneId
 import scala.util.Using
 import toolycity.domain.*
 
+final case class ProviderCatalogSnapshot(
+    metadata: ProviderMetadata,
+    networks: Vector[Network],
+    citiesByNetwork: Map[NetworkId, Vector[City]]
+)
+
 final class CatalogRepository private (
     transactions: JdbcTransactionRunner
 ):
+  private val MaximumListedProviders = 64
+  private val MaximumNetworksPerProvider = 64
+  private val MaximumCitiesPerNetwork = 256
+  private val MaximumListedCities = 4096
+
   private[toolycity] def putRegion(region: Region): IO[Unit] =
     transactions.transaction(connection => putRegion(connection, region))
 
@@ -200,6 +211,83 @@ final class CatalogRepository private (
     transactions.transaction(connection =>
       providerMetadata(connection, providerId)
     )
+
+  def providerCatalogSnapshots: IO[Vector[ProviderCatalogSnapshot]] =
+    transactions.transaction { connection =>
+      val providerIds = query(
+        connection,
+        "SELECT provider_id FROM toolycity.catalog_provider ORDER BY provider_id LIMIT ?"
+      )(_.setInt(1, MaximumListedProviders + 1))(result =>
+        validProviderId(result.getString(1))
+      )
+      if providerIds.size > MaximumListedProviders then
+        throw CatalogDataInvalid()
+
+      var cityCount = 0
+      providerIds.map { id =>
+        val metadata = providerMetadata(connection, id).getOrElse(
+          throw CatalogDataInvalid()
+        )
+        val networks = boundedNetworksForProvider(connection, id)
+        val citiesByNetwork = networks.map { network =>
+          val cities = boundedCitiesInNetwork(connection, network.id)
+          cityCount += cities.size
+          if cityCount > MaximumListedCities then throw CatalogDataInvalid()
+          network.id -> cities
+        }.toMap
+        ProviderCatalogSnapshot(metadata, networks, citiesByNetwork)
+      }
+    }
+
+  private def boundedNetworksForProvider(
+      connection: Connection,
+      id: ProviderId
+  ): Vector[Network] =
+    val networks = query(
+      connection,
+      """SELECT network.network_id, network.name
+        |FROM toolycity.catalog_provider_network AS membership
+        |JOIN toolycity.catalog_network AS network USING (network_id)
+        |WHERE membership.provider_id = ? ORDER BY network.network_id LIMIT ?""".stripMargin
+    ) { statement =>
+      statement.setString(1, id.value)
+      statement.setInt(2, MaximumNetworksPerProvider + 1)
+    } { result =>
+      valid(
+        Network.from(
+          valid(networkId(result.getString(1))),
+          optional(result, 2)
+        )
+      )
+    }
+    if networks.size > MaximumNetworksPerProvider then
+      throw CatalogDataInvalid()
+    networks
+
+  private def boundedCitiesInNetwork(
+      connection: Connection,
+      id: NetworkId
+  ): Vector[City] =
+    val cities = query(
+      connection,
+      """SELECT city.city_id, city.region_id, city.name
+        |FROM toolycity.catalog_network_city AS membership
+        |JOIN toolycity.catalog_city AS city USING (city_id)
+        |WHERE membership.network_id = ? ORDER BY city.city_id LIMIT ?""".stripMargin
+    ) { statement =>
+      statement.setString(1, id.value)
+      statement.setInt(2, MaximumCitiesPerNetwork + 1)
+    } { result =>
+      valid(
+        City.from(
+          valid(cityId(result.getString(1))),
+          valid(regionId(result.getString(2))),
+          optional(result, 3)
+        )
+      )
+    }
+    if cities.size > MaximumCitiesPerNetwork then throw CatalogDataInvalid()
+    cities
 
   def reauthorizeRealtimeSnapshot(
       snapshot: FeedSnapshot[?]

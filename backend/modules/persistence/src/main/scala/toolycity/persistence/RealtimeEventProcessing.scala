@@ -51,6 +51,20 @@ final case class RealtimeTypedCurrentState(
     expiresAt: Instant
 )
 
+final case class RealtimeTypedFeedState(
+    lastSnapshotReceivedAt: Instant,
+    lastSnapshotPublishedAt: Option[Instant],
+    lastGenerationId: String,
+    updateMode: String,
+    completeness: String,
+    retainedRows: Int
+)
+
+final case class RealtimeTypedCurrentSnapshotPage(
+    feedState: Option[RealtimeTypedFeedState],
+    values: Vector[RealtimeTypedCurrentState]
+)
+
 final case class RealtimeSnapshotWriteResult(
     storedEntities: Int,
     changedEntities: Int,

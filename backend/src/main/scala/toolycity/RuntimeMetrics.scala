@@ -98,6 +98,31 @@ final class RuntimeMetrics private (
   private val tripLifecycleFinalized = new LongAdder
   private val tripLifecycleWorkRemains = new AtomicInteger(0)
   private val tripLifecycleOldestDueAgeSeconds = new AtomicLong(-1L)
+  private val apiRequests = Map.from(
+    for
+      endpoint <- RuntimeMetrics.ApiEndpoints
+      status <- RuntimeMetrics.ApiStatusClasses
+    yield (endpoint -> status) -> new LongAdder
+  )
+  private val apiRequestDurations = Map.from(
+    RuntimeMetrics.ApiEndpoints.map(_ -> new FixedHistogram)
+  )
+  private val apiStreamEvents = Map.from(
+    RuntimeMetrics.ApiStreamEvents.map(_ -> new LongAdder)
+  )
+  private val apiStreamEventBytes = new LongAdder
+  private val apiStreamsAccepted = new LongAdder
+  private val apiStreamsRejected = new LongAdder
+  private val apiStreamsClosed = new LongAdder
+  private val apiStreamsActive = new AtomicInteger(0)
+  private val apiStreamsHighWater = new AtomicInteger(0)
+  private val apiViewRefreshes = Map.from(
+    List("complete", "partial", "unavailable").map(_ -> new LongAdder)
+  )
+  private val apiViewRefreshDuration = new FixedHistogram
+  private val apiViewAvailableRegions = new AtomicInteger(0)
+  private val apiViewUnavailableRegions = new AtomicInteger(0)
+  private val apiViewRows = new AtomicInteger(0)
 
   private val admissionCounts = Map.from(
     for
@@ -304,6 +329,56 @@ final class RuntimeMetrics private (
       safeEvent <- RuntimeMetrics.RealtimeWorkerEvents.find(_ == event)
       counter <- realtimeWorkerEvents.get(safeWorker -> safeEvent)
     do counter.increment()
+
+  def apiRequest(endpoint: String, status: Int, elapsedNanos: Long): Unit =
+    val safeEndpoint =
+      RuntimeMetrics.ApiEndpoints.find(_ == endpoint).getOrElse("other")
+    val statusClass =
+      if status >= 200 && status < 300 then "2xx"
+      else if status >= 300 && status < 400 then "3xx"
+      else if status >= 400 && status < 500 then "4xx"
+      else if status >= 500 && status < 600 then "5xx"
+      else "other"
+    apiRequests(safeEndpoint -> statusClass).increment()
+    apiRequestDurations(safeEndpoint).record(elapsedNanos)
+
+  def apiStreamAccepted(): Unit =
+    apiStreamsAccepted.increment()
+    val active = apiStreamsActive.incrementAndGet()
+    apiStreamsHighWater.accumulateAndGet(
+      active,
+      (left, right) => math.max(left, right)
+    )
+
+  def apiStreamRejected(): Unit = apiStreamsRejected.increment()
+
+  def apiStreamClosed(): Unit =
+    apiStreamsClosed.increment()
+    apiStreamsActive.updateAndGet(value => math.max(0, value - 1))
+
+  def apiStreamEvent(event: String, bytes: Int): Unit =
+    RuntimeMetrics.ApiStreamEvents
+      .find(_ == event)
+      .foreach(apiStreamEvents(_).increment())
+    apiStreamEventBytes.add(nonNegative(bytes.toLong))
+
+  def apiReadViewRefresh(
+      availableRegions: Int,
+      unavailableRegions: Int,
+      rows: Int,
+      elapsedNanos: Long
+  ): Unit =
+    val available = nonNegative(availableRegions)
+    val unavailable = nonNegative(unavailableRegions)
+    val outcome =
+      if unavailable == 0 then "complete"
+      else if available == 0 then "unavailable"
+      else "partial"
+    apiViewRefreshes(outcome).increment()
+    apiViewRefreshDuration.record(elapsedNanos)
+    apiViewAvailableRegions.set(available)
+    apiViewUnavailableRegions.set(unavailable)
+    apiViewRows.set(nonNegative(rows))
 
   def tripLifecycleCycleCompleted(
       markedStale: Int,
@@ -636,6 +711,34 @@ final class RuntimeMetrics private (
           s"stage=\"$stage\""
         )
     }
+    val api = RuntimeMetrics.ApiEndpoints.flatMap { endpoint =>
+      RuntimeMetrics.ApiStatusClasses.map { status =>
+        s"toolycity_api_requests_total{endpoint=\"$endpoint\",status_class=\"$status\"} ${apiRequests(endpoint -> status).sum()}"
+      }
+    } ++ RuntimeMetrics.ApiEndpoints.flatMap { endpoint =>
+      apiRequestDurations(endpoint).render(
+        "toolycity_api_request_duration_seconds",
+        s"endpoint=\"$endpoint\""
+      )
+    } ++ RuntimeMetrics.ApiStreamEvents.map { event =>
+      s"toolycity_api_stream_events_total{event=\"$event\"} ${apiStreamEvents(event).sum()}"
+    } ++ List(
+      s"toolycity_api_stream_event_bytes_total ${apiStreamEventBytes.sum()}"
+    ) ++ List(
+      s"toolycity_api_streams_accepted_total ${apiStreamsAccepted.sum()}",
+      s"toolycity_api_streams_rejected_total ${apiStreamsRejected.sum()}",
+      s"toolycity_api_streams_closed_total ${apiStreamsClosed.sum()}",
+      s"toolycity_api_streams_active ${apiStreamsActive.get()}",
+      s"toolycity_api_streams_active_high_water ${apiStreamsHighWater.get()}",
+      s"toolycity_api_view_available_regions ${apiViewAvailableRegions.get()}",
+      s"toolycity_api_view_unavailable_regions ${apiViewUnavailableRegions.get()}",
+      s"toolycity_api_view_rows ${apiViewRows.get()}"
+    ) ++ RuntimeMetrics.ApiViewRefreshOutcomes.map { outcome =>
+      s"toolycity_api_view_refreshes_total{outcome=\"$outcome\"} ${apiViewRefreshes(outcome).sum()}"
+    } ++ apiViewRefreshDuration.render(
+      "toolycity_api_view_refresh_duration_seconds",
+      "scope=\"regions\""
+    )
     val admissions = StorageGrowthKind.values.toList.flatMap { growth =>
       val growthLabel = growthLabelName(growth)
       val outcomes = List("accepted", "denied").map { outcome =>
@@ -650,7 +753,7 @@ final class RuntimeMetrics private (
     val storageMetrics = storage.get().render(Instant.now())
     val providerMetrics = renderKrakowProviderMetrics.linesIterator.toList
     val warsawMetrics = renderWarsawProviderMetrics(Instant.now())
-    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ realtimeProjection ++ realtimeEvents ++ realtimeKafka ++ realtimeWorkers ++ tripLifecycle ++ realtimeStages ++ admissions ++ storageMetrics ++ providerMetrics ++ warsawMetrics)
+    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ realtimeProjection ++ realtimeEvents ++ realtimeKafka ++ realtimeWorkers ++ tripLifecycle ++ realtimeStages ++ api ++ admissions ++ storageMetrics ++ providerMetrics ++ warsawMetrics)
       .mkString("", "\n", "\n")
 
   private def renderWarsawProviderMetrics(now: Instant): List[String] =
@@ -846,6 +949,32 @@ object RuntimeMetrics:
     "restart",
     "recovered"
   )
+  private val ApiEndpoints = List(
+    "index",
+    "openapi",
+    "regions",
+    "region_capabilities",
+    "provider_status",
+    "vehicles",
+    "vehicle_detail",
+    "vehicle_stream",
+    "stops",
+    "nearby_stops",
+    "routes",
+    "route_geometry",
+    "departures",
+    "alerts",
+    "other"
+  )
+  private val ApiStatusClasses = List("2xx", "3xx", "4xx", "5xx", "other")
+  private val ApiStreamEvents = List(
+    "snapshot",
+    "delta",
+    "heartbeat",
+    "resync_closed"
+  )
+  private val ApiViewRefreshOutcomes =
+    List("complete", "partial", "unavailable")
   private val RealtimeStageNames = List(
     "publisher_operation",
     "publisher_catalog_admission",
