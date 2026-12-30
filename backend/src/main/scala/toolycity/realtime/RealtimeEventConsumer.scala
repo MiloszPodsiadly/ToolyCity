@@ -133,7 +133,8 @@ object RealtimeEventConsumer:
       retryPolicy: SupervisorRetryPolicy,
       sleep: FiniteDuration => IO[Unit],
       jitter: IO[Double],
-      beforeAttempt: IO[Unit] = IO.unit
+      beforeAttempt: IO[Unit] = IO.unit,
+      beforeOffsetCommit: IO[Unit] = IO.unit
   ): Resource[IO, RealtimeEventConsumer] =
     for
       consumerHealthy <- Resource.eval(Ref.of[IO, Boolean](false))
@@ -161,7 +162,8 @@ object RealtimeEventConsumer:
               markReady,
               markConnected,
               markIdleRecovered,
-              beforeAttempt
+              beforeAttempt,
+              beforeOffsetCommit
             ),
           consumerHealthy,
           logger,
@@ -225,7 +227,8 @@ object RealtimeEventConsumer:
       markReady: IO[Unit],
       markConnected: IO[Unit],
       markIdleRecovered: IO[Boolean] => IO[Unit],
-      beforeAttempt: IO[Unit]
+      beforeAttempt: IO[Unit],
+      beforeOffsetCommit: IO[Unit]
   ): IO[Unit] =
     beforeAttempt *> KafkaConsumer
       .resource[IO, Array[Byte], Array[Byte]](
@@ -241,7 +244,9 @@ object RealtimeEventConsumer:
             )
             .parJoin(MaximumParallelPartitions)
             .groupWithin(MaximumCommitBatchSize, OffsetCommitInterval)
-            .evalMap(batch => commitBatch(batch, metrics) *> markReady)
+            .evalMap(batch =>
+              commitBatch(batch, metrics, beforeOffsetCommit) *> markReady
+            )
             .concurrently(
               monitorOffsets(
                 consumer,
@@ -457,35 +462,37 @@ object RealtimeEventConsumer:
 
   private def commitBatch(
       records: Chunk[ProcessedRecord],
-      metrics: Option[RuntimeMetrics]
+      metrics: Option[RuntimeMetrics],
+      beforeOffsetCommit: IO[Unit]
   ): IO[Unit] =
     if records.isEmpty then IO.unit
     else
-      CommittableOffsetBatch
-        .fromFoldable[IO, Chunk](records.map(_.offset))
-        .commit
-        .timed
-        .flatMap { (duration, _) =>
-          IO {
-            metrics.foreach { value =>
-              value.realtimeStageCompleted(
-                "consumer_offset_commit",
-                duration.toNanos
-              )
-              records.foreach { record =>
-                value.realtimeEventCompleted(record.family, "consumed")
-                value.realtimeEventCompleted(record.family, record.outcome)
+      beforeOffsetCommit *>
+        CommittableOffsetBatch
+          .fromFoldable[IO, Chunk](records.map(_.offset))
+          .commit
+          .timed
+          .flatMap { (duration, _) =>
+            IO {
+              metrics.foreach { value =>
+                value.realtimeStageCompleted(
+                  "consumer_offset_commit",
+                  duration.toNanos
+                )
+                records.foreach { record =>
+                  value.realtimeEventCompleted(record.family, "consumed")
+                  value.realtimeEventCompleted(record.family, record.outcome)
+                }
               }
             }
           }
-        }
-        .handleErrorWith { error =>
-          IO(metrics.foreach { value =>
-            records.foreach(record =>
-              value.realtimeEventCompleted(record.family, "retried")
-            )
-          }) *> IO.raiseError(error)
-        }
+          .handleErrorWith { error =>
+            IO(metrics.foreach { value =>
+              records.foreach(record =>
+                value.realtimeEventCompleted(record.family, "retried")
+              )
+            }) *> IO.raiseError(error)
+          }
 
   private[realtime] def processEvent(
       database: Database,
@@ -588,6 +595,8 @@ object RealtimeEventConsumer:
           RealtimePersistenceRejectionKind.TypedStateCapacityExceeded |
           RealtimePersistenceRejectionKind.InvalidStoredData =>
         None
+      case RealtimePersistenceRejectionKind.VehicleIdentityCapacityExceeded =>
+        Some("vehicle_identity_capacity_exhausted")
 
   private def withProviderMetadata[A](
       database: Database,
@@ -1024,6 +1033,8 @@ object RealtimeEventConsumer:
                 WorkerFailureClass.RealtimeCapacity
               case RealtimePersistenceRejectionKind.TypedStateCapacityExceeded =>
                 WorkerFailureClass.RealtimeCapacity
+              case RealtimePersistenceRejectionKind.VehicleIdentityCapacityExceeded =>
+                WorkerFailureClass.Fatal
               case _ => WorkerFailureClass.Fatal
           case persistence: PersistenceError =>
             persistence.kind match

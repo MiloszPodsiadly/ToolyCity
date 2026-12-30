@@ -77,9 +77,33 @@ lazy val krakowProvider = (project in file("modules/provider-krakow"))
     ) ++ effectTestLibraries
   )
 
+lazy val warsawProvider = (project in file("modules/provider-warsaw"))
+  .dependsOn(domain, providerSpi, gtfs)
+  .settings(
+    name := "toolycity-provider-warsaw",
+    libraryDependencies ++= Seq(
+      "org.http4s" %% "http4s-ember-client" % http4sVersion,
+      "io.circe" %% "circe-parser" % "0.14.17"
+    ) ++ effectTestLibraries ++ domainTestLibraries
+  )
+
 lazy val root = (project in file("."))
-  .aggregate(domain, providerSpi, persistence, gtfs, krakowProvider)
-  .dependsOn(providerSpi, persistence, domain, gtfs, krakowProvider)
+  .aggregate(
+    domain,
+    providerSpi,
+    persistence,
+    gtfs,
+    krakowProvider,
+    warsawProvider
+  )
+  .dependsOn(
+    providerSpi,
+    persistence,
+    domain,
+    gtfs,
+    krakowProvider,
+    warsawProvider
+  )
   .settings(
     name := "toolycity-backend",
     Compile / mainClass := Some("toolycity.Main"),
@@ -98,13 +122,16 @@ lazy val root = (project in file("."))
       val gtfsJar = converter.toPath((gtfs / Compile / packageBin).value).toFile
       val krakowProviderJar =
         converter.toPath((krakowProvider / Compile / packageBin).value).toFile
+      val warsawProviderJar =
+        converter.toPath((warsawProvider / Compile / packageBin).value).toFile
       val projectJars = Vector(
         applicationJar,
         domainJar,
         providerSpiJar,
         persistenceJar,
         gtfsJar,
-        krakowProviderJar
+        krakowProviderJar,
+        warsawProviderJar
       ).map { jar =>
         require(
           jar.isFile,
@@ -121,7 +148,8 @@ lazy val root = (project in file("."))
         (providerSpi / Compile / classDirectory).value,
         (persistence / Compile / classDirectory).value,
         (gtfs / Compile / classDirectory).value,
-        (krakowProvider / Compile / classDirectory).value
+        (krakowProvider / Compile / classDirectory).value,
+        (warsawProvider / Compile / classDirectory).value
       ).map(_.getCanonicalFile)
       val unhandledDirectories =
         classpath.filter(_.isDirectory).filterNot { entry =>
@@ -196,7 +224,12 @@ lazy val root = (project in file("."))
           "db/migration/V25__storage_watermark_transfer.sql",
           "db/migration/V26__family_scoped_realtime_receipt_capacity.sql",
           "db/migration/V27__durable_realtime_projection_revisions.sql",
-          "db/migration/V28__fair_realtime_projection_queue.sql"
+          "db/migration/V28__fair_realtime_projection_queue.sql",
+          "db/migration/V31__durable_trip_lifecycle_evidence.sql",
+          "db/migration/V35__schedule_source_provenance.sql",
+          "db/migration/V36__schedule_provenance_content_identity.sql",
+          "db/migration/V37__expire_obsolete_vehicle_state_references.sql",
+          "db/migration/V38__bounded_retention_recovery_admission.sql"
         )
       )
       requireEntries(domainJar, Set("toolycity/domain/ProviderMetadata.class"))

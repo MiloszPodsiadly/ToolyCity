@@ -30,7 +30,7 @@ final class Database private (
   val scheduleImports: ScheduleImportRepository =
     ScheduleImportRepository(transactions, schedules)
   val realtime: RealtimeRepository =
-    RealtimeRepository(transactions, storageAdmission)
+    RealtimeRepository(transactions, storageAdmission, schedules)
   val retention: RetentionRepository =
     RetentionRepository(transactions, persistenceTelemetry)
 
@@ -65,6 +65,14 @@ final class Database private (
               Some(RealtimeProjectionOwnership(generation, session))
             )
       }
+
+  private[toolycity] def providerIngestionOwnership: Resource[IO, Boolean] =
+    transactions.advisoryLock(DatabaseContract.providerIngestionAdvisoryLock)
+
+  private[toolycity] def warsawStaticScheduleOwnership: Resource[IO, Boolean] =
+    transactions.advisoryLock(
+      DatabaseContract.warsawStaticScheduleAdvisoryLock
+    )
 
   def ready: IO[Boolean] = transaction { connection =>
     Using.Manager { use =>

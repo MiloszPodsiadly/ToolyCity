@@ -23,7 +23,7 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import toolycity.*
 import toolycity.domain.*
-import toolycity.persistence.RealtimeProjectionTarget
+import toolycity.persistence.{RealtimeProjectionTarget, RetentionPolicy}
 
 /** Explicit disposable-container performance profile.
   *
@@ -386,6 +386,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       receiptCheck: ReceiptCheck,
       consumerHealthy: Boolean,
       workerHealthy: Boolean,
+      lifecycleWorkerHealthy: Boolean,
+      retentionWorkerHealthy: Boolean,
       lagSamples: Vector[Long],
       databaseBytesBefore: Long,
       databaseBytesAfter: Long,
@@ -403,16 +405,26 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       dockerMemoryBytes: Long,
       dockerProcessors: Int,
       dockerContainerLimits: String,
-      renderedMetrics: String
+      renderedMetrics: String,
+      mixedLifecycleRetentionCheck: Option[MixedLifecycleRetentionRun]
   )
+
+  private final case class MixedLifecycleRetentionRun(
+      fixture: MixedLifecycleRetentionWorkload.Fixture,
+      check: MixedLifecycleRetentionWorkload.Check
+  ):
+    def passed: Boolean = check.passed(fixture)
 
   def run(args: List[String]): IO[ExitCode] =
     args match
       case List("normal") => runProfile(normal).flatMap(finish)
-      case List("scale")  => runProfile(scale).flatMap(finish)
-      case _              =>
-        IO.println("Choose exactly one explicit profile: normal or scale")
-          .as(ExitCode.Error)
+      case List("mixed")  =>
+        runProfile(normal, mixedLifecycleRetention = true).flatMap(finish)
+      case List("scale") => runProfile(scale).flatMap(finish)
+      case _             =>
+        IO.println(
+          "Choose exactly one explicit profile: normal, mixed or scale"
+        ).as(ExitCode.Error)
 
   private def normal: Profile =
     Profile(
@@ -479,12 +491,14 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       expectedDurable.toInt,
       result.receiptCheck.unexpectedDuplicateOutcomes,
       result.receiptCheck.mismatchedEventIds.size,
-      result.consumerHealthy && result.workerHealthy
+      result.consumerHealthy && result.workerHealthy &&
+        result.lifecycleWorkerHealthy && result.retentionWorkerHealthy
     )
     val passed = passes(facts) &&
       result.finalProjection.missingVehicleIds.isEmpty &&
       result.finalProjection.invalidVehicleIds.isEmpty &&
-      result.projection.latencyNanos.size == accepted
+      result.projection.latencyNanos.size == accepted &&
+      result.mixedLifecycleRetentionCheck.forall(_.passed)
     IO.println(render(result, passed))
       .as(
         if passed then ExitCode.Success else ExitCode.Error
@@ -502,7 +516,10 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       facts.matchedReceipts == facts.expectedReceipts &&
       facts.duplicateOutcomes == 0L && facts.receiptMismatches == 0 && facts.healthy
 
-  private def runProfile(profile: Profile): IO[Result] =
+  private def runProfile(
+      profile: Profile,
+      mixedLifecycleRetention: Boolean = false
+  ): IO[Result] =
     IntegrationServices.postgres
       .use { postgres =>
         IntegrationServices.kafka.use { kafka =>
@@ -525,6 +542,13 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                       Slf4jLogger.getLoggerFromName[IO](
                         "toolycity-realtime-performance"
                       )
+                    val lifecycleAndRetentionWorkers =
+                      profileWorkers(
+                        database,
+                        logger,
+                        metrics,
+                        mixedLifecycleRetention
+                      )
                     for
                       _ <- database.catalog.registerProviderMetadata(
                         RealtimePublisherFixtures.metadata
@@ -546,269 +570,31 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                       gcBefore <- gcCollectionMillis
                       heapPeak <- Ref.of[IO, Long](heapUsedBytes)
                       lagSamples <- Ref.of[IO, Vector[Long]](Vector.empty)
-                      result <- RealtimeEventConsumer
-                        .resource(bootstrap, database, logger, Some(metrics))
-                        .use { consumer =>
-                          RealtimeProjectionWorker
-                            .resource(database, redis, logger, Some(metrics))
-                            .use { worker =>
-                              RealtimeEventPublisher
-                                .resource(
-                                  bootstrap,
-                                  RealtimeSnapshotAdmission.fromCatalog(
-                                    database.catalog
-                                  ),
-                                  RealtimeKafkaStorageAdmission
-                                    .fromStorageController(
-                                      database.storageAdmission
-                                    ),
-                                  Some(metrics)
-                                )
-                                .use { publisher =>
-                                  Resource
-                                    .make(
-                                      startSampler(
-                                        metrics,
-                                        lagSamples,
-                                        heapPeak
-                                      )
-                                    )(_._1.cancel)
-                                    .use { sampler =>
-                                      for
-                                        _ <- awaitProjectionHealthy(
-                                          worker,
-                                          profile.timeout
-                                        )
-                                        _ <- IO.println(
-                                          profile.name + ": starting warmup offered=" +
-                                            profile.warmupEvents
-                                        )
-                                        warmupStart <- IO.monotonic
-                                        warmupPhase <- publishPhase(
-                                          publisher,
-                                          profile,
-                                          firstIndex = 0,
-                                          count = profile.warmupEvents,
-                                          tracking = None,
-                                          phaseFinished = None
-                                        )
-                                        warmup = warmupPhase.attempts
-                                        warmupAccepted = warmup.count(
-                                          _.eventId.nonEmpty
-                                        )
-                                        warmupFailed = warmup.count(
-                                          _.failure.nonEmpty
-                                        )
-                                        warmupFailureKinds = warmup
-                                          .flatMap(_.failure)
-                                          .groupMapReduce(identity)(_ => 1)(
-                                            _ + _
-                                          )
-                                          .toVector
-                                          .sortBy(_._1)
-                                          .map { case (kind, count) =>
-                                            s"$kind=$count"
-                                          }
-                                          .mkString(",")
-                                        _ <- IO.println(
-                                          profile.name + ": warmup finished accepted=" +
-                                            warmupAccepted +
-                                            " failures=" +
-                                            warmupFailed +
-                                            " failure_kinds=" + warmupFailureKinds +
-                                            " schedule_seconds=" +
-                                            (warmupPhase.generatorFinishedAt - warmupPhase.startedAt).toNanos / 1e9 +
-                                            " completion_seconds=" +
-                                            (warmupPhase.completedAt - warmupPhase.startedAt).toNanos / 1e9
-                                        )
-                                        warmupDurable <- database.transaction {
-                                          connection =>
-                                            (
-                                              scalar(
-                                                connection,
-                                                "SELECT count(*) FROM toolycity.realtime_vehicle_observations " +
-                                                  "WHERE provider_id = 'publisher-fixture'"
-                                              ),
-                                              scalar(
-                                                connection,
-                                                "SELECT count(*) FROM toolycity.realtime_event_receipt " +
-                                                  "WHERE provider_id = 'publisher-fixture'"
-                                              )
-                                            )
-                                        }
-                                        warmupMetrics <- metrics.renderedMetrics
-                                        consumerReady <- consumer.healthy
-                                        _ <- IO.println(
-                                          profile.name + ": warmup checkpoint durable=" +
-                                            warmupDurable._1 +
-                                            " receipts=" + warmupDurable._2 +
-                                            " consumer_healthy=" + consumerReady +
-                                            " metrics=" +
-                                            warmupMetrics.linesIterator
-                                              .filter(line =>
-                                                line.startsWith(
-                                                  "toolycity_realtime_events_total"
-                                                ) || line.startsWith(
-                                                  "toolycity_kafka_consumer_lag_records "
-                                                )
-                                              )
-                                              .mkString(" | ")
-                                        )
-                                        _ <- awaitMetricCount(
-                                          metrics,
-                                          "vehicle",
-                                          "consumed",
-                                          warmupAccepted.toLong,
-                                          profile.timeout
-                                        )
-                                        _ <- awaitProjectionDrain(
-                                          database,
-                                          profile.timeout
-                                        )
-                                        warmupEnd <- IO.monotonic
-                                        drainedMetrics <-
-                                          metrics.renderedMetrics
-                                        _ <- IO.println(
-                                          profile.name + ": warmup drained seconds=" +
-                                            (warmupEnd - warmupStart).toNanos / 1e9 +
-                                            " stage_histograms=" +
-                                            stageHistogramSummaries(
-                                              drainedMetrics
-                                            ).mkString(" | ")
-                                        )
-                                        _ <- IO.println(
-                                          profile.name + ": starting measured offered=" +
-                                            profile.measuredEvents
-                                        )
-                                        measuredResult <- runMeasuredPhase(
-                                          publisher,
-                                          redis,
-                                          profile,
-                                          worker.ownerGeneration
-                                        )
-                                        measuredPhase = measuredResult._1
-                                        measured = measuredPhase.attempts
-                                        measuredAccepted = measured.count(
-                                          _.eventId.nonEmpty
-                                        )
-                                        projection = measuredResult._2
-                                        _ <- awaitMetricCount(
-                                          metrics,
-                                          "vehicle",
-                                          "consumed",
-                                          (
-                                            warmupAccepted + measuredAccepted
-                                          ).toLong,
-                                          profile.timeout
-                                        )
-                                        _ <- IO.println(
-                                          profile.name + ": all broker offsets committed"
-                                        )
-                                        _ <- awaitProjectionDrain(
-                                          database,
-                                          profile.timeout
-                                        )
-                                        _ <- IO.println(
-                                          profile.name + ": projection backlog drained"
-                                        )
-                                        _ <- IO.println(
-                                          profile.name + ": validating final Redis projections"
-                                        )
-                                        finalProjection <-
-                                          checkFinalProjections(
-                                            redis,
-                                            profile,
-                                            measured,
-                                            worker.ownerGeneration
-                                          )
-                                        offsetCheck <- authoritativeOffsetCheck(
-                                          bootstrap
-                                        )
-                                        receiptCheck <- validateReceipts(
-                                          database,
-                                          warmup ++ measured
-                                        )
-                                        rendered <- metrics.renderedMetrics
-                                        counts <- database.transaction {
-                                          connection =>
-                                            val observations = scalar(
-                                              connection,
-                                              "SELECT count(*) FROM toolycity.realtime_vehicle_observations " +
-                                                "WHERE provider_id = 'publisher-fixture'"
-                                            )
-                                            val receipts = scalar(
-                                              connection,
-                                              "SELECT count(*) FROM toolycity.realtime_event_receipt " +
-                                                "WHERE provider_id = 'publisher-fixture'"
-                                            )
-                                            val identities = scalar(
-                                              connection,
-                                              "SELECT count(*) FROM toolycity.realtime_measurement_identity " +
-                                                "WHERE provider_id = 'publisher-fixture'"
-                                            )
-                                            (observations, receipts, identities)
-                                        }
-                                        consumerHealthy <- consumer.healthy
-                                        workerHealthy <- worker.healthy
-                                        samples <- sampler._2.get
-                                        databaseAfter <- databaseBytes(database)
-                                        postgresAfter <- allocatedBytes(
-                                          postgres.container,
-                                          "/var/lib/postgresql"
-                                        )
-                                        kafkaAfter <- kafkaAllocatedBytes(kafka)
-                                        redisStats <- redisContainerStats(
-                                          redisContainer,
-                                          cacheConfig.password.value
-                                        )
-                                        availableAfter <- hostAvailableBytes
-                                        gcAfter <- gcCollectionMillis
-                                        peak <- heapPeak.get
-                                        dockerEnvironment <- dockerEnvironment(
-                                          Vector(
-                                            "postgres" -> postgres.container,
-                                            "kafka" -> kafka,
-                                            "redis" -> redisContainer
-                                          )
-                                        )
-                                      yield Result(
-                                        profile,
-                                        warmup.count(_.eventId.nonEmpty),
-                                        warmup.count(_.failure.nonEmpty),
-                                        warmupEnd - warmupStart,
-                                        measuredPhase.generatorFinishedAt - measuredPhase.startedAt,
-                                        measuredPhase,
-                                        measured,
-                                        counts,
-                                        projection,
-                                        finalProjection,
-                                        offsetCheck,
-                                        receiptCheck,
-                                        consumerHealthy,
-                                        workerHealthy,
-                                        samples,
-                                        databaseBefore,
-                                        databaseAfter,
-                                        postgresBefore,
-                                        postgresAfter,
-                                        kafkaBefore,
-                                        kafkaAfter,
-                                        redisStats._1,
-                                        redisStats._2,
-                                        availableBefore,
-                                        availableAfter,
-                                        gcBefore,
-                                        gcAfter,
-                                        peak,
-                                        dockerEnvironment._1,
-                                        dockerEnvironment._2,
-                                        dockerEnvironment._3,
-                                        rendered
-                                      )
-                                    }
-                                }
-                            }
-                        }
+                      result <- lifecycleAndRetentionWorkers.use {
+                        case (lifecycleWorker, retentionWorker) =>
+                          runProfileServices(
+                            profile,
+                            postgres,
+                            kafka,
+                            redisContainer,
+                            cacheConfig,
+                            database,
+                            redis,
+                            bootstrap,
+                            logger,
+                            metrics,
+                            availableBefore,
+                            databaseBefore,
+                            postgresBefore,
+                            kafkaBefore,
+                            gcBefore,
+                            heapPeak,
+                            lagSamples,
+                            lifecycleWorker,
+                            retentionWorker,
+                            mixedLifecycleRetention
+                          )
+                      }
                     yield result
                   }
                 }
@@ -825,11 +611,383 @@ object RealtimePipelinePerformanceProfile extends IOApp:
         )
       )
 
+  private def runProfileServices(
+      profile: Profile,
+      postgres: IntegrationServices.Postgres,
+      kafka: KafkaContainer,
+      redisContainer: IntegrationServices.RedisContainer,
+      cacheConfig: CacheConfig,
+      database: Database,
+      redis: dev.profunktor.redis4cats.RedisCommands[IO, String, String],
+      bootstrap: String,
+      logger: org.typelevel.log4cats.Logger[IO],
+      metrics: RuntimeMetrics,
+      availableBefore: Long,
+      databaseBefore: Long,
+      postgresBefore: Long,
+      kafkaBefore: Long,
+      gcBefore: Long,
+      heapPeak: Ref[IO, Long],
+      lagSamples: Ref[IO, Vector[Long]],
+      lifecycleWorker: TripLifecycleWorker,
+      retentionWorker: RetentionWorker,
+      mixedLifecycleRetention: Boolean
+  ): IO[Result] =
+    RealtimeEventConsumer
+      .resource(
+        bootstrap,
+        database,
+        logger,
+        Some(metrics)
+      )
+      .use { consumer =>
+        RealtimeProjectionWorker
+          .resource(
+            database,
+            redis,
+            logger,
+            Some(metrics)
+          )
+          .use { worker =>
+            RealtimeEventPublisher
+              .resource(
+                bootstrap,
+                RealtimeSnapshotAdmission.fromCatalog(
+                  database.catalog
+                ),
+                RealtimeKafkaStorageAdmission
+                  .fromStorageController(
+                    database.storageAdmission
+                  ),
+                Some(metrics)
+              )
+              .use { publisher =>
+                Resource
+                  .make(
+                    startSampler(
+                      metrics,
+                      lagSamples,
+                      heapPeak
+                    )
+                  )(_._1.cancel)
+                  .use { sampler =>
+                    for
+                      _ <- awaitProjectionHealthy(
+                        worker,
+                        profile.timeout
+                      )
+                      _ <- lifecycleWorker.awaitFirstCycle
+                        .timeout(profile.timeout)
+                      _ <- retentionWorker.awaitFirstCycle
+                        .timeout(profile.timeout)
+                      _ <- IO.println(
+                        profile.name + ": starting warmup offered=" +
+                          profile.warmupEvents
+                      )
+                      warmupStart <- IO.monotonic
+                      warmupPhase <- publishPhase(
+                        publisher,
+                        profile,
+                        firstIndex = 0,
+                        count = profile.warmupEvents,
+                        tracking = None,
+                        phaseFinished = None
+                      )
+                      warmup = warmupPhase.attempts
+                      warmupAccepted = warmup.count(
+                        _.eventId.nonEmpty
+                      )
+                      warmupFailed = warmup.count(
+                        _.failure.nonEmpty
+                      )
+                      warmupFailureKinds = warmup
+                        .flatMap(_.failure)
+                        .groupMapReduce(identity)(_ => 1)(
+                          _ + _
+                        )
+                        .toVector
+                        .sortBy(_._1)
+                        .map { case (kind, count) =>
+                          s"$kind=$count"
+                        }
+                        .mkString(",")
+                      _ <- IO.println(
+                        profile.name + ": warmup finished accepted=" +
+                          warmupAccepted +
+                          " failures=" +
+                          warmupFailed +
+                          " failure_kinds=" + warmupFailureKinds +
+                          " schedule_seconds=" +
+                          (warmupPhase.generatorFinishedAt - warmupPhase.startedAt).toNanos / 1e9 +
+                          " completion_seconds=" +
+                          (warmupPhase.completedAt - warmupPhase.startedAt).toNanos / 1e9
+                      )
+                      warmupDurable <- database
+                        .transaction { connection =>
+                          (
+                            scalar(
+                              connection,
+                              "SELECT count(*) FROM toolycity.realtime_vehicle_observations " +
+                                "WHERE provider_id = 'publisher-fixture'"
+                            ),
+                            scalar(
+                              connection,
+                              "SELECT count(*) FROM toolycity.realtime_event_receipt " +
+                                "WHERE provider_id = 'publisher-fixture'"
+                            )
+                          )
+                        }
+                      warmupMetrics <-
+                        metrics.renderedMetrics
+                      consumerReady <- consumer.healthy
+                      _ <- IO.println(
+                        profile.name + ": warmup checkpoint durable=" +
+                          warmupDurable._1 +
+                          " receipts=" + warmupDurable._2 +
+                          " consumer_healthy=" + consumerReady +
+                          " metrics=" +
+                          warmupMetrics.linesIterator
+                            .filter(line =>
+                              line.startsWith(
+                                "toolycity_realtime_events_total"
+                              ) || line.startsWith(
+                                "toolycity_kafka_consumer_lag_records "
+                              )
+                            )
+                            .mkString(" | ")
+                      )
+                      _ <- awaitMetricCount(
+                        metrics,
+                        "vehicle",
+                        "consumed",
+                        warmupAccepted.toLong,
+                        profile.timeout
+                      )
+                      _ <- awaitProjectionDrain(
+                        database,
+                        profile.timeout
+                      )
+                      warmupEnd <- IO.monotonic
+                      drainedMetrics <-
+                        metrics.renderedMetrics
+                      _ <- IO.println(
+                        profile.name + ": warmup drained seconds=" +
+                          (warmupEnd - warmupStart).toNanos / 1e9 +
+                          " stage_histograms=" +
+                          stageHistogramSummaries(
+                            drainedMetrics
+                          ).mkString(" | ")
+                      )
+                      _ <- IO.println(
+                        profile.name + ": starting measured offered=" +
+                          profile.measuredEvents
+                      )
+                      measuredRun <-
+                        measuredPhaseWithMixedWorkload(
+                          publisher,
+                          redis,
+                          database,
+                          profile,
+                          worker.ownerGeneration,
+                          mixedLifecycleRetention
+                        )
+                      measuredResult = measuredRun._1
+                      mixedFixture = measuredRun._2
+                      measuredPhase = measuredResult._1
+                      measured = measuredPhase.attempts
+                      measuredAccepted = measured.count(
+                        _.eventId.nonEmpty
+                      )
+                      projection = measuredResult._2
+                      _ <- awaitMetricCount(
+                        metrics,
+                        "vehicle",
+                        "consumed",
+                        (
+                          warmupAccepted + measuredAccepted
+                        ).toLong,
+                        profile.timeout
+                      )
+                      _ <- IO.println(
+                        profile.name + ": all broker offsets committed"
+                      )
+                      _ <- awaitProjectionDrain(
+                        database,
+                        profile.timeout
+                      )
+                      _ <- IO.println(
+                        profile.name + ": projection backlog drained"
+                      )
+                      mixedLifecycleRetentionCheck <-
+                        verifyMixedWorkload(
+                          database,
+                          mixedFixture,
+                          profile.timeout
+                        )
+                      _ <- IO.println(
+                        profile.name + ": validating final Redis projections"
+                      )
+                      finalProjection <-
+                        checkFinalProjections(
+                          redis,
+                          profile,
+                          measured,
+                          worker.ownerGeneration
+                        )
+                      offsetCheck <-
+                        authoritativeOffsetCheck(
+                          bootstrap
+                        )
+                      receiptCheck <- validateReceipts(
+                        database,
+                        warmup ++ measured
+                      )
+                      rendered <- metrics.renderedMetrics
+                      counts <- database.transaction { connection =>
+                        val observations = scalar(
+                          connection,
+                          "SELECT count(*) FROM toolycity.realtime_vehicle_observations " +
+                            "WHERE provider_id = 'publisher-fixture'"
+                        )
+                        val receipts = scalar(
+                          connection,
+                          "SELECT count(*) FROM toolycity.realtime_event_receipt " +
+                            "WHERE provider_id = 'publisher-fixture'"
+                        )
+                        val identities = scalar(
+                          connection,
+                          "SELECT count(*) FROM toolycity.realtime_measurement_identity " +
+                            "WHERE provider_id = 'publisher-fixture'"
+                        )
+                        (
+                          observations,
+                          receipts,
+                          identities
+                        )
+                      }
+                      consumerHealthy <- consumer.healthy
+                      workerHealthy <- worker.healthy
+                      lifecycleWorkerHealthy <-
+                        lifecycleWorker.healthy
+                      retentionWorkerHealthy <-
+                        retentionWorker.healthy
+                      samples <- sampler._2.get
+                      databaseAfter <- databaseBytes(
+                        database
+                      )
+                      postgresAfter <- allocatedBytes(
+                        postgres.container,
+                        "/var/lib/postgresql"
+                      )
+                      kafkaAfter <- kafkaAllocatedBytes(
+                        kafka
+                      )
+                      redisStats <- redisContainerStats(
+                        redisContainer,
+                        cacheConfig.password.value
+                      )
+                      availableAfter <- hostAvailableBytes
+                      gcAfter <- gcCollectionMillis
+                      peak <- heapPeak.get
+                      dockerEnvironment <-
+                        dockerEnvironment(
+                          Vector(
+                            "postgres" -> postgres.container,
+                            "kafka" -> kafka,
+                            "redis" -> redisContainer
+                          )
+                        )
+                    yield Result(
+                      profile,
+                      warmup.count(_.eventId.nonEmpty),
+                      warmup.count(_.failure.nonEmpty),
+                      warmupEnd - warmupStart,
+                      measuredPhase.generatorFinishedAt - measuredPhase.startedAt,
+                      measuredPhase,
+                      measured,
+                      counts,
+                      projection,
+                      finalProjection,
+                      offsetCheck,
+                      receiptCheck,
+                      consumerHealthy,
+                      workerHealthy,
+                      lifecycleWorkerHealthy,
+                      retentionWorkerHealthy,
+                      samples,
+                      databaseBefore,
+                      databaseAfter,
+                      postgresBefore,
+                      postgresAfter,
+                      kafkaBefore,
+                      kafkaAfter,
+                      redisStats._1,
+                      redisStats._2,
+                      availableBefore,
+                      availableAfter,
+                      gcBefore,
+                      gcAfter,
+                      peak,
+                      dockerEnvironment._1,
+                      dockerEnvironment._2,
+                      dockerEnvironment._3,
+                      rendered,
+                      mixedLifecycleRetentionCheck
+                    )
+                  }
+              }
+          }
+      }
+
+  private def profileWorkers(
+      database: Database,
+      logger: org.typelevel.log4cats.Logger[IO],
+      metrics: RuntimeMetrics,
+      mixedLifecycleRetention: Boolean
+  ): Resource[IO, (TripLifecycleWorker, RetentionWorker)] =
+    if mixedLifecycleRetention then
+      val retentionSettings =
+        RetentionWorkerSettings
+          .from(
+            1.second,
+            100.millis,
+            20.seconds,
+            1.second,
+            RetentionPolicy(batchRows = 4)
+          )
+          .fold(throw _, identity)
+      for
+        lifecycle <- TripLifecycleWorker.resourceWithSettings(
+          database,
+          logger,
+          1.second,
+          4,
+          Some(metrics)
+        )
+        retention <- RetentionWorker.resourceWithSettings(
+          database,
+          logger,
+          retentionSettings,
+          Some(metrics)
+        )
+      yield lifecycle -> retention
+    else
+      for
+        lifecycle <- TripLifecycleWorker.resource(
+          database,
+          logger,
+          Some(metrics)
+        )
+        retention <- RetentionWorker.resource(database, logger, Some(metrics))
+      yield lifecycle -> retention
+
   private def runMeasuredPhase(
       publisher: RealtimeEventPublisher,
       redis: dev.profunktor.redis4cats.RedisCommands[IO, String, String],
       profile: Profile,
-      ownerGeneration: Long
+      ownerGeneration: Long,
+      firstOfferQueued: Option[Deferred[IO, Unit]] = None,
+      trafficEnded: Option[Deferred[IO, Unit]] = None
   ): IO[(PhaseResult, ProjectionResult)] =
     for
       tracking <- Ref.of[IO, ProjectionIndex](ProjectionIndex())
@@ -850,12 +1008,89 @@ object RealtimePipelinePerformanceProfile extends IOApp:
             firstIndex = profile.warmupEvents,
             count = profile.measuredEvents,
             tracking = Some(tracking),
-            phaseFinished = Some(phaseFinished)
+            phaseFinished = Some(phaseFinished),
+            firstOfferQueued = firstOfferQueued,
+            trafficEnded = trafficEnded
           )
           projection <- observerFiber.joinWithNever
         yield phase -> projection
       }
     yield result
+
+  private def measuredPhaseWithMixedWorkload(
+      publisher: RealtimeEventPublisher,
+      redis: dev.profunktor.redis4cats.RedisCommands[IO, String, String],
+      database: Database,
+      profile: Profile,
+      ownerGeneration: Long,
+      includeMixedLifecycleRetention: Boolean
+  ): IO[
+    (
+        (PhaseResult, ProjectionResult),
+        Option[MixedLifecycleRetentionWorkload.Fixture]
+    )
+  ] =
+    if !includeMixedLifecycleRetention then
+      runMeasuredPhase(publisher, redis, profile, ownerGeneration)
+        .map(_ -> None)
+    else
+      MixedLifecycleRetentionWorkload.prepare(database).flatMap { prepared =>
+        (Deferred[IO, Unit], Deferred[IO, Unit]).tupled.flatMap {
+          (firstOfferQueued, trafficEnded) =>
+            Resource
+              .make(
+                runMeasuredPhase(
+                  publisher,
+                  redis,
+                  profile,
+                  ownerGeneration,
+                  Some(firstOfferQueued),
+                  Some(trafficEnded)
+                ).start
+              ) { fiber =>
+                trafficEnded.complete(()).void *> fiber.cancel
+              }
+              .use { fiber =>
+                firstOfferQueued.get *>
+                  MixedLifecycleRetentionWorkload
+                    .activateAndAwaitConcurrentProgress(
+                      database,
+                      prepared,
+                      trafficEnded
+                    )
+                    .flatMap { fixture =>
+                      fiber.joinWithNever.map { case (phase, projection) =>
+                        val overlapsPublisher =
+                          mixedProgressGatePassed(
+                            Some(fixture.progressObservedAt),
+                            phase.attempts,
+                            fixture.regionDueDetailsDeletedDuringTraffic,
+                            fixture.regionDueLifecyclesFinalizedDuringTraffic,
+                            fixture.regionUnmatchedDeletedDuringTraffic,
+                            fixture.regionUnmatchedObservationCountsAtStart,
+                            MixedLifecycleRetentionWorkload.RegionCount
+                          )
+                        (phase, projection) -> Some(
+                          fixture.copy(
+                            progressOverlappedPublisher = overlapsPublisher
+                          )
+                        )
+                      }
+                    }
+              }
+        }
+      }
+
+  private def verifyMixedWorkload(
+      database: Database,
+      fixture: Option[MixedLifecycleRetentionWorkload.Fixture],
+      timeout: FiniteDuration
+  ): IO[Option[MixedLifecycleRetentionRun]] =
+    fixture.traverse(value =>
+      MixedLifecycleRetentionWorkload
+        .awaitAndVerify(database, value, timeout)
+        .map(MixedLifecycleRetentionRun(value, _))
+    )
 
   private[realtime] def withObserver[A, B](
       observer: IO[A]
@@ -868,70 +1103,120 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       firstIndex: Int,
       count: Int,
       tracking: Option[Ref[IO, ProjectionIndex]],
-      phaseFinished: Option[Deferred[IO, Unit]]
+      phaseFinished: Option[Deferred[IO, Unit]],
+      firstOfferQueued: Option[Deferred[IO, Unit]] = None,
+      trafficEnded: Option[Deferred[IO, Unit]] = None
   ): IO[PhaseResult] =
-    Supervisor[IO](await = false).use { supervisor =>
-      for
-        queue <- Queue.bounded[IO, Option[Offer]](OfferQueueCapacity)
-        attempts <- Ref.of[IO, Map[Int, Attempt]](Map.empty)
-        completedCount <- Ref.of[IO, Int](0)
-        allCompleted <- Deferred[IO, Unit]
-        inFlight <- Ref.of[IO, Int](0)
-        peakInFlight <- Ref.of[IO, Int](0)
-        queueDepth <- Ref.of[IO, Int](0)
-        queueGate <- Semaphore[IO](1L)
-        peakQueue <- Ref.of[IO, Int](0)
-        state = PhaseState(
-          queue,
-          attempts,
-          completedCount,
-          allCompleted,
-          inFlight,
-          peakInFlight,
-          queueDepth,
-          queueGate,
-          peakQueue,
-          tracking,
-          count
-        )
-        readyWorkers <- Ref.of[IO, Int](0)
-        allWorkersReady <- Deferred[IO, Unit]
-        previousReceivedAt <- Ref.of[IO, Option[Instant]](None)
-        _ <- Stream
-          .range(0, PublisherWorkers)
-          .covary[IO]
-          .evalMap(_ =>
-            supervisor.supervise(
-              runOfferWorker(publisher, state, readyWorkers, allWorkersReady)
-            )
+    Supervisor[IO](await = false)
+      .use { supervisor =>
+        for
+          queue <- Queue.bounded[IO, Option[Offer]](OfferQueueCapacity)
+          attempts <- Ref.of[IO, Map[Int, Attempt]](Map.empty)
+          completedCount <- Ref.of[IO, Int](0)
+          allCompleted <- Deferred[IO, Unit]
+          inFlight <- Ref.of[IO, Int](0)
+          peakInFlight <- Ref.of[IO, Int](0)
+          queueDepth <- Ref.of[IO, Int](0)
+          queueGate <- Semaphore[IO](1L)
+          peakQueue <- Ref.of[IO, Int](0)
+          state = PhaseState(
+            queue,
+            attempts,
+            completedCount,
+            allCompleted,
+            inFlight,
+            peakInFlight,
+            queueDepth,
+            queueGate,
+            peakQueue,
+            tracking,
+            count
           )
-          .compile
-          .drain
-        _ <- allWorkersReady.get
-        startedAt <- IO.monotonic
-        generatorFinished <- (runOfferGenerator(
-          state,
-          profile,
-          firstIndex,
-          count,
+          readyWorkers <- Ref.of[IO, Int](0)
+          allWorkersReady <- Deferred[IO, Unit]
+          previousReceivedAt <- Ref.of[IO, Option[Instant]](None)
+          _ <- Stream
+            .range(0, PublisherWorkers)
+            .covary[IO]
+            .evalMap(_ =>
+              supervisor.supervise(
+                runOfferWorker(publisher, state, readyWorkers, allWorkersReady)
+              )
+            )
+            .compile
+            .drain
+          _ <- allWorkersReady.get
+          startedAt <- IO.monotonic
+          generatorFinished <- (runOfferGenerator(
+            state,
+            profile,
+            firstIndex,
+            count,
+            startedAt,
+            previousReceivedAt,
+            firstOfferQueued
+          ) *> IO.monotonic).timeout(profile.timeout)
+          _ <- allCompleted.get.timeout(profile.timeout)
+          _ <- trafficEnded.traverse_(_.complete(()).void)
+          completedAt <- IO.monotonic
+          _ <- phaseFinished.traverse_(_.complete(()).void)
+          _ <- List.fill(PublisherWorkers)(None).traverse_(queue.offer)
+          completed <- attempts.get.map(_.values.toVector.sortBy(_.index))
+          queuePeak <- peakQueue.get
+          flightPeak <- peakInFlight.get
+        yield PhaseResult(
+          completed,
           startedAt,
-          previousReceivedAt
-        ) *> IO.monotonic).timeout(profile.timeout)
-        _ <- allCompleted.get.timeout(profile.timeout)
-        completedAt <- IO.monotonic
-        _ <- phaseFinished.traverse_(_.complete(()).void)
-        _ <- List.fill(PublisherWorkers)(None).traverse_(queue.offer)
-        completed <- attempts.get.map(_.values.toVector.sortBy(_.index))
-        queuePeak <- peakQueue.get
-        flightPeak <- peakInFlight.get
-      yield PhaseResult(
-        completed,
-        startedAt,
-        generatorFinished,
-        completedAt,
-        queuePeak,
-        flightPeak
-      )
+          generatorFinished,
+          completedAt,
+          queuePeak,
+          flightPeak
+        )
+      }
+      .guarantee(trafficEnded.traverse_(_.complete(()).void))
+
+  private[realtime] def mixedProgressOverlappedPublisher(
+      observedAt: FiniteDuration,
+      attempts: Vector[Attempt]
+  ): Boolean =
+    attempts.exists { attempt =>
+      attempt.startedAt.exists(_ <= observedAt) &&
+      attempt.brokerAckAt.exists(observedAt <= _)
+    }
+
+  private[realtime] def mixedProgressGatePassed(
+      observedAt: Option[FiniteDuration],
+      attempts: Vector[Attempt],
+      regionDetailDeletes: Vector[Int],
+      regionFinalizations: Vector[Int],
+      regionUnmatchedDeletes: Vector[Int],
+      regionUnmatchedAtWindowStart: Vector[Int],
+      expectedRegions: Int
+  ): Boolean =
+    expectedRegions > 0 && regionDetailDeletes.size == expectedRegions &&
+      regionDetailDeletes.forall(_ > 0) &&
+      regionFinalizations.size == expectedRegions &&
+      regionFinalizations.forall(_ > 0) &&
+      regionUnmatchedAtWindowStart.size == expectedRegions &&
+      regionUnmatchedAtWindowStart.forall(_ > 0) &&
+      regionUnmatchedDeletes.size == expectedRegions &&
+      regionUnmatchedDeletes.zip(regionUnmatchedAtWindowStart).forall {
+        case (deleted, starting) => deleted == starting
+      } &&
+      observedAt.exists(mixedProgressOverlappedPublisher(_, attempts))
+
+  private[realtime] def awaitBeforeTrafficEnds[A](
+      work: IO[A],
+      trafficEnded: Deferred[IO, Unit]
+  ): IO[A] =
+    IO.race(work, trafficEnded.get).flatMap {
+      case Left(value) => IO.pure(value)
+      case Right(_)    =>
+        IO.raiseError(
+          new IllegalStateException(
+            "measured traffic ended before lifecycle/retention progress was observed"
+          )
+        )
     }
 
   private def completeAttempt(state: PhaseState, attempt: Attempt): IO[Unit] =
@@ -1033,7 +1318,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       firstIndex: Int,
       count: Int,
       startedAt: FiniteDuration,
-      previousReceivedAt: Ref[IO, Option[Instant]]
+      previousReceivedAt: Ref[IO, Option[Instant]],
+      firstOfferQueued: Option[Deferred[IO, Unit]]
   ): IO[Unit] =
     def loop(localIndex: Int): IO[Unit] =
       if localIndex >= count then IO.unit
@@ -1108,6 +1394,9 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                                     )
                                   )
                                   _ <- admittedAt.complete(actualAdmission).void
+                                  _ <- firstOfferQueued.traverse_(
+                                    _.complete(()).void
+                                  )
                                   depth <- state.queueDepth.updateAndGet(_ + 1)
                                   _ <- state.peakQueue.update(
                                     math.max(_, depth)
@@ -2128,7 +2417,22 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       sourceAge,
       s"consumer_lag_records_start=${samples.headOption.getOrElse(-1L)} peak=${samples.maxOption.getOrElse(-1L)} sampled_end=${samples.lastOption.getOrElse(-1L)} sampled_end_is_advisory=true samples=${samples.size}",
       s"authoritative_kafka_offsets assigned_partitions=${result.offsetCheck.assignedPartitions} checked_partitions=${result.offsetCheck.checkedPartitions} direct_end_lag=${result.offsetCheck.endLag} commit_mismatches=${result.offsetCheck.commitMismatches.size}",
-      s"receipt_ack_correlation matched=${result.receiptCheck.matchedAcknowledgements} unexpected_duplicate_or_conflict=${result.receiptCheck.unexpectedDuplicateOutcomes} mismatch_or_unexpected_event_ids=${result.receiptCheck.mismatchedEventIds.size} consumer_healthy=${result.consumerHealthy} projection_worker_healthy=${result.workerHealthy}",
+      s"receipt_ack_correlation matched=${result.receiptCheck.matchedAcknowledgements} unexpected_duplicate_or_conflict=${result.receiptCheck.unexpectedDuplicateOutcomes} mismatch_or_unexpected_event_ids=${result.receiptCheck.mismatchedEventIds.size} consumer_healthy=${result.consumerHealthy} projection_worker_healthy=${result.workerHealthy} lifecycle_worker_healthy=${result.lifecycleWorkerHealthy} retention_worker_healthy=${result.retentionWorkerHealthy}",
+      result.mixedLifecycleRetentionCheck.fold(
+        "mixed_lifecycle_retention=not_run"
+      ) { mixed =>
+        s"mixed_lifecycle_retention passed=${mixed.passed} due_finalized=${mixed.check.dueSummaryCount}/${mixed.fixture.dueLifecycleCount} due_lifecycle_remaining=${mixed.check.dueLifecycleRemaining} region_lifecycle_start=${mixed.fixture.regionDueLifecycleCountsAtStart.mkString(",")} region_lifecycle_remaining=${mixed.check.regionDueLifecycleRemaining.mkString(",")} due_detail_rows_deleted=${mixed.fixture.dueDetailRows - mixed.check.dueDetailRowsRemaining}/${mixed.fixture.dueDetailRows} due_detail_rows_remaining=${mixed.check.dueDetailRowsRemaining} region_detail_start=${mixed.fixture.regionDueDetailRowsAtStart.mkString(",")} region_detail_remaining=${mixed.check.regionDueDetailsRemaining.mkString(",")} due_detail_deleted_during_traffic=${mixed.check.dueDetailsDeletedDuringTraffic} region_details_deleted_during_traffic=${mixed.fixture.regionDueDetailsDeletedDuringTraffic.mkString(",")} unmatched_deleted_during_traffic=${mixed.check.unmatchedDeletedDuringTraffic}/${mixed.fixture.unmatchedObservationCount} region_unmatched_start=${mixed.fixture.regionUnmatchedObservationCountsAtStart.mkString(",")} region_unmatched_deleted_during_traffic=${mixed.fixture.regionUnmatchedDeletedDuringTraffic.mkString(",")} region_unmatched_remaining=${mixed.check.regionUnmatchedObservationsRemaining.mkString(",")} finalized_during_traffic=${mixed.check.dueLifecyclesFinalizedDuringTraffic} region_finalized_start=${mixed.fixture.regionDueFinalizedCountsAtStart.mkString(",")} region_finalized_during_traffic=${mixed.fixture.regionDueLifecyclesFinalizedDuringTraffic.mkString(",")} region_finalized_summaries_final=${mixed.check.regionDueSummaryCounts.mkString(",")} window_started_ms=${result.measuredPhase.startedAt.toMillis} window_ended_ms=${result.measuredPhase.completedAt.toMillis} progress_observed_ms_after_start=${(mixed.fixture.progressObservedAt - result.measuredPhase.startedAt).toMillis} progress_observed_ms_before_end=${(result.measuredPhase.completedAt - mixed.fixture.progressObservedAt).toMillis} progress_overlapped_publisher=${mixed.fixture.progressOverlappedPublisher} retention_worker_poll_ms=1000 retention_worker_batch_rows=4 lifecycle_worker_poll_ms=1000 lifecycle_worker_batch_rows=4 retention_rows_remaining=${mixed.check.retentionLifecycleRemaining} retention_summaries_remaining=${mixed.check.retentionSummaryRemaining} protected_current=${mixed.check.protectedCurrentTripDetails}/${mixed.check.protectedCurrentLifecycleCount} protected_grace=${mixed.check.protectedGraceCount} active_schedule_versions=${mixed.check.activeScheduleVersionCount} protected_overnight=${mixed.check.protectedOvernightCount} replay_fence=${mixed.check.protectedReplayCount} replay_summary=${mixed.check.protectedReplaySummaryCount}"
+          .prependedAll(
+            "retention_candidate_explain_analyze_buffers=" +
+              mixed.fixture.retentionCandidatePlan.mkString(" | ") +
+              "\n"
+          )
+      },
+      result.mixedLifecycleRetentionCheck.fold(
+        "mixed_lifecycle_unmatched_window=not_run"
+      ) { mixed =>
+        s"mixed_lifecycle_unmatched_window start_by_region=${mixed.fixture.regionUnmatchedObservationCountsAtStart.mkString(",")} deleted_by_region=${mixed.fixture.regionUnmatchedDeletedDuringTraffic.mkString(",")} remaining_by_region=${mixed.check.regionUnmatchedObservationsRemaining.mkString(",")}"
+      },
       s"postgres_database_bytes_before=${result.databaseBytesBefore} after=${result.databaseBytesAfter} delta=${result.databaseBytesAfter - result.databaseBytesBefore}",
       s"postgres_volume_bytes_before=${result.postgresVolumeBytesBefore} after=${result.postgresVolumeBytesAfter} kafka_volume_bytes_before=${result.kafkaVolumeBytesBefore} after=${result.kafkaVolumeBytesAfter}",
       s"redis_used_memory_bytes=${result.redisUsedMemoryBytes} redis_keys=${result.redisKeys} host_available_bytes_before=${result.availableBytesBefore} after=${result.availableBytesAfter}",

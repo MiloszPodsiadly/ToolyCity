@@ -39,13 +39,37 @@ object RuntimeChecks:
       server: Server,
       path: String
   ): IO[HttpResponse[String]] =
+    getAt(http, s"http://127.0.0.1:${server.address.getPort}", path)
+
+  private def getAt(
+      http: HttpClient,
+      baseUrl: String,
+      path: String
+  ): IO[HttpResponse[String]] =
     val request = HttpRequest
-      .newBuilder(
-        URI.create(s"http://127.0.0.1:${server.address.getPort}$path")
-      )
+      .newBuilder(URI.create(s"$baseUrl$path"))
       .timeout(JavaDuration.ofSeconds(2))
       .build()
     IO.interruptible(http.send(request, HttpResponse.BodyHandlers.ofString()))
+
+  def compose(http: HttpClient, port: Port): IO[Unit] =
+    val baseUrl = s"http://127.0.0.1:${port.value}"
+    def get(path: String) = getAt(http, baseUrl, path)
+    for
+      liveResponse <- get("/health/live")
+      _ <- IO {
+        assert(liveResponse.statusCode() == 200)
+        assert(liveResponse.body() == """{"status":"up"}""")
+      }
+      ready <- Stream
+        .repeatEval(get("/health/ready"))
+        .metered(150.millis)
+        .find(_.statusCode() == 200)
+        .compile
+        .lastOrError
+        .timeout(15.seconds)
+      _ <- IO(assert(ready.body() == """{"status":"ready"}"""))
+    yield ()
 
   def awaitReady(http: HttpClient, server: Server, expected: Int): IO[Unit] =
     Stream

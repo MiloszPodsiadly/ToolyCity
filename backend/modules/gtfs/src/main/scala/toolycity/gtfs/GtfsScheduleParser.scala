@@ -7,6 +7,7 @@ import fs2.Stream
 import java.net.URI
 import java.time.{DayOfWeek, LocalDate, ZoneId}
 import java.time.format.{DateTimeFormatter, ResolverStyle}
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 import scala.collection.mutable
 import toolycity.domain.*
@@ -16,7 +17,9 @@ final case class GtfsScheduleMetadata(
     feedVersion: Option[String],
     effectivePeriod: Option[EffectivePeriod],
     timeZone: ZoneId,
-    ignoredOptionalTableCount: Int
+    ignoredOptionalTableCount: Int,
+    attributionsCsv: Option[String] = None,
+    licensesCsv: Option[String] = None
 )
 
 private[gtfs] final case class GtfsPartitionStats(
@@ -34,7 +37,9 @@ private[gtfs] final case class GtfsPeriodEvidence(
     lastServiceDate: Option[LocalDate],
     hasBoundedServiceDate: Boolean,
     feedRecord: Option[Long],
-    ignoredOptionalTableCount: Int
+    ignoredOptionalTableCount: Int,
+    attributionsCsv: Option[String] = None,
+    licensesCsv: Option[String] = None
 )
 
 final class GtfsParsedSchedule private[gtfs] (
@@ -64,6 +69,24 @@ object GtfsScheduleParser:
     "agency_phone",
     "agency_fare_url",
     "agency_email"
+  )
+  private val AttributionHeaders = Set(
+    "attribution_id",
+    "agency_id",
+    "route_id",
+    "trip_id",
+    "organization_name",
+    "is_producer",
+    "is_operator",
+    "is_authority",
+    "attribution_url",
+    "attribution_email",
+    "attribution_phone"
+  )
+  private val LicenseHeaders = Set(
+    "licensed_table_name",
+    "license_spdx_id",
+    "custom_license_url"
   )
   private val StopHeaders = Set(
     "stop_id",
@@ -274,6 +297,8 @@ object GtfsScheduleParser:
     private val frequenciesByTrip =
       mutable.HashMap.empty[String, mutable.ArrayBuffer[FrequencyRow]]
     private val feedInfo = mutable.ArrayBuffer.empty[FeedInfoRow]
+    private val attributionReferences =
+      mutable.ArrayBuffer.empty[(String, Long)]
     private val seenTables = mutable.HashSet.empty[String]
     private val stopSequences = mutable.HashSet.empty[(String, Long)]
     private val shapeSequences = mutable.HashSet.empty[(String, Long)]
@@ -285,6 +310,8 @@ object GtfsScheduleParser:
     private var logicalRows = 0L
     private var retainedBytes = 0L
     private var ignoredOptionalTables = 0
+    private var attributionsCsv = Option.empty[String]
+    private var licensesCsv = Option.empty[String]
     private var hasTripRows = false
 
     private def shouldRetain(file: String, row: Map[String, String]): Boolean =
@@ -300,7 +327,19 @@ object GtfsScheduleParser:
             )
 
     def accept[F[_]: Async](entry: GtfsZipEntry): F[Unit] =
-      if GtfsZip.isSupportedTable(entry.name) then
+      if GtfsZip.isProvenanceTable(entry.name) then
+        if !seenTables.add(entry.name) then
+          Async[F].raiseError(
+            abort(entry.name, None, None, GtfsFailureCategory.Malformed)
+          )
+        else
+          entry.bytes match
+            case None =>
+              Async[F].raiseError(
+                abort(entry.name, None, None, GtfsFailureCategory.Malformed)
+              )
+            case Some(bytes) => parseProvenanceTable[F](entry.name, bytes)
+      else if GtfsZip.isSupportedTable(entry.name) then
         if !seenTables.add(entry.name) then
           Async[F].raiseError(
             abort(entry.name, None, None, GtfsFailureCategory.Malformed)
@@ -326,6 +365,139 @@ object GtfsScheduleParser:
             )
           )
       else Async[F].unit
+
+    private def parseProvenanceTable[F[_]: Async](
+        file: String,
+        bytes: Array[Byte]
+    ): F[Unit] =
+      val supportedHeaders =
+        if file == "attributions.txt" then AttributionHeaders
+        else LicenseHeaders
+      val requiredHeaders =
+        if file == "attributions.txt" then Set("organization_name")
+        else Set.empty[String]
+      val rows = mutable.ArrayBuffer.empty[(Long, Map[String, String])]
+      GtfsCsv
+        .foreachRow[F](file, bytes, limits, requiredHeaders, supportedHeaders) {
+          (record, row) =>
+            if record > 512 then
+              throw abort(
+                file,
+                Some(record),
+                None,
+                GtfsFailureCategory.LimitExceeded
+              )
+            rows += record -> row
+        }
+        .flatMap {
+          case Left(error) => Async[F].raiseError(abort(error.diagnostic))
+          case Right(_)    =>
+            if file == "attributions.txt" then
+              validateAttributions(rows.toVector)
+              attributionsCsv = Some(new String(bytes, StandardCharsets.UTF_8))
+            else
+              validateLicenses(rows.toVector)
+              licensesCsv = Some(new String(bytes, StandardCharsets.UTF_8))
+            Async[F].unit
+        }
+
+    private def validateAttributions(
+        rows: Vector[(Long, Map[String, String])]
+    ): Unit =
+      val ids = mutable.HashSet.empty[String]
+      rows.foreach { case (record, row) =>
+        val organization =
+          required("attributions.txt", record, row, "organization_name")
+        if organization.trim.isEmpty then
+          throw abort(
+            "attributions.txt",
+            Some(record),
+            Some("organization_name"),
+            GtfsFailureCategory.Malformed
+          )
+        val agency = optional(row, "agency_id")
+        val route = optional(row, "route_id")
+        val trip = optional(row, "trip_id")
+        if Vector(agency, route, trip).flatten.size > 1 then
+          throw abort(
+            "attributions.txt",
+            Some(record),
+            None,
+            GtfsFailureCategory.InvalidReference
+          )
+        val roles = Vector("is_producer", "is_operator", "is_authority").map {
+          field =>
+            optional(row, field).getOrElse("") match
+              case "" | "0" => false
+              case "1"      => true
+              case _        =>
+                throw abort(
+                  "attributions.txt",
+                  Some(record),
+                  Some(field),
+                  GtfsFailureCategory.Malformed
+                )
+        }
+        if !roles.contains(true) then
+          throw abort(
+            "attributions.txt",
+            Some(record),
+            None,
+            GtfsFailureCategory.Malformed
+          )
+        optional(row, "attribution_id").foreach { id =>
+          if !ids.add(id) then
+            throw abort(
+              "attributions.txt",
+              Some(record),
+              Some("attribution_id"),
+              GtfsFailureCategory.InvalidReference
+            )
+        }
+        optional(row, "attribution_url").foreach(url =>
+          requireUrl("attributions.txt", record, "attribution_url", url)
+        )
+        agency.foreach(id => attributionReferences += s"agency:$id" -> record)
+        route.foreach(id => attributionReferences += s"route:$id" -> record)
+        trip.foreach(id => attributionReferences += s"trip:$id" -> record)
+      }
+
+    private def validateLicenses(
+        rows: Vector[(Long, Map[String, String])]
+    ): Unit =
+      val tableNames = mutable.HashSet.empty[String]
+      rows.foreach { case (record, row) =>
+        val tableName = optional(row, "licensed_table_name").getOrElse("")
+        if !tableNames.add(tableName) then
+          throw abort(
+            "licenses.txt",
+            Some(record),
+            Some("licensed_table_name"),
+            GtfsFailureCategory.InvalidReference
+          )
+        val spdx = optional(row, "license_spdx_id")
+        val customUrl = optional(row, "custom_license_url")
+        if spdx.isDefined == customUrl.isDefined then
+          throw abort(
+            "licenses.txt",
+            Some(record),
+            None,
+            GtfsFailureCategory.Malformed
+          )
+        if spdx.exists(value =>
+            value.length > 128 || value.exists(_.isWhitespace)
+          )
+        then
+          throw abort(
+            "licenses.txt",
+            Some(record),
+            Some("license_spdx_id"),
+            GtfsFailureCategory.Malformed
+          )
+        customUrl.foreach(url =>
+          requireUrl("licenses.txt", record, "custom_license_url", url)
+        )
+      }
 
     private def parseTable[F[_]: Async](
         file: String,
@@ -1052,7 +1224,9 @@ object GtfsScheduleParser:
         evidence.maxOption,
         boundedEvidence,
         sourceInfo.map(_.record),
-        ignoredOptionalTables
+        ignoredOptionalTables,
+        attributionsCsv,
+        licensesCsv
       )
 
     private def build(): GtfsParsedSchedule =
@@ -1647,6 +1821,22 @@ object GtfsScheduleParser:
           GtfsFailureCategory.InvalidReference
         )
 
+      attributionReferences.foreach { case (reference, record) =>
+        val exists = reference.split(":", 2) match
+          case Array("agency", id) => agencyIds.contains(id)
+          case Array("route", id)  => routeIds.contains(id)
+          case Array("trip", id)   =>
+            tripPartition.nonEmpty || tripIds.contains(id)
+          case _ => false
+        if !exists then
+          throw abort(
+            "attributions.txt",
+            Some(record),
+            None,
+            GtfsFailureCategory.InvalidReference
+          )
+      }
+
       val sourceInfo = feedInfo.headOption
       val periodEvidence = periodEvidenceFor(
         referencedServiceIds,
@@ -1675,7 +1865,9 @@ object GtfsScheduleParser:
           periodEvidence.feedVersion,
           effectivePeriod,
           zone,
-          ignoredOptionalTables
+          ignoredOptionalTables,
+          attributionsCsv,
+          licensesCsv
         ),
         output,
         GtfsPartitionStats(
@@ -2007,7 +2199,9 @@ object GtfsScheduleParser:
         left.timeZone == right.timeZone &&
         left.publisherStart == right.publisherStart &&
         left.publisherEnd == right.publisherEnd &&
-        left.ignoredOptionalTableCount == right.ignoredOptionalTableCount
+        left.ignoredOptionalTableCount == right.ignoredOptionalTableCount &&
+        left.attributionsCsv == right.attributionsCsv &&
+        left.licensesCsv == right.licensesCsv
     if !metadataMatches then
       Left(failure(None, None, None, GtfsFailureCategory.InvalidReference))
     else
@@ -2090,7 +2284,9 @@ object GtfsScheduleParser:
             evidence.feedVersion,
             effectivePeriod,
             evidence.timeZone,
-            evidence.ignoredOptionalTableCount
+            evidence.ignoredOptionalTableCount,
+            evidence.attributionsCsv,
+            evidence.licensesCsv
           )
         )
     }

@@ -138,7 +138,7 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
                 _ <- IntegrationServices.restoreStorageMeasurementIdentity(
                   fixture
                 )
-                _ <- IntegrationServices.writeRecoverableStorageEvidenceGap(
+                _ <- IntegrationServices.writeStorageEvidenceGap(
                   fixture.storageMeasurementPath,
                   gap
                 )
@@ -166,6 +166,58 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
               1000L
             )
             _ <- recovered.release
+          yield ()
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "parser-valid invalid storage evidence is fatal and cannot replace the accepted sample"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val dataset = right(
+        DatasetId.from(
+          right(ProviderId.from("storage-evidence-provider")),
+          "storage-evidence-dataset"
+        )
+      )
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { db =>
+          for
+            accepted <- db.storageAdmission.reserve(
+              UUID.randomUUID(),
+              dataset,
+              1L,
+              1000L
+            )
+            _ <- accepted.release
+            originalSample <- acceptedStorageMeasurement(db)
+            deniedId = UUID.randomUUID()
+            _ <- IntegrationServices.writeStorageEvidenceGap(
+              fixture.storageMeasurementPath,
+              IntegrationServices.StorageEvidenceGap.ExplicitInvalidInventory
+            )
+            denied <- db.storageAdmission
+              .reserve(deniedId, dataset, 1L, 1000L)
+              .attempt
+            currentSample <- acceptedStorageMeasurement(db)
+            reservationCount <- storageReservationCount(db, deniedId)
+            _ <- IO {
+              val actualKind = denied.left.toOption.collect {
+                case failure: ScheduleImportFailure =>
+                  failure.storageAdmissionFailure
+              }.flatten
+              assertEquals(
+                actualKind,
+                Some(StorageAdmissionFailureKind.MeasurementInvalid)
+              )
+              assertEquals(currentSample, originalSample)
+              assertEquals(reservationCount, 0L)
+            }
+            _ <- IntegrationServices.restoreStorageMeasurementIdentity(fixture)
           yield ()
         }
       yield ()

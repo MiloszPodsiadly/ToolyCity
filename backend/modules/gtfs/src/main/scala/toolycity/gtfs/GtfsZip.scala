@@ -31,7 +31,9 @@ private[gtfs] object GtfsZip:
   )
 
   private val HarmlessOptionalTables =
-    Set("translations.txt", "attributions.txt")
+    Set("translations.txt", "attributions.txt", "licenses.txt")
+  private val ProvenanceTables = Set("attributions.txt", "licenses.txt")
+  private val MaxProvenanceBytes = 64L * 1024
   private val LocalFileSignature = 0x04034b50L
   private val CentralFileSignature = 0x02014b50L
   private val EndSignature = 0x06054b50L
@@ -42,6 +44,8 @@ private[gtfs] object GtfsZip:
 
   def isHarmlessOptional(name: String): Boolean =
     HarmlessOptionalTables.contains(name)
+
+  def isProvenanceTable(name: String): Boolean = ProvenanceTables.contains(name)
 
   private final case class EntryInfo(
       name: String,
@@ -96,7 +100,10 @@ private[gtfs] object GtfsZip:
     private def readEntry(
         info: EntryInfo
     ): Either[GtfsParseFailure, Option[GtfsZipEntry]] =
-      val retainsContent = SupportedTables.contains(info.name)
+      val retainsContent =
+        SupportedTables.contains(info.name) || ProvenanceTables.contains(
+          info.name
+        )
       val output =
         if retainsContent then
           new ByteArrayOutputStream(math.min(info.inflatedBytes.toInt, 8192))
@@ -113,6 +120,9 @@ private[gtfs] object GtfsZip:
           currentInflated += count
           totalInflated += count
           if currentInflated > limits.maxZipEntryInflatedBytes ||
+            ProvenanceTables.contains(
+              info.name
+            ) && currentInflated > MaxProvenanceBytes ||
             totalInflated > limits.maxTotalInflatedBytes ||
             !budget.addInflatedBytes(count.toLong)
           then failure = Some(limitFailure)

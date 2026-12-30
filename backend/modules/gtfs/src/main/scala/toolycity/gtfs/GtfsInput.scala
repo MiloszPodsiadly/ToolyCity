@@ -2,6 +2,7 @@ package toolycity.gtfs
 
 import cats.effect.Resource
 import fs2.Stream
+import toolycity.domain.ScheduleSourceProvenance
 import toolycity.provider.*
 
 enum GtfsInputError:
@@ -25,17 +26,21 @@ object ReplayableZipInput:
 
 final class GtfsScheduleInput[F[_]] private (
     val request: ScheduleRequest,
-    val source: ReplayableZipInput[F]
+    val source: ReplayableZipInput[F],
+    val sourceProvenance: Option[ScheduleSourceProvenance]
 )
 
 object GtfsScheduleInput:
   def from[F[_]](
       request: ScheduleRequest,
-      source: ReplayableZipInput[F]
+      source: ReplayableZipInput[F],
+      sourceProvenance: Option[ScheduleSourceProvenance] = None
   ): Either[GtfsInputError, GtfsScheduleInput[F]] =
     if request == null then Left(GtfsInputError.MissingAuthorization)
     else if source == null then Left(GtfsInputError.MissingSource)
-    else Right(new GtfsScheduleInput(request, source))
+    else if sourceProvenance == null || sourceProvenance.exists(_ == null) then
+      Left(GtfsInputError.MissingSource)
+    else Right(new GtfsScheduleInput(request, source, sourceProvenance))
 
 final class GtfsRealtimeInput[F[_]] private (
     val request: RealtimeRequest,

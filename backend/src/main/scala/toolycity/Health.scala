@@ -10,7 +10,14 @@ import org.http4s.dsl.io.*
 import scala.concurrent.duration.*
 
 enum Dependency:
-  case Postgres, Kafka, Redis, RealtimeConsumer, RealtimeProjection
+  case Postgres,
+    Kafka,
+    Redis,
+    RealtimeConsumer,
+    RealtimeProjection,
+    RealtimeTripLifecycle,
+    RetentionWorker,
+    WarsawStaticSchedule
 
 object Health:
   private enum Status(val value: String):

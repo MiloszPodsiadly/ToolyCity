@@ -1,0 +1,11 @@
+services:
+  backend:
+    environment:
+      TOOLYCITY_WARSAW_GPS_API_KEY_FILE: /run/secrets/warsaw_gps_api_key
+    secrets:
+      - source: warsaw_gps_api_key
+        target: warsaw_gps_api_key
+
+secrets:
+  warsaw_gps_api_key:
+    environment: TOOLYCITY_WARSAW_GPS_API_KEY

@@ -19,6 +19,7 @@ enum RealtimePersistenceRejectionKind:
   case TripEvidenceUnavailable
   case MissingStableEntityKey
   case TypedStateCapacityExceeded
+  case VehicleIdentityCapacityExceeded
   case InvalidStoredData
 
 final class RealtimePersistenceRejected(
@@ -34,7 +35,8 @@ final case class RealtimeWriteResult(
     olderOrConflictingLatestWrites: Int,
     orderingUnavailable: Int,
     anonymousObservations: Int,
-    changedVehicles: Vector[VehicleId] = Vector.empty
+    changedVehicles: Vector[VehicleId] = Vector.empty,
+    newVehicleIdentities: Int = 0
 )
 
 final case class LatestVehiclePosition(
@@ -95,6 +97,47 @@ private final case class VehicleEventDecision(
     terminalOutcome: Option[String]
 )
 
+private final case class StoredTripLifecycleState(
+    state: String,
+    trackingStartedAt: Instant,
+    terminalOutcome: Option[String],
+    terminalAt: Option[Instant],
+    terminalCutoffAt: Option[Instant],
+    lastActualAt: Option[Instant],
+    lastStopSequence: Option[Long],
+    lastStopId: Option[String],
+    lastStopObservedAt: Option[Instant]
+)
+
+private final case class LockedTripReference(
+    key: TripInstanceKey,
+    entity: TypedEntityWrite,
+    previous: Option[StoredTripLifecycleState],
+    acceptedAt: Instant
+)
+
+private final case class TripLifecycleAdmission(
+    acceptedReferences: Vector[LockedTripReference],
+    rejectedTripKeys: Set[TripInstanceKey]
+)
+
+private final case class DueTripLifecycleFinalization(
+    cutoff: Instant,
+    count: Int
+)
+
+private final case class DueVehicleStateExpiry(
+    cutoff: Instant,
+    count: Int
+)
+
+private final case class VehicleStateExpiryResult(
+    referencesExpired: Int,
+    accountedRows: Long,
+    accountedBytes: Long,
+    storageBlocked: Option[StorageAdmissionFailureKind] = None
+)
+
 private final case class TypedCleanupScope(
     providerId: String,
     datasetId: String,
@@ -109,6 +152,30 @@ private final case class ExpiredTypedEntity(
     retainedBytes: Long
 )
 
+final case class TripLifecycleFinalizationBatch(
+    finalized: Int,
+    workRemains: Boolean,
+    oldestDueAgeSeconds: Option[Long]
+)
+
+final case class TripLifecycleCycleResult(
+    markedStale: Int,
+    expired: Int,
+    finalized: Int,
+    workRemains: Boolean,
+    oldestDueAgeSeconds: Option[Long]
+)
+
+final case class TripLifecycleRetentionBatch(
+    vehicleStateReferencesExpired: Int,
+    detailRowsDeleted: Int,
+    summariesDeleted: Int,
+    markersDeleted: Int,
+    workRemains: Boolean,
+    oldestDueAgeSeconds: Option[Long],
+    storageBlocked: Option[StorageAdmissionFailureKind] = None
+)
+
 private final case class TypedEntityState(
     revision: Long,
     isActive: Boolean,
@@ -121,7 +188,8 @@ private final case class TypedEntityState(
 
 final class RealtimeRepository private (
     transactions: JdbcTransactionRunner,
-    admission: RealtimeStorageAdmission
+    admission: RealtimeStorageAdmission,
+    schedules: ScheduleRepository
 ):
   private val receiptCleanupRotation =
     new java.util.concurrent.atomic.AtomicInteger(0)
@@ -130,45 +198,1065 @@ final class RealtimeRepository private (
   private val MaxSnapshotRecords = 1000
   private val MaxLatestPositions = 500
   private val TypedStateStorageOverheadBytes = 1024L
+  private val VehicleStateExpiryStateBytes = 8192L
+  private val VehicleStateExpiryIntentBytes = 8192L
+  private val VehicleStateExpiryRowsPerCandidate = 2L
+  private val VehicleStateExpiryBytesPerCandidate =
+    VehicleStateExpiryStateBytes + VehicleStateExpiryIntentBytes
+  private val MaxVehicleStateExpiryCandidates = math
+    .min(
+      RealtimeStorageAdmission.MaxOperationRows /
+        VehicleStateExpiryRowsPerCandidate,
+      RealtimeStorageAdmission.MaxOperationBytes /
+        VehicleStateExpiryBytesPerCandidate
+    )
+    .toInt
+  private val VehicleProjectionPayloadSql =
+    """CASE WHEN (
+      |  (state.position_observation_id IS NOT NULL
+      |    AND state.position_received_at + interval '300 seconds' > clock_timestamp())
+      |  OR (state.status_observation_id IS NOT NULL
+      |    AND state.status_received_at + interval '300 seconds' > clock_timestamp())
+      |) THEN jsonb_strip_nulls(jsonb_build_object(
+      |  'providerId', state.provider_id,
+      |  'datasetId', CASE WHEN state.position_observation_id IS NOT NULL
+      |      AND state.position_received_at + interval '300 seconds' > clock_timestamp()
+      |    THEN state.position_dataset_id END,
+      |  'namespaceKind', state.namespace_kind,
+      |  'namespace', state.namespace_value,
+      |  'vehicleId', state.vehicle_id,
+      |  'position', CASE WHEN state.position_observation_id IS NOT NULL
+      |      AND state.position_received_at + interval '300 seconds' > clock_timestamp()
+      |    THEN jsonb_build_object(
+      |      'longitude', ST_X(state.position),
+      |      'latitude', ST_Y(state.position)
+      |    ) END,
+      |  'positionObservedAt', CASE WHEN state.position_observation_id IS NOT NULL
+      |      AND state.position_received_at + interval '300 seconds' > clock_timestamp()
+      |    THEN state.position_observed_at END,
+      |  'positionReceivedAt', CASE WHEN state.position_observation_id IS NOT NULL
+      |      AND state.position_received_at + interval '300 seconds' > clock_timestamp()
+      |    THEN state.position_received_at END,
+      |  'positionEvidence', CASE WHEN state.position_observation_id IS NOT NULL
+      |      AND state.position_received_at + interval '300 seconds' > clock_timestamp()
+      |    THEN state.position_evidence END,
+      |  'status', CASE WHEN state.status_observation_id IS NOT NULL
+      |      AND state.status_received_at + interval '300 seconds' > clock_timestamp()
+      |    THEN jsonb_strip_nulls(jsonb_build_object(
+      |      'observedAt', state.status_observed_at,
+      |      'receivedAt', state.status_received_at,
+      |      'tripInstanceId', state.status_trip_instance_id,
+      |      'stopNamespaceKind', state.status_stop_namespace_kind,
+      |      'stopNamespace', state.status_stop_namespace_value,
+      |      'stopId', state.status_stop_id,
+      |      'stopSequence', state.status_stop_sequence,
+      |      'occupancy', state.status_occupancy,
+      |      'vehicleStopStatus', state.status_vehicle_stop_status
+      |    )) END,
+      |  'revision', state.projection_revision
+      |))::text ELSE NULL END""".stripMargin
+  private val VehicleProjectionTtlSql =
+    """CASE WHEN GREATEST(
+      |  CASE WHEN state.position_observation_id IS NOT NULL
+      |      AND state.position_received_at + interval '300 seconds' > clock_timestamp()
+      |    THEN state.position_received_at + interval '300 seconds'
+      |    ELSE '-infinity'::timestamptz END,
+      |  CASE WHEN state.status_observation_id IS NOT NULL
+      |      AND state.status_received_at + interval '300 seconds' > clock_timestamp()
+      |    THEN state.status_received_at + interval '300 seconds'
+      |    ELSE '-infinity'::timestamptz END
+      |) > clock_timestamp()
+      |THEN GREATEST(0, LEAST(300000, FLOOR(EXTRACT(EPOCH FROM (
+      |  GREATEST(
+      |    CASE WHEN state.position_observation_id IS NOT NULL
+      |        AND state.position_received_at + interval '300 seconds' > clock_timestamp()
+      |      THEN state.position_received_at + interval '300 seconds'
+      |      ELSE '-infinity'::timestamptz END,
+      |    CASE WHEN state.status_observation_id IS NOT NULL
+      |        AND state.status_received_at + interval '300 seconds' > clock_timestamp()
+      |      THEN state.status_received_at + interval '300 seconds'
+      |      ELSE '-infinity'::timestamptz END
+      |  ) - clock_timestamp()
+      |)) * 1000)::bigint)) ELSE 0 END""".stripMargin
 
-  def writeSnapshot(
-      snapshot: FeedSnapshot[VehicleObservation]
-  ): IO[RealtimeWriteResult] =
-    validateSnapshot(snapshot) match
-      case Left(kind)  => IO.raiseError(new RealtimePersistenceRejected(kind))
-      case Right(None) => IO.pure(RealtimeWriteResult(0, 0, 0, 0, 0, 0))
-      case Right(Some((updateMode, records))) =>
-        val reservationId = java.util.UUID.randomUUID()
-        val estimatedBytes =
-          Math.addExact(8192L, Math.multiplyExact(records.size.toLong, 4096L))
-        admission
-          .reserve(
-            reservationId,
-            records.size.toLong,
-            estimatedBytes
-          )
-          .use { reservation =>
-            reservation.beforeWrite *> transactions
-              .transaction { connection =>
+  def processDueTripLifecycles(
+      maximumRows: Int,
+      policy: TripLifecyclePolicy
+  ): IO[TripLifecycleCycleResult] =
+    if maximumRows <= 0 || maximumRows > 100 || policy == null then
+      IO.raiseError(
+        new IllegalArgumentException("trip lifecycle cycle limit is invalid")
+      )
+    else
+      markDueTripLifecyclesStale(maximumRows, policy).flatMap { markedStale =>
+        expireInactiveTripLifecycles(maximumRows, policy).flatMap { expired =>
+          finalizeDueTripLifecycles(maximumRows).flatMap { finalized =>
+            countLifecycleWorkRemains(policy).flatMap { workRemains =>
+              lifecycleOldestDueAgeSeconds(policy).map { oldestDueAge =>
+                TripLifecycleCycleResult(
+                  markedStale,
+                  expired,
+                  finalized.finalized,
+                  workRemains,
+                  oldestDueAge
+                )
+              }
+            }
+          }
+        }
+      }
+
+  def cleanupTripLifecycleRetention(
+      maximumRows: Int
+  ): IO[TripLifecycleRetentionBatch] =
+    if maximumRows <= 0 || maximumRows > 10000 then
+      IO.raiseError(
+        new IllegalArgumentException(
+          "trip lifecycle retention limit is invalid"
+        )
+      )
+    else
+      val expiryBatchRows = math.min(
+        maximumRows,
+        MaxVehicleStateExpiryCandidates
+      )
+      countDueVehicleStateExpiry(expiryBatchRows).flatMap { due =>
+        expireDueVehicleStateReferences(due).flatMap { expiry =>
+          transactions.transaction { connection =>
+            val detailsDeleted = deleteEligibleTripLifecycleDetails(
+              connection,
+              maximumRows
+            )
+            val markersPurged = markTripLifecycleDetailsPurged(
+              connection,
+              maximumRows
+            )
+            val summariesDeleted = deleteExpiredTripLifecycleSummaries(
+              connection,
+              maximumRows
+            )
+            val markersDeleted = deleteExpiredTripLifecycleMarkers(
+              connection,
+              maximumRows
+            )
+            val workRemains = tripLifecycleRetentionWorkRemains(connection)
+            val oldestDueAge = tripLifecycleRetentionOldestDueAge(connection)
+            TripLifecycleRetentionBatch(
+              expiry.referencesExpired,
+              detailsDeleted,
+              summariesDeleted,
+              markersDeleted,
+              workRemains,
+              oldestDueAge,
+              expiry.storageBlocked
+            )
+          }
+        }
+      }
+
+  private def countDueVehicleStateExpiry(
+      maximumRows: Int
+  ): IO[DueVehicleStateExpiry] =
+    transactions.transaction { connection =>
+      val cutoff = query(
+        connection,
+        "SELECT clock_timestamp()"
+      )(_ => ())(_.getTimestamp(1).toInstant).head
+      val count = query(
+        connection,
+        """SELECT count(*)::integer
+          |FROM (
+          |  SELECT provider_id, namespace_kind, namespace_value, vehicle_id
+          |  FROM toolycity.realtime_latest_vehicle_state
+          |  WHERE (position_observation_id IS NOT NULL
+          |         AND position_received_at <= (?::timestamptz - interval '300 seconds'))
+          |     OR (status_observation_id IS NOT NULL
+          |         AND status_received_at <= (?::timestamptz - interval '300 seconds'))
+          |  ORDER BY LEAST(
+          |    CASE WHEN position_observation_id IS NOT NULL
+          |      THEN position_received_at ELSE 'infinity'::timestamptz END,
+          |    CASE WHEN status_observation_id IS NOT NULL
+          |      THEN status_received_at ELSE 'infinity'::timestamptz END
+          |  ), provider_id COLLATE "C", namespace_kind COLLATE "C",
+          |     namespace_value COLLATE "C", vehicle_id COLLATE "C"
+          |  LIMIT ?
+          |) AS due""".stripMargin
+      ) { statement =>
+        statement.setTimestamp(1, Timestamp.from(cutoff))
+        statement.setTimestamp(2, Timestamp.from(cutoff))
+        statement.setInt(3, maximumRows)
+      }(_.getInt(1)).headOption.getOrElse(0)
+      DueVehicleStateExpiry(cutoff, count)
+    }
+
+  private def expireDueVehicleStateReferences(
+      due: DueVehicleStateExpiry
+  ): IO[VehicleStateExpiryResult] =
+    if due.count == 0 then IO.pure(VehicleStateExpiryResult(0, 0L, 0L))
+    else
+      val reservedRows = Math.multiplyExact(
+        due.count.toLong,
+        VehicleStateExpiryRowsPerCandidate
+      )
+      val reservedBytes = Math.multiplyExact(
+        due.count.toLong,
+        VehicleStateExpiryBytesPerCandidate
+      )
+      withRetentionAdmission(reservedRows, reservedBytes) {
+        (reservation, operationKind) =>
+          transactions
+            .transaction { connection =>
+              StorageReservationGate.assertActive(
+                connection,
+                reservation.reservationId,
+                operationKind,
+                reservation.ownerId,
+                reservation.fenceEpoch
+              )
+              val result = query(
+                connection,
+                """WITH due AS MATERIALIZED (
+                  |  SELECT provider_id, namespace_kind, namespace_value,
+                  |         vehicle_id,
+                  |         position_observation_id IS NOT NULL
+                  |           AND position_received_at <=
+                  |               (?::timestamptz - interval '300 seconds') AS position_due,
+                  |         status_observation_id IS NOT NULL
+                  |           AND status_received_at <=
+                  |               (?::timestamptz - interval '300 seconds') AS status_due
+                  |  FROM toolycity.realtime_latest_vehicle_state
+                  |  WHERE (position_observation_id IS NOT NULL
+                  |         AND position_received_at <= (?::timestamptz - interval '300 seconds'))
+                  |     OR (status_observation_id IS NOT NULL
+                  |         AND status_received_at <= (?::timestamptz - interval '300 seconds'))
+                  |  ORDER BY LEAST(
+                  |    CASE WHEN position_observation_id IS NOT NULL
+                  |      THEN position_received_at ELSE 'infinity'::timestamptz END,
+                  |    CASE WHEN status_observation_id IS NOT NULL
+                  |      THEN status_received_at ELSE 'infinity'::timestamptz END
+                  |  ), provider_id COLLATE "C", namespace_kind COLLATE "C",
+                  |     namespace_value COLLATE "C", vehicle_id COLLATE "C"
+                  |  LIMIT ? FOR UPDATE SKIP LOCKED
+                  |), changed AS (
+                  |  UPDATE toolycity.realtime_latest_vehicle_state AS state
+                  |  SET position = CASE
+                  |        WHEN state.position_observation_id IS NOT NULL
+                  |          AND state.position_received_at <= (?::timestamptz - interval '300 seconds')
+                  |        THEN NULL ELSE state.position END,
+                  |      position_evidence = CASE
+                  |        WHEN state.position_observation_id IS NOT NULL
+                  |          AND state.position_received_at <= (?::timestamptz - interval '300 seconds')
+                  |        THEN NULL ELSE state.position_evidence END,
+                  |      position_observation_id = CASE
+                  |        WHEN state.position_observation_id IS NOT NULL
+                  |          AND state.position_received_at <= (?::timestamptz - interval '300 seconds')
+                  |        THEN NULL ELSE state.position_observation_id END,
+                  |      status_observation_id = CASE
+                  |        WHEN state.status_observation_id IS NOT NULL
+                  |          AND state.status_received_at <= (?::timestamptz - interval '300 seconds')
+                  |        THEN NULL ELSE state.status_observation_id END,
+                  |      status_trip_instance_id = CASE
+                  |        WHEN state.status_observation_id IS NOT NULL
+                  |          AND state.status_received_at <= (?::timestamptz - interval '300 seconds')
+                  |        THEN NULL ELSE state.status_trip_instance_id END,
+                  |      status_stop_namespace_kind = CASE
+                  |        WHEN state.status_observation_id IS NOT NULL
+                  |          AND state.status_received_at <= (?::timestamptz - interval '300 seconds')
+                  |        THEN NULL ELSE state.status_stop_namespace_kind END,
+                  |      status_stop_namespace_value = CASE
+                  |        WHEN state.status_observation_id IS NOT NULL
+                  |          AND state.status_received_at <= (?::timestamptz - interval '300 seconds')
+                  |        THEN NULL ELSE state.status_stop_namespace_value END,
+                  |      status_stop_id = CASE
+                  |        WHEN state.status_observation_id IS NOT NULL
+                  |          AND state.status_received_at <= (?::timestamptz - interval '300 seconds')
+                  |        THEN NULL ELSE state.status_stop_id END,
+                  |      status_stop_sequence = CASE
+                  |        WHEN state.status_observation_id IS NOT NULL
+                  |          AND state.status_received_at <= (?::timestamptz - interval '300 seconds')
+                  |        THEN NULL ELSE state.status_stop_sequence END,
+                  |      status_occupancy = CASE
+                  |        WHEN state.status_observation_id IS NOT NULL
+                  |          AND state.status_received_at <= (?::timestamptz - interval '300 seconds')
+                  |        THEN NULL ELSE state.status_occupancy END,
+                  |      status_occupancy_source_code = CASE
+                  |        WHEN state.status_observation_id IS NOT NULL
+                  |          AND state.status_received_at <= (?::timestamptz - interval '300 seconds')
+                  |        THEN NULL ELSE state.status_occupancy_source_code END,
+                  |      status_vehicle_stop_status = CASE
+                  |        WHEN state.status_observation_id IS NOT NULL
+                  |          AND state.status_received_at <= (?::timestamptz - interval '300 seconds')
+                  |        THEN NULL ELSE state.status_vehicle_stop_status END,
+                  |      status_vehicle_stop_status_source_code = CASE
+                  |        WHEN state.status_observation_id IS NOT NULL
+                  |          AND state.status_received_at <= (?::timestamptz - interval '300 seconds')
+                  |        THEN NULL ELSE state.status_vehicle_stop_status_source_code END,
+                  |      projection_revision = state.projection_revision + 1
+                  |  FROM due
+                  |  WHERE (state.provider_id, state.namespace_kind,
+                  |         state.namespace_value, state.vehicle_id) =
+                  |        (due.provider_id, due.namespace_kind,
+                  |         due.namespace_value, due.vehicle_id)
+                  |    AND ((state.position_observation_id IS NOT NULL
+                  |          AND state.position_received_at <= (?::timestamptz - interval '300 seconds'))
+                  |      OR (state.status_observation_id IS NOT NULL
+                  |          AND state.status_received_at <= (?::timestamptz - interval '300 seconds')))
+                  |  RETURNING state.provider_id, state.namespace_kind,
+                  |            state.namespace_value, state.vehicle_id,
+                  |            state.projection_revision,
+                  |            due.position_due, due.status_due
+                  |), intents AS (
+                  |  INSERT INTO toolycity.realtime_projection_intent
+                  |    (provider_id, namespace_kind, namespace_value, vehicle_id,
+                  |     projection_revision)
+                  |  SELECT provider_id, namespace_kind, namespace_value, vehicle_id,
+                  |         projection_revision
+                  |  FROM changed
+                  |  ON CONFLICT (provider_id, namespace_kind, namespace_value, vehicle_id)
+                  |  DO UPDATE SET projection_revision = EXCLUDED.projection_revision,
+                  |                requested_at = clock_timestamp()
+                  |  WHERE toolycity.realtime_projection_intent.projection_revision <
+                  |        EXCLUDED.projection_revision
+                  |  RETURNING 1
+                  |)
+                  |SELECT (SELECT count(*)::bigint FROM changed),
+                  |       (SELECT COALESCE(sum(
+                  |          CASE WHEN position_due THEN 1 ELSE 0 END +
+                  |          CASE WHEN status_due THEN 1 ELSE 0 END
+                  |       ), 0)::integer FROM changed),
+                  |       (SELECT count(*)::bigint FROM intents)""".stripMargin
+              ) { statement =>
+                var index = 1
+                def cutoff(): Unit =
+                  statement.setTimestamp(index, Timestamp.from(due.cutoff))
+                  index += 1
+                cutoff()
+                cutoff()
+                cutoff()
+                cutoff()
+                statement.setInt(index, due.count)
+                index += 1
+                (0 until 13).foreach(_ => cutoff())
+                cutoff()
+                cutoff()
+              } { rows =>
+                (
+                  rows.getLong(1),
+                  rows.getInt(2),
+                  rows.getLong(3)
+                )
+              }.headOption.getOrElse((0L, 0, 0L))
+              val (changedRows, referencesExpired, intentRows) = result
+              if intentRows != changedRows then
+                throw new IllegalStateException(
+                  "vehicle state expiry did not persist every projection intent"
+                )
+              val accountedRows = Math.addExact(changedRows, intentRows)
+              val accountedBytes = Math.addExact(
+                Math.multiplyExact(
+                  changedRows,
+                  VehicleStateExpiryStateBytes
+                ),
+                Math.multiplyExact(
+                  intentRows,
+                  VehicleStateExpiryIntentBytes
+                )
+              )
+              if accountedRows > 0L then
                 StorageReservationGate.consume(
                   connection,
                   reservation.reservationId,
-                  "realtime_history",
+                  operationKind,
                   reservation.ownerId,
                   reservation.fenceEpoch,
-                  records.size.toLong,
-                  estimatedBytes,
+                  accountedRows,
+                  accountedBytes,
                   "realtime"
                 )
-                writeAdmittedSnapshot(
-                  connection,
-                  snapshot,
-                  updateMode,
-                  records
-                )
-              }
-              .flatTap(_ => reservation.commit(0L, 0L))
+              VehicleStateExpiryResult(
+                referencesExpired,
+                accountedRows,
+                accountedBytes
+              )
+            }
+            .flatTap(result =>
+              reservation.commit(result.accountedRows, result.accountedBytes)
+            )
+      }.map {
+        case Right(result) => result
+        case Left(denied)
+            if denied.storageAdmissionFailure.exists(_.recoverable) =>
+          VehicleStateExpiryResult(
+            0,
+            0L,
+            0L,
+            denied.storageAdmissionFailure
+          )
+        case Left(denied) => throw denied
+      }
+
+  private def withRetentionAdmission[A](
+      rows: Long,
+      bytes: Long
+  )(
+      operation: (RealtimeStorageReservation, String) => IO[A]
+  ): IO[Either[ScheduleImportFailure, A]] =
+    def run(recovery: Boolean): IO[Either[ScheduleImportFailure, A]] =
+      val operationKind =
+        if recovery then "realtime_retention" else "realtime_history"
+      val resource =
+        if recovery then admission.reserveRetentionRecovery(rows, bytes)
+        else admission.reserve(java.util.UUID.randomUUID(), rows, bytes)
+
+      def handleAdmissionFailure(
+          error: Throwable
+      ): IO[Either[ScheduleImportFailure, A]] =
+        error match
+          case denied: ScheduleImportFailure
+              if denied.storageAdmissionFailure.exists(_.recoverable) =>
+            IO.pure(Left(denied))
+          case other => IO.raiseError(other)
+
+      cats.effect.Ref.of[IO, Boolean](false).flatMap { operationStarted =>
+        resource
+          .use { reservation =>
+            reservation.beforeWrite.attempt.flatMap {
+              case Left(error) => IO.pure(Left(error))
+              case Right(_)    =>
+                operationStarted.set(true) *>
+                  operation(reservation, operationKind).map(Right(_))
+            }
           }
+          .attempt
+          .flatMap {
+            case Right(Left(error))  => handleAdmissionFailure(error)
+            case Right(Right(value)) => IO.pure(Right(value))
+            case Left(error)         =>
+              operationStarted.get.flatMap {
+                case true  => IO.raiseError(error)
+                case false => handleAdmissionFailure(error)
+              }
+          }
+      }
+
+    run(recovery = false).flatMap {
+      case Left(denied)
+          if denied.storageAdmissionFailure.contains(
+            StorageAdmissionFailureKind.CapacityLimited
+          ) =>
+        run(recovery = true)
+      case result => IO.pure(result)
+    }
+
+  private def deleteEligibleTripLifecycleDetails(
+      connection: Connection,
+      maximumRows: Int
+  ): Int =
+    query(
+      connection,
+      "SELECT toolycity.delete_eligible_trip_lifecycle_details(?)"
+    )(_.setInt(1, maximumRows))(_.getInt(1)).headOption.getOrElse(0)
+
+  private def markTripLifecycleDetailsPurged(
+      connection: Connection,
+      maximumRows: Int
+  ): Int =
+    executeUpdate(
+      connection,
+      """WITH due AS MATERIALIZED (
+        |  SELECT lifecycle.lifecycle_id
+        |  FROM toolycity.realtime_trip_lifecycle AS lifecycle
+        |  WHERE lifecycle.lifecycle_state = 'finalized'
+        |    AND lifecycle.details_eligible_at <= transaction_timestamp()
+        |    AND EXISTS (
+        |      SELECT 1 FROM toolycity.realtime_trip_summary AS summary
+        |      WHERE summary.provider_id = lifecycle.provider_id
+        |        AND summary.dataset_id = lifecycle.dataset_id
+        |        AND summary.version_id = lifecycle.version_id
+        |        AND summary.trip_id = lifecycle.trip_id
+        |        AND summary.service_date = lifecycle.service_date
+        |        AND summary.occurrence_kind = lifecycle.occurrence_kind
+        |        AND summary.occurrence_start_seconds IS NOT DISTINCT FROM
+        |            lifecycle.occurrence_start_seconds
+        |        AND summary.terminal_outcome = lifecycle.terminal_outcome
+        |        AND summary.terminal_reason = lifecycle.terminal_reason
+        |    )
+        |    AND NOT EXISTS (
+        |      SELECT 1
+        |      FROM toolycity.realtime_trip_instances AS instance
+        |      JOIN toolycity.realtime_vehicle_observations AS observation
+        |        ON observation.trip_instance_id = instance.trip_instance_id
+        |      WHERE instance.provider_id = lifecycle.provider_id
+        |        AND instance.dataset_id = lifecycle.dataset_id
+        |        AND instance.version_id = lifecycle.version_id
+        |        AND instance.trip_id = lifecycle.trip_id
+        |        AND instance.service_date = lifecycle.service_date
+        |        AND instance.occurrence_kind = lifecycle.occurrence_kind
+        |        AND instance.occurrence_start_seconds IS NOT DISTINCT FROM
+        |            lifecycle.occurrence_start_seconds
+        |    )
+        |  ORDER BY lifecycle.provider_id, lifecycle.dataset_id,
+        |           lifecycle.last_source_feed_id, lifecycle.details_eligible_at,
+        |           lifecycle.lifecycle_id
+        |  LIMIT ? FOR UPDATE OF lifecycle SKIP LOCKED
+        |)
+        |UPDATE toolycity.realtime_trip_lifecycle AS lifecycle
+        |SET lifecycle_state = 'purged', updated_at = transaction_timestamp()
+        |FROM due
+        |WHERE lifecycle.lifecycle_id = due.lifecycle_id
+        |  AND lifecycle.lifecycle_state = 'finalized'""".stripMargin
+    )(_.setInt(1, maximumRows))
+
+  private def deleteExpiredTripLifecycleSummaries(
+      connection: Connection,
+      maximumRows: Int
+  ): Int =
+    query(
+      connection,
+      "SELECT toolycity.delete_expired_trip_lifecycle_summaries(?)"
+    )(_.setInt(1, maximumRows))(_.getInt(1)).headOption.getOrElse(0)
+
+  private def deleteExpiredTripLifecycleMarkers(
+      connection: Connection,
+      maximumRows: Int
+  ): Int =
+    query(
+      connection,
+      """WITH due AS MATERIALIZED (
+        |  SELECT lifecycle.lifecycle_id, instance.trip_instance_id
+        |  FROM toolycity.realtime_trip_lifecycle AS lifecycle
+        |  LEFT JOIN toolycity.realtime_trip_instances AS instance
+        |    ON instance.provider_id = lifecycle.provider_id
+        |   AND instance.dataset_id = lifecycle.dataset_id
+        |   AND instance.version_id = lifecycle.version_id
+        |   AND instance.trip_id = lifecycle.trip_id
+        |   AND instance.service_date = lifecycle.service_date
+        |   AND instance.occurrence_kind = lifecycle.occurrence_kind
+        |   AND instance.occurrence_start_seconds IS NOT DISTINCT FROM
+        |       lifecycle.occurrence_start_seconds
+        |  WHERE lifecycle.lifecycle_state = 'purged'
+        |    AND lifecycle.replay_protection_until <= transaction_timestamp()
+        |    AND NOT EXISTS (
+        |      SELECT 1 FROM toolycity.realtime_trip_summary AS summary
+        |      WHERE summary.provider_id = lifecycle.provider_id
+        |        AND summary.dataset_id = lifecycle.dataset_id
+        |        AND summary.version_id = lifecycle.version_id
+        |        AND summary.trip_id = lifecycle.trip_id
+        |        AND summary.service_date = lifecycle.service_date
+        |        AND summary.occurrence_kind = lifecycle.occurrence_kind
+        |        AND summary.occurrence_start_seconds IS NOT DISTINCT FROM
+        |            lifecycle.occurrence_start_seconds
+        |    )
+        |    AND (instance.trip_instance_id IS NULL OR (
+        |      NOT EXISTS (
+        |        SELECT 1 FROM toolycity.realtime_vehicle_observations AS observation
+        |        WHERE observation.trip_instance_id = instance.trip_instance_id
+        |      )
+        |      AND NOT EXISTS (
+        |        SELECT 1 FROM toolycity.realtime_latest_vehicle_state AS latest
+        |        WHERE latest.status_trip_instance_id = instance.trip_instance_id
+        |      )
+        |      AND NOT EXISTS (
+        |        SELECT 1 FROM toolycity.realtime_typed_entity_state AS current_state
+        |        WHERE current_state.trip_instance_id = instance.trip_instance_id
+        |      )
+        |    ))
+        |  ORDER BY lifecycle.replay_protection_until, lifecycle.lifecycle_id
+        |  LIMIT ? FOR UPDATE OF lifecycle SKIP LOCKED
+        |), removed_lifecycle AS (
+        |  DELETE FROM toolycity.realtime_trip_lifecycle AS lifecycle
+        |  USING due
+        |  WHERE lifecycle.lifecycle_id = due.lifecycle_id
+        |  RETURNING due.trip_instance_id
+        |), removed_instances AS (
+        |  DELETE FROM toolycity.realtime_trip_instances AS instance
+        |  USING removed_lifecycle
+        |  WHERE instance.trip_instance_id = removed_lifecycle.trip_instance_id
+        |    AND removed_lifecycle.trip_instance_id IS NOT NULL
+        |  RETURNING 1
+        |)
+        |SELECT count(*)::integer FROM removed_lifecycle""".stripMargin
+    )(_.setInt(1, maximumRows))(_.getInt(1)).headOption.getOrElse(0)
+
+  private def tripLifecycleRetentionWorkRemains(
+      connection: Connection
+  ): Boolean =
+    query(
+      connection,
+      """SELECT EXISTS (
+        |  SELECT 1
+        |  FROM toolycity.realtime_trip_lifecycle AS lifecycle
+        |  WHERE lifecycle.lifecycle_state = 'finalized'
+        |    AND lifecycle.details_eligible_at <= transaction_timestamp()
+        |    AND EXISTS (
+        |      SELECT 1 FROM toolycity.realtime_trip_summary AS summary
+        |      WHERE summary.provider_id = lifecycle.provider_id
+        |        AND summary.dataset_id = lifecycle.dataset_id
+        |        AND summary.version_id = lifecycle.version_id
+        |        AND summary.trip_id = lifecycle.trip_id
+        |        AND summary.service_date = lifecycle.service_date
+        |        AND summary.occurrence_kind = lifecycle.occurrence_kind
+        |        AND summary.occurrence_start_seconds IS NOT DISTINCT FROM
+        |            lifecycle.occurrence_start_seconds
+        |        AND summary.terminal_outcome = lifecycle.terminal_outcome
+        |        AND summary.terminal_reason = lifecycle.terminal_reason
+        |    )
+        |    AND (
+        |      EXISTS (
+        |        SELECT 1
+        |        FROM toolycity.realtime_trip_instances AS instance
+        |        JOIN toolycity.realtime_vehicle_observations AS observation
+        |          ON observation.trip_instance_id = instance.trip_instance_id
+        |        WHERE instance.provider_id = lifecycle.provider_id
+        |          AND instance.dataset_id = lifecycle.dataset_id
+        |          AND instance.version_id = lifecycle.version_id
+        |          AND instance.trip_id = lifecycle.trip_id
+        |          AND instance.service_date = lifecycle.service_date
+        |          AND instance.occurrence_kind = lifecycle.occurrence_kind
+        |          AND instance.occurrence_start_seconds IS NOT DISTINCT FROM
+        |              lifecycle.occurrence_start_seconds
+        |          AND NOT EXISTS (
+        |            SELECT 1 FROM toolycity.realtime_latest_vehicle_state AS latest
+        |            WHERE (latest.position_received_at, latest.position_observation_id) =
+        |                  (observation.received_at, observation.observation_id)
+        |               OR (latest.status_received_at, latest.status_observation_id) =
+        |                  (observation.received_at, observation.observation_id)
+        |          )
+        |      )
+        |      OR NOT EXISTS (
+        |        SELECT 1
+        |        FROM toolycity.realtime_trip_instances AS instance
+        |        JOIN toolycity.realtime_vehicle_observations AS observation
+        |          ON observation.trip_instance_id = instance.trip_instance_id
+        |        WHERE instance.provider_id = lifecycle.provider_id
+        |          AND instance.dataset_id = lifecycle.dataset_id
+        |          AND instance.version_id = lifecycle.version_id
+        |          AND instance.trip_id = lifecycle.trip_id
+        |          AND instance.service_date = lifecycle.service_date
+        |          AND instance.occurrence_kind = lifecycle.occurrence_kind
+        |          AND instance.occurrence_start_seconds IS NOT DISTINCT FROM
+        |              lifecycle.occurrence_start_seconds
+        |      )
+        |    )
+        |) OR EXISTS (
+        |  SELECT 1 FROM toolycity.realtime_trip_summary AS summary
+        |  WHERE summary.expires_at <= transaction_timestamp()
+        |    AND EXISTS (
+        |      SELECT 1 FROM toolycity.realtime_trip_lifecycle AS lifecycle
+        |      WHERE lifecycle.provider_id = summary.provider_id
+        |        AND lifecycle.dataset_id = summary.dataset_id
+        |        AND lifecycle.version_id = summary.version_id
+        |        AND lifecycle.trip_id = summary.trip_id
+        |        AND lifecycle.service_date = summary.service_date
+        |        AND lifecycle.occurrence_kind = summary.occurrence_kind
+        |        AND lifecycle.occurrence_start_seconds IS NOT DISTINCT FROM
+        |            summary.occurrence_start_seconds
+        |        AND lifecycle.lifecycle_state = 'purged'
+        |    )
+        |) OR EXISTS (
+        |  SELECT 1
+        |  FROM toolycity.realtime_trip_lifecycle AS lifecycle
+        |  LEFT JOIN toolycity.realtime_trip_instances AS instance
+        |    ON instance.provider_id = lifecycle.provider_id
+        |   AND instance.dataset_id = lifecycle.dataset_id
+        |   AND instance.version_id = lifecycle.version_id
+        |   AND instance.trip_id = lifecycle.trip_id
+        |   AND instance.service_date = lifecycle.service_date
+        |   AND instance.occurrence_kind = lifecycle.occurrence_kind
+        |   AND instance.occurrence_start_seconds IS NOT DISTINCT FROM
+        |       lifecycle.occurrence_start_seconds
+        |  WHERE lifecycle.lifecycle_state = 'purged'
+        |    AND lifecycle.replay_protection_until <= transaction_timestamp()
+        |    AND NOT EXISTS (
+        |      SELECT 1 FROM toolycity.realtime_trip_summary AS summary
+        |      WHERE summary.provider_id = lifecycle.provider_id
+        |        AND summary.dataset_id = lifecycle.dataset_id
+        |        AND summary.version_id = lifecycle.version_id
+        |        AND summary.trip_id = lifecycle.trip_id
+        |        AND summary.service_date = lifecycle.service_date
+        |        AND summary.occurrence_kind = lifecycle.occurrence_kind
+        |        AND summary.occurrence_start_seconds IS NOT DISTINCT FROM
+        |            lifecycle.occurrence_start_seconds
+        |    )
+        |    AND (instance.trip_instance_id IS NULL OR (
+        |      NOT EXISTS (
+        |        SELECT 1 FROM toolycity.realtime_vehicle_observations AS observation
+        |        WHERE observation.trip_instance_id = instance.trip_instance_id
+        |      )
+        |      AND NOT EXISTS (
+        |        SELECT 1 FROM toolycity.realtime_latest_vehicle_state AS latest
+        |        WHERE latest.status_trip_instance_id = instance.trip_instance_id
+        |      )
+        |      AND NOT EXISTS (
+        |        SELECT 1 FROM toolycity.realtime_typed_entity_state AS current_state
+        |        WHERE current_state.trip_instance_id = instance.trip_instance_id
+        |      )
+        |    ))
+        |) OR EXISTS (
+        |  SELECT 1
+        |  FROM toolycity.realtime_latest_vehicle_state AS state
+        |  WHERE (state.position_observation_id IS NOT NULL
+        |         AND state.position_received_at <= clock_timestamp() - interval '300 seconds')
+        |     OR (state.status_observation_id IS NOT NULL
+        |         AND state.status_received_at <= clock_timestamp() - interval '300 seconds')
+        |)""".stripMargin
+    )(_ => ())(_.getBoolean(1)).headOption.getOrElse(false)
+
+  private def tripLifecycleRetentionOldestDueAge(
+      connection: Connection
+  ): Option[Long] =
+    query(
+      connection,
+      """WITH due AS (
+        |  SELECT lifecycle.details_eligible_at AS due_at
+        |  FROM toolycity.realtime_trip_lifecycle AS lifecycle
+        |  WHERE lifecycle.lifecycle_state = 'finalized'
+        |    AND lifecycle.details_eligible_at <= transaction_timestamp()
+        |    AND EXISTS (
+        |      SELECT 1 FROM toolycity.realtime_trip_summary AS summary
+        |      WHERE summary.provider_id = lifecycle.provider_id
+        |        AND summary.dataset_id = lifecycle.dataset_id
+        |        AND summary.version_id = lifecycle.version_id
+        |        AND summary.trip_id = lifecycle.trip_id
+        |        AND summary.service_date = lifecycle.service_date
+        |        AND summary.occurrence_kind = lifecycle.occurrence_kind
+        |        AND summary.occurrence_start_seconds IS NOT DISTINCT FROM
+        |            lifecycle.occurrence_start_seconds
+        |        AND summary.terminal_outcome = lifecycle.terminal_outcome
+        |        AND summary.terminal_reason = lifecycle.terminal_reason
+        |    )
+        |    AND (
+        |      EXISTS (
+        |        SELECT 1
+        |        FROM toolycity.realtime_trip_instances AS instance
+        |        JOIN toolycity.realtime_vehicle_observations AS observation
+        |          ON observation.trip_instance_id = instance.trip_instance_id
+        |        WHERE instance.provider_id = lifecycle.provider_id
+        |          AND instance.dataset_id = lifecycle.dataset_id
+        |          AND instance.version_id = lifecycle.version_id
+        |          AND instance.trip_id = lifecycle.trip_id
+        |          AND instance.service_date = lifecycle.service_date
+        |          AND instance.occurrence_kind = lifecycle.occurrence_kind
+        |          AND instance.occurrence_start_seconds IS NOT DISTINCT FROM
+        |              lifecycle.occurrence_start_seconds
+        |          AND NOT EXISTS (
+        |            SELECT 1 FROM toolycity.realtime_latest_vehicle_state AS latest
+        |            WHERE (latest.position_received_at, latest.position_observation_id) =
+        |                  (observation.received_at, observation.observation_id)
+        |               OR (latest.status_received_at, latest.status_observation_id) =
+        |                  (observation.received_at, observation.observation_id)
+        |          )
+        |      )
+        |      OR NOT EXISTS (
+        |        SELECT 1
+        |        FROM toolycity.realtime_trip_instances AS instance
+        |        JOIN toolycity.realtime_vehicle_observations AS observation
+        |          ON observation.trip_instance_id = instance.trip_instance_id
+        |        WHERE instance.provider_id = lifecycle.provider_id
+        |          AND instance.dataset_id = lifecycle.dataset_id
+        |          AND instance.version_id = lifecycle.version_id
+        |          AND instance.trip_id = lifecycle.trip_id
+        |          AND instance.service_date = lifecycle.service_date
+        |          AND instance.occurrence_kind = lifecycle.occurrence_kind
+        |          AND instance.occurrence_start_seconds IS NOT DISTINCT FROM
+        |              lifecycle.occurrence_start_seconds
+        |      )
+        |    )
+        |  UNION ALL
+        |  SELECT lifecycle.replay_protection_until AS due_at
+        |  FROM toolycity.realtime_trip_lifecycle AS lifecycle
+        |  LEFT JOIN toolycity.realtime_trip_instances AS instance
+        |    ON instance.provider_id = lifecycle.provider_id
+        |   AND instance.dataset_id = lifecycle.dataset_id
+        |   AND instance.version_id = lifecycle.version_id
+        |   AND instance.trip_id = lifecycle.trip_id
+        |   AND instance.service_date = lifecycle.service_date
+        |   AND instance.occurrence_kind = lifecycle.occurrence_kind
+        |   AND instance.occurrence_start_seconds IS NOT DISTINCT FROM
+        |       lifecycle.occurrence_start_seconds
+        |  WHERE lifecycle.lifecycle_state = 'purged'
+        |    AND replay_protection_until <= transaction_timestamp()
+        |    AND NOT EXISTS (
+        |      SELECT 1 FROM toolycity.realtime_trip_summary AS summary
+        |      WHERE summary.provider_id = lifecycle.provider_id
+        |        AND summary.dataset_id = lifecycle.dataset_id
+        |        AND summary.version_id = lifecycle.version_id
+        |        AND summary.trip_id = lifecycle.trip_id
+        |        AND summary.service_date = lifecycle.service_date
+        |        AND summary.occurrence_kind = lifecycle.occurrence_kind
+        |        AND summary.occurrence_start_seconds IS NOT DISTINCT FROM
+        |            lifecycle.occurrence_start_seconds
+        |    )
+        |    AND (instance.trip_instance_id IS NULL OR (
+        |      NOT EXISTS (
+        |        SELECT 1 FROM toolycity.realtime_vehicle_observations AS observation
+        |        WHERE observation.trip_instance_id = instance.trip_instance_id
+        |      )
+        |      AND NOT EXISTS (
+        |        SELECT 1 FROM toolycity.realtime_latest_vehicle_state AS latest
+        |        WHERE latest.status_trip_instance_id = instance.trip_instance_id
+        |      )
+        |      AND NOT EXISTS (
+        |        SELECT 1 FROM toolycity.realtime_typed_entity_state AS current_state
+        |        WHERE current_state.trip_instance_id = instance.trip_instance_id
+        |      )
+        |    ))
+        |  UNION ALL
+        |  SELECT summary.expires_at AS due_at
+        |  FROM toolycity.realtime_trip_summary AS summary
+        |  WHERE summary.expires_at <= transaction_timestamp()
+        |    AND EXISTS (
+        |      SELECT 1 FROM toolycity.realtime_trip_lifecycle AS lifecycle
+        |      WHERE lifecycle.provider_id = summary.provider_id
+        |        AND lifecycle.dataset_id = summary.dataset_id
+        |        AND lifecycle.version_id = summary.version_id
+        |        AND lifecycle.trip_id = summary.trip_id
+        |        AND lifecycle.service_date = summary.service_date
+        |        AND lifecycle.occurrence_kind = summary.occurrence_kind
+        |        AND lifecycle.occurrence_start_seconds IS NOT DISTINCT FROM
+        |            summary.occurrence_start_seconds
+        |        AND lifecycle.lifecycle_state = 'purged'
+        |    )
+        |  UNION ALL
+        |  SELECT LEAST(
+        |    CASE WHEN state.position_observation_id IS NOT NULL
+        |      THEN state.position_received_at + interval '300 seconds'
+        |      ELSE 'infinity'::timestamptz END,
+        |    CASE WHEN state.status_observation_id IS NOT NULL
+        |      THEN state.status_received_at + interval '300 seconds'
+        |      ELSE 'infinity'::timestamptz END
+        |  ) AS due_at
+        |  FROM toolycity.realtime_latest_vehicle_state AS state
+        |  WHERE (state.position_observation_id IS NOT NULL
+        |         AND state.position_received_at <= transaction_timestamp() - interval '300 seconds')
+        |     OR (state.status_observation_id IS NOT NULL
+        |         AND state.status_received_at <= transaction_timestamp() - interval '300 seconds')
+        |)
+        |SELECT CASE WHEN min(due_at) IS NULL THEN NULL
+        |  ELSE floor(greatest(0, extract(epoch FROM
+        |    (transaction_timestamp() - min(due_at)))))::bigint END
+        |FROM due""".stripMargin
+    )(_ => ()) { result =>
+      Option(result.getObject(1)).map(_ => result.getLong(1))
+    }.headOption.flatten
+
+  private def markDueTripLifecyclesStale(
+      maximumRows: Int,
+      policy: TripLifecyclePolicy
+  ): IO[Int] =
+    transactions.transaction { connection =>
+      executeUpdate(
+        connection,
+        """WITH due AS MATERIALIZED (
+          |  SELECT lifecycle_id
+          |  FROM toolycity.realtime_trip_lifecycle
+          |  WHERE lifecycle_state = 'active'
+          |    AND COALESCE(last_actual_at, tracking_started_at)
+          |        <= transaction_timestamp()
+          |             - (?::double precision * interval '1 microsecond')
+          |  ORDER BY COALESCE(last_actual_at, tracking_started_at), lifecycle_id
+          |  LIMIT ? FOR UPDATE SKIP LOCKED
+          |)
+          |UPDATE toolycity.realtime_trip_lifecycle AS lifecycle
+          |SET lifecycle_state = 'stale', updated_at = transaction_timestamp()
+          |FROM due
+          |WHERE lifecycle.lifecycle_id = due.lifecycle_id
+          |  AND lifecycle.lifecycle_state = 'active'
+          |  AND COALESCE(lifecycle.last_actual_at, lifecycle.tracking_started_at)
+          |      <= transaction_timestamp()
+          |           - (?::double precision * interval '1 microsecond')""".stripMargin
+      ) { statement =>
+        statement.setLong(1, durationMicros(policy.staleAfter))
+        statement.setInt(2, maximumRows)
+        statement.setLong(3, durationMicros(policy.staleAfter))
+      }
+    }
+
+  private def expireInactiveTripLifecycles(
+      maximumRows: Int,
+      policy: TripLifecyclePolicy
+  ): IO[Int] =
+    transactions.transaction { connection =>
+      executeUpdate(
+        connection,
+        """WITH decision AS MATERIALIZED (
+          |  SELECT transaction_timestamp() AS accepted_at
+          |), due AS MATERIALIZED (
+          |  SELECT lifecycle.lifecycle_id
+          |  FROM toolycity.realtime_trip_lifecycle AS lifecycle
+          |  CROSS JOIN decision
+          |  WHERE lifecycle.lifecycle_state IN ('active', 'stale')
+          |    AND COALESCE(lifecycle.last_actual_at, lifecycle.tracking_started_at)
+          |        <= decision.accepted_at
+          |             - (?::double precision * interval '1 microsecond')
+          |    AND GREATEST(
+          |          lifecycle.tracking_started_at
+          |            + (?::double precision * interval '1 microsecond'),
+          |          COALESCE(lifecycle.planned_end_at
+          |              + (?::double precision * interval '1 microsecond'),
+          |            lifecycle.tracking_started_at
+          |              + (?::double precision * interval '1 microsecond'))
+          |        ) <= decision.accepted_at
+          |  ORDER BY GREATEST(
+          |    lifecycle.tracking_started_at
+          |      + (?::double precision * interval '1 microsecond'),
+          |    COALESCE(lifecycle.planned_end_at
+          |        + (?::double precision * interval '1 microsecond'),
+          |      lifecycle.tracking_started_at
+          |        + (?::double precision * interval '1 microsecond'))
+          |  ), lifecycle.lifecycle_id
+          |  LIMIT ? FOR UPDATE OF lifecycle SKIP LOCKED
+          |)
+          |UPDATE toolycity.realtime_trip_lifecycle AS lifecycle
+          |SET lifecycle_state = 'terminal',
+          |    terminal_outcome = 'expired',
+          |    terminal_reason = 'inactive_expiry',
+          |    terminal_at = decision.accepted_at,
+          |    terminal_event_id = NULL,
+          |    terminal_accepted_at = decision.accepted_at,
+          |    terminal_cutoff_at = decision.accepted_at + interval '30 minutes',
+          |    terminal_source_dataset_id = NULL,
+          |    terminal_source_feed_id = NULL,
+          |    terminal_source_scope_id = NULL,
+          |    terminal_source_namespace_kind = NULL,
+          |    terminal_source_namespace_value = NULL,
+          |    updated_at = decision.accepted_at
+          |FROM due CROSS JOIN decision
+          |WHERE lifecycle.lifecycle_id = due.lifecycle_id
+          |  AND lifecycle.lifecycle_state IN ('active', 'stale')
+          |  AND COALESCE(lifecycle.last_actual_at, lifecycle.tracking_started_at)
+          |      <= decision.accepted_at
+          |           - (?::double precision * interval '1 microsecond')
+          |  AND GREATEST(
+          |        lifecycle.tracking_started_at
+          |          + (?::double precision * interval '1 microsecond'),
+          |        COALESCE(lifecycle.planned_end_at
+          |            + (?::double precision * interval '1 microsecond'),
+          |          lifecycle.tracking_started_at
+          |            + (?::double precision * interval '1 microsecond'))
+          |      ) <= decision.accepted_at""".stripMargin
+      ) { statement =>
+        statement.setLong(1, durationMicros(policy.staleAfter))
+        statement.setLong(2, durationMicros(policy.maximumActiveAge))
+        statement.setLong(3, durationMicros(policy.delayedServiceGrace))
+        statement.setLong(4, durationMicros(policy.maximumActiveAge))
+        statement.setLong(5, durationMicros(policy.maximumActiveAge))
+        statement.setLong(6, durationMicros(policy.delayedServiceGrace))
+        statement.setLong(7, durationMicros(policy.maximumActiveAge))
+        statement.setInt(8, maximumRows)
+        statement.setLong(9, durationMicros(policy.staleAfter))
+        statement.setLong(10, durationMicros(policy.maximumActiveAge))
+        statement.setLong(11, durationMicros(policy.delayedServiceGrace))
+        statement.setLong(12, durationMicros(policy.maximumActiveAge))
+      }
+    }
+
+  private def countLifecycleWorkRemains(
+      policy: TripLifecyclePolicy
+  ): IO[Boolean] =
+    transactions.transaction { connection =>
+      query(
+        connection,
+        """SELECT EXISTS (
+          |  SELECT 1 FROM toolycity.realtime_trip_lifecycle
+          |  WHERE lifecycle_state = 'active'
+          |    AND COALESCE(last_actual_at, tracking_started_at)
+          |        <= transaction_timestamp()
+          |             - (?::double precision * interval '1 microsecond')
+          |) OR EXISTS (
+          |  SELECT 1 FROM toolycity.realtime_trip_lifecycle
+          |  WHERE lifecycle_state IN ('active', 'stale')
+          |    AND COALESCE(last_actual_at, tracking_started_at)
+          |        <= transaction_timestamp()
+          |             - (?::double precision * interval '1 microsecond')
+          |    AND GREATEST(
+          |          tracking_started_at
+          |            + (?::double precision * interval '1 microsecond'),
+          |          COALESCE(planned_end_at
+          |              + (?::double precision * interval '1 microsecond'),
+          |            tracking_started_at
+          |              + (?::double precision * interval '1 microsecond'))
+          |        ) <= transaction_timestamp()
+          |) OR EXISTS (
+          |  SELECT 1 FROM toolycity.realtime_trip_lifecycle
+          |  WHERE lifecycle_state = 'terminal'
+          |    AND terminal_cutoff_at <= transaction_timestamp()
+          |)""".stripMargin
+      ) { statement =>
+        statement.setLong(1, durationMicros(policy.staleAfter))
+        statement.setLong(2, durationMicros(policy.staleAfter))
+        statement.setLong(3, durationMicros(policy.maximumActiveAge))
+        statement.setLong(4, durationMicros(policy.delayedServiceGrace))
+        statement.setLong(5, durationMicros(policy.maximumActiveAge))
+      }(_.getBoolean(1)).headOption.getOrElse(false)
+    }
+
+  private def lifecycleOldestDueAgeSeconds(
+      policy: TripLifecyclePolicy
+  ): IO[Option[Long]] =
+    transactions.transaction { connection =>
+      query(
+        connection,
+        """WITH due AS (
+          |  SELECT COALESCE(last_actual_at, tracking_started_at)
+          |           + (?::double precision * interval '1 microsecond') AS due_at
+          |  FROM toolycity.realtime_trip_lifecycle
+          |  WHERE lifecycle_state = 'active'
+          |    AND COALESCE(last_actual_at, tracking_started_at)
+          |        <= transaction_timestamp()
+          |             - (?::double precision * interval '1 microsecond')
+          |  UNION ALL
+          |  SELECT GREATEST(
+          |           tracking_started_at
+          |             + (?::double precision * interval '1 microsecond'),
+          |           COALESCE(planned_end_at
+          |               + (?::double precision * interval '1 microsecond'),
+          |             tracking_started_at
+          |               + (?::double precision * interval '1 microsecond'))
+          |         ) AS due_at
+          |  FROM toolycity.realtime_trip_lifecycle
+          |  WHERE lifecycle_state IN ('active', 'stale')
+          |    AND COALESCE(last_actual_at, tracking_started_at)
+          |        <= transaction_timestamp()
+          |             - (?::double precision * interval '1 microsecond')
+          |    AND GREATEST(
+          |          tracking_started_at
+          |            + (?::double precision * interval '1 microsecond'),
+          |          COALESCE(planned_end_at
+          |              + (?::double precision * interval '1 microsecond'),
+          |            tracking_started_at
+          |              + (?::double precision * interval '1 microsecond'))
+          |        ) <= transaction_timestamp()
+          |  UNION ALL
+          |  SELECT terminal_cutoff_at AS due_at
+          |  FROM toolycity.realtime_trip_lifecycle
+          |  WHERE lifecycle_state = 'terminal'
+          |    AND terminal_cutoff_at <= transaction_timestamp()
+          |)
+          |SELECT CASE WHEN min(due_at) IS NULL THEN NULL
+          |  ELSE floor(greatest(0, extract(epoch FROM
+          |    (transaction_timestamp() - min(due_at)))))::bigint END
+          |FROM due""".stripMargin
+      ) { statement =>
+        statement.setLong(1, durationMicros(policy.staleAfter))
+        statement.setLong(2, durationMicros(policy.staleAfter))
+        statement.setLong(3, durationMicros(policy.maximumActiveAge))
+        statement.setLong(4, durationMicros(policy.delayedServiceGrace))
+        statement.setLong(5, durationMicros(policy.maximumActiveAge))
+        statement.setLong(6, durationMicros(policy.staleAfter))
+        statement.setLong(7, durationMicros(policy.maximumActiveAge))
+        statement.setLong(8, durationMicros(policy.delayedServiceGrace))
+        statement.setLong(9, durationMicros(policy.maximumActiveAge))
+      } { result =>
+        Option(result.getObject(1)).map(_ => result.getLong(1))
+      }.headOption.flatten
+    }
+
+  private def durationMicros(value: java.time.Duration): Long =
+    Math.addExact(
+      Math.multiplyExact(value.getSeconds, 1_000_000L),
+      value.getNano / 1000L
+    )
 
   private def writeAdmittedSnapshot(
       connection: Connection,
@@ -202,6 +1290,7 @@ final class RealtimeRepository private (
     var staleWrites = 0
     var orderingUnavailable = 0
     var anonymous = 0
+    var newVehicleIdentities = 0
     val changedVehicles =
       scala.collection.mutable.LinkedHashSet.empty[VehicleId]
 
@@ -220,7 +1309,8 @@ final class RealtimeRepository private (
 
       observation.vehicleId match
         case Some(vehicleId) =>
-          putVehicleIdentity(connection, vehicleId, metadata.receivedAt)
+          if putVehicleIdentity(connection, vehicleId, metadata.receivedAt) then
+            newVehicleIdentities += 1
         case None => anonymous += 1
 
       val tripInstanceId = observation.tripReference.flatMap { reference =>
@@ -300,7 +1390,8 @@ final class RealtimeRepository private (
       staleWrites,
       orderingUnavailable,
       anonymous,
-      changedVehicles.toVector
+      changedVehicles.toVector,
+      newVehicleIdentities
     )
 
   def processVehicleEvent(
@@ -319,8 +1410,8 @@ final class RealtimeRepository private (
         )
       case (Right(Some((updateMode, records))), Some(validated))
           if records.size == 1 => {
-        val estimatedRows = 8L
-        val estimatedBytes = 32768L
+        val estimatedRows = 13L
+        val estimatedBytes = 73728L
         admission
           .reservePooled(
             estimatedRows,
@@ -427,59 +1518,15 @@ final class RealtimeRepository private (
                             )
                             RealtimeProcessingOutcome.Conflict
                           case None =>
-                            measuredDatabaseStage(
-                              "realtime_storage_receipt_consumption"
-                            ) {
-                              consumeReceiptGrowth(
-                                connection,
-                                reservation,
-                                rows = 8L,
-                                bytes = 2L * RealtimeReceiptLimits.RowBytes +
-                                  24L * 1024L
-                              )
-                            }
-                            measuredDatabaseStage(
-                              "realtime_logical_identity_insert"
-                            ) {
-                              insertLogicalMeasurement(
-                                connection,
-                                snapshot,
-                                validated
-                              )
-                            }
-                            val write = measuredDatabaseStage(
-                              "realtime_vehicle_snapshot_write"
-                            ) {
-                              writeAdmittedSnapshot(
-                                connection,
-                                snapshot,
-                                updateMode,
-                                records,
-                                Some(scopeId)
-                              )
-                            }
-                            val storedOutcome =
-                              if write.changedVehicles.isEmpty &&
-                                write.olderOrConflictingLatestWrites > 0
-                              then "stale"
-                              else "applied"
-                            measuredDatabaseStage("realtime_receipt_insert") {
-                              insertEventReceipt(
-                                connection,
-                                snapshot,
-                                validated,
-                                storedOutcome,
-                                expiresAt = validated.appendedAt.plusSeconds(
-                                  RealtimeReceiptLimits.vehicleRetentionSeconds
-                                ),
-                                capacityRows = 2,
-                                capacityBytes =
-                                  2L * RealtimeReceiptLimits.RowBytes
-                              )
-                            }
-                            if storedOutcome == "stale" then
-                              RealtimeProcessingOutcome.Stale
-                            else RealtimeProcessingOutcome.Applied(write)
+                            processNewVehicleEvent(
+                              connection,
+                              snapshot,
+                              updateMode,
+                              records,
+                              scopeId,
+                              validated,
+                              reservation
+                            )
               }
               .flatTap(_ => reservation.commit(0L, 0L))
           }
@@ -488,6 +1535,620 @@ final class RealtimeRepository private (
         IO.raiseError(
           new RealtimePersistenceRejected(UnsupportedSnapshotMutation)
         )
+
+  private def processNewVehicleEvent(
+      connection: Connection,
+      snapshot: FeedSnapshot[VehicleObservation],
+      updateMode: SnapshotUpdateMode,
+      records: Vector[AdmittedFeedRecord[VehicleObservation]],
+      scopeId: Long,
+      identity: ValidatedRealtimeEventIdentity,
+      reservation: RealtimeStorageReservation
+  ): RealtimeProcessingOutcome =
+    val observation = records.head.value
+    val lifecycleKey = observation.tripReference.flatMap { reference =>
+      reference.status match
+        case TripReferenceStatus.Resolved(key) => Some(key)
+        case _                                 => None
+    }
+    lifecycleKey.foreach(lockTripLifecycleIdentity(connection, _))
+    val lifecycleState = lifecycleKey.flatMap(key =>
+      readTripLifecycleState(connection, key, lockRow = true)
+    )
+    val acceptedAt = lifecycleKey.map { _ =>
+      query(connection, "SELECT transaction_timestamp()")(_ => ())(
+        _.getTimestamp(1).toInstant
+      ).head
+    }
+    val acceptedByLifecycle = lifecycleKey match
+      case None      => true
+      case Some(key) =>
+        val acceptedAtValue = acceptedAt.getOrElse(
+          throw new IllegalStateException(
+            "resolved trip lifecycle is missing its persistence timestamp"
+          )
+        )
+        lifecycleState match
+          case Some(state) =>
+            lifecycleAccepts(
+              state,
+              observation.metadata.observedAt,
+              acceptedAtValue
+            )
+          case None =>
+            TripLifecycleReplayEligibility.acceptsUnseenInstance(
+              key,
+              acceptedAtValue
+            )
+
+    if !acceptedByLifecycle then
+      measuredDatabaseStage("realtime_storage_receipt_consumption") {
+        consumeReceiptGrowth(
+          connection,
+          reservation,
+          rows = 1L,
+          bytes = RealtimeReceiptLimits.RowBytes
+        )
+      }
+      insertEventReceipt(
+        connection,
+        snapshot,
+        identity,
+        "permanently_rejected",
+        expiresAt = terminalReceiptExpiry(connection)
+      )
+      RealtimeProcessingOutcome.PermanentlyRejected
+    else
+      measuredDatabaseStage("realtime_storage_receipt_consumption") {
+        consumeReceiptGrowth(
+          connection,
+          reservation,
+          rows = 8L,
+          bytes = 2L * RealtimeReceiptLimits.RowBytes + 24L * 1024L
+        )
+      }
+      measuredDatabaseStage("realtime_logical_identity_insert") {
+        insertLogicalMeasurement(connection, snapshot, identity)
+      }
+      val write = measuredDatabaseStage("realtime_vehicle_snapshot_write") {
+        writeAdmittedSnapshot(
+          connection,
+          snapshot,
+          updateMode,
+          records,
+          Some(scopeId)
+        )
+      }
+      if write.newVehicleIdentities > 0 then
+        StorageReservationGate.consume(
+          connection,
+          reservation.reservationId,
+          "realtime_history",
+          reservation.ownerId,
+          reservation.fenceEpoch,
+          rows = 4L * write.newVehicleIdentities,
+          bytes = 32768L * write.newVehicleIdentities,
+          phase = "realtime"
+        )
+      persistTripLifecycleObservation(
+        connection,
+        scopeId,
+        observation,
+        identity,
+        lifecycleKey,
+        lifecycleState,
+        acceptedAt,
+        reservation
+      )
+      val storedOutcome =
+        if write.changedVehicles.isEmpty &&
+          write.olderOrConflictingLatestWrites > 0
+        then "stale"
+        else "applied"
+      measuredDatabaseStage("realtime_receipt_insert") {
+        insertEventReceipt(
+          connection,
+          snapshot,
+          identity,
+          storedOutcome,
+          expiresAt = identity.appendedAt.plusSeconds(
+            RealtimeReceiptLimits.vehicleRetentionSeconds
+          ),
+          capacityRows = 2,
+          capacityBytes = 2L * RealtimeReceiptLimits.RowBytes
+        )
+      }
+      if storedOutcome == "stale" then RealtimeProcessingOutcome.Stale
+      else RealtimeProcessingOutcome.Applied(write)
+
+  private def lockTripLifecycleIdentity(
+      connection: Connection,
+      key: TripInstanceKey
+  ): Unit =
+    val identity = tripLifecycleIdentity(key)
+    query(
+      connection,
+      "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))"
+    )(_.setString(1, identity))(_ => ()).headOption
+
+  private def tripLifecycleIdentity(key: TripInstanceKey): String =
+    val occurrence = key.occurrence match
+      case TripOccurrence.Scheduled       => "scheduled|-"
+      case TripOccurrence.Frequency(time) => s"frequency|${time.seconds}"
+    Vector(
+      key.trip.scheduleVersionId.datasetId.providerId.value,
+      key.trip.scheduleVersionId.datasetId.value,
+      key.trip.scheduleVersionId.value,
+      key.trip.tripId.value,
+      key.serviceDate.value.toString,
+      occurrence
+    ).map(value => s"${value.length}:$value").mkString("|")
+
+  private def readTripLifecycleState(
+      connection: Connection,
+      key: TripInstanceKey,
+      lockRow: Boolean
+  ): Option[StoredTripLifecycleState] =
+    val lock = if lockRow then " FOR UPDATE" else ""
+    val (occurrenceKind, occurrenceStart) = key.occurrence match
+      case TripOccurrence.Scheduled       => ("scheduled", None)
+      case TripOccurrence.Frequency(time) => ("frequency", Some(time.seconds))
+    query(
+      connection,
+      s"""SELECT lifecycle_state, tracking_started_at,
+         |       terminal_outcome, terminal_at,
+         |       terminal_cutoff_at, last_actual_at, last_stop_sequence,
+         |       last_stop_id, last_stop_observed_at
+         |FROM toolycity.realtime_trip_lifecycle
+         |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?
+         |  AND trip_id = ? AND service_date = ? AND occurrence_kind = ?
+         |  AND occurrence_start_seconds IS NOT DISTINCT FROM ?$lock""".stripMargin
+    ) { statement =>
+      bindTripLifecycleKey(statement, key, occurrenceKind, occurrenceStart)
+    } { result =>
+      StoredTripLifecycleState(
+        result.getString(1),
+        result.getTimestamp(2).toInstant,
+        Option(result.getString(3)),
+        Option(result.getTimestamp(4)).map(_.toInstant),
+        Option(result.getTimestamp(5)).map(_.toInstant),
+        Option(result.getTimestamp(6)).map(_.toInstant),
+        Option(result.getObject(7)).map(_ => result.getLong(7)),
+        Option(result.getString(8)),
+        Option(result.getTimestamp(9)).map(_.toInstant)
+      )
+    }.headOption
+
+  private def bindTripLifecycleKey(
+      statement: PreparedStatement,
+      key: TripInstanceKey,
+      occurrenceKind: String,
+      occurrenceStart: Option[Long],
+      startIndex: Int = 1
+  ): Unit =
+    statement.setString(
+      startIndex,
+      key.trip.scheduleVersionId.datasetId.providerId.value
+    )
+    statement.setString(
+      startIndex + 1,
+      key.trip.scheduleVersionId.datasetId.value
+    )
+    statement.setString(startIndex + 2, key.trip.scheduleVersionId.value)
+    statement.setString(startIndex + 3, key.trip.tripId.value)
+    statement.setObject(startIndex + 4, key.serviceDate.value)
+    statement.setString(startIndex + 5, occurrenceKind)
+    setOptionalLong(statement, startIndex + 6, occurrenceStart)
+
+  private def lifecycleAccepts(
+      state: StoredTripLifecycleState,
+      observedAt: Option[Instant],
+      acceptedAt: Instant
+  ): Boolean =
+    state.state match
+      case "active" | "stale" => true
+      case "terminal"         =>
+        state.terminalOutcome.contains("completed") &&
+        state.terminalAt.exists(terminalAt =>
+          observedAt.exists(value => !value.isAfter(terminalAt))
+        ) && state.terminalCutoffAt.exists(cutoff =>
+          acceptedAt.isBefore(cutoff)
+        )
+      case _ => false
+
+  private def persistTripLifecycleObservation(
+      connection: Connection,
+      scopeId: Long,
+      observation: VehicleObservation,
+      identity: ValidatedRealtimeEventIdentity,
+      lifecycleKey: Option[TripInstanceKey],
+      lifecycleState: Option[StoredTripLifecycleState],
+      acceptedAt: Option[Instant],
+      reservation: RealtimeStorageReservation
+  ): Unit =
+    (observation, lifecycleKey) match
+      case (value, Some(key)) =>
+        val persistedAt = acceptedAt.getOrElse(
+          throw new IllegalStateException(
+            "resolved trip lifecycle is missing its persistence timestamp"
+          )
+        )
+        value match
+          case positioned: PositionedVehicleObservation
+              if positioned.positionEvidence == PositionEvidence.Observed =>
+            val observedAt = positioned.metadata.observedAt
+            val stopProgress = for
+              sequence <- positioned.stopSequence
+              stopId <- positioned.stopId
+              timestamp <- observedAt
+            yield (sequence.value, stopId.value, timestamp)
+            val terminalStop = stopProgress.exists {
+              case (sequence, stopId, _) =>
+                isTerminalScheduleStop(connection, key, sequence, stopId)
+            }
+            consumeReceiptGrowth(
+              connection,
+              reservation,
+              rows = 1L,
+              bytes = 8192L
+            )
+            upsertTripLifecycleObservation(
+              connection,
+              scopeId,
+              key,
+              positioned,
+              identity,
+              stopProgress,
+              terminalStop,
+              lifecycleState,
+              persistedAt
+            )
+          case _ if lifecycleState.isEmpty =>
+            consumeReceiptGrowth(
+              connection,
+              reservation,
+              rows = 1L,
+              bytes = 4096L
+            )
+            insertInitialTripLifecycleCoverage(
+              connection,
+              scopeId,
+              key,
+              value.metadata.source,
+              identity.eventId,
+              persistedAt
+            )
+          case _ => ()
+      case _ => ()
+
+  private def insertInitialTripLifecycleCoverage(
+      connection: Connection,
+      scopeId: Long,
+      key: TripInstanceKey,
+      source: RealtimeSourceContext,
+      eventId: String,
+      acceptedAt: Instant
+  ): Unit =
+    val (occurrenceKind, occurrenceStart) = key.occurrence match
+      case TripOccurrence.Scheduled       => ("scheduled", None)
+      case TripOccurrence.Frequency(time) => ("frequency", Some(time.seconds))
+    val plannedBounds = tripLifecyclePlannedBounds(connection, key)
+    val (sourceNamespaceKind, sourceNamespaceValue) = namespace(
+      source.namespace
+    )
+    execute(
+      connection,
+      """INSERT INTO toolycity.realtime_trip_lifecycle
+        |  (provider_id, dataset_id, version_id, trip_id, service_date,
+        |   occurrence_kind, occurrence_start_seconds, lifecycle_state,
+        |   planned_start_at, planned_end_at, tracking_started_at,
+        |   accepted_observation_count, last_event_id,
+        |   last_source_dataset_id, last_source_feed_id, last_source_scope_id,
+        |   last_source_namespace_kind, last_source_namespace_value)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)""".stripMargin
+    ) { statement =>
+      bindTripLifecycleKey(statement, key, occurrenceKind, occurrenceStart)
+      setOptionalTimestamp(statement, 8, plannedBounds.map(_._1))
+      setOptionalTimestamp(statement, 9, plannedBounds.map(_._2))
+      statement.setTimestamp(10, Timestamp.from(acceptedAt))
+      statement.setString(11, eventId)
+      statement.setString(12, source.datasetId.value)
+      statement.setString(13, source.feedId.value)
+      statement.setLong(14, scopeId)
+      statement.setString(15, sourceNamespaceKind)
+      statement.setString(16, sourceNamespaceValue)
+    }
+
+  private def tripLifecyclePlannedBounds(
+      connection: Connection,
+      key: TripInstanceKey
+  ): Option[(Instant, Instant)] =
+    schedules
+      .findTrip(connection, key.trip.scheduleVersionId, key.trip.tripId)
+      .toRight(
+        new IllegalStateException("resolved lifecycle trip is unavailable")
+      )
+      .flatMap(trip =>
+        TripInstanceScheduleBounds
+          .from(trip, key)
+          .left
+          .map(error => new IllegalStateException(error.message))
+      )
+      .fold(throw _, identity)
+      .flatMap(bounds => bounds.plannedStartAt.zip(bounds.plannedEndAt))
+
+  private def isTerminalScheduleStop(
+      connection: Connection,
+      key: TripInstanceKey,
+      sequence: Long,
+      stopId: String
+  ): Boolean =
+    query(
+      connection,
+      """SELECT EXISTS (
+        |  SELECT 1
+        |  FROM toolycity.schedule_stop_time_readable AS stop_time
+        |  WHERE stop_time.provider_id = ? AND stop_time.dataset_id = ?
+        |    AND stop_time.version_id = ? AND stop_time.trip_id = ?
+        |    AND stop_time.sequence = ? AND stop_time.stop_id = ?
+        |    AND stop_time.sequence = (
+        |      SELECT max(last_stop.sequence)
+        |      FROM toolycity.schedule_stop_time_readable AS last_stop
+        |      WHERE last_stop.provider_id = stop_time.provider_id
+        |        AND last_stop.dataset_id = stop_time.dataset_id
+        |        AND last_stop.version_id = stop_time.version_id
+        |        AND last_stop.trip_id = stop_time.trip_id
+        |    )
+        |)""".stripMargin
+    ) { statement =>
+      statement.setString(
+        1,
+        key.trip.scheduleVersionId.datasetId.providerId.value
+      )
+      statement.setString(2, key.trip.scheduleVersionId.datasetId.value)
+      statement.setString(3, key.trip.scheduleVersionId.value)
+      statement.setString(4, key.trip.tripId.value)
+      statement.setLong(5, sequence)
+      statement.setString(6, stopId)
+    }(_.getBoolean(1)).headOption.getOrElse(false)
+
+  private def upsertTripLifecycleObservation(
+      connection: Connection,
+      scopeId: Long,
+      key: TripInstanceKey,
+      observation: PositionedVehicleObservation,
+      identity: ValidatedRealtimeEventIdentity,
+      stopProgress: Option[(Long, String, Instant)],
+      terminalStop: Boolean,
+      previous: Option[StoredTripLifecycleState],
+      acceptedAt: Instant
+  ): Unit =
+    val observedAt = observation.metadata.observedAt
+    val source = observation.metadata.source
+    val (sourceNamespaceKind, sourceNamespaceValue) =
+      namespace(source.namespace)
+    previous match
+      case None =>
+        insertInitialTripLifecycleObservation(
+          connection,
+          key,
+          scopeId,
+          source.datasetId.value,
+          source.feedId.value,
+          sourceNamespaceKind,
+          sourceNamespaceValue,
+          identity.eventId,
+          observedAt,
+          stopProgress
+        )
+      case Some(state) =>
+        if !lifecycleAccepts(state, observedAt, acceptedAt) then
+          throw new IllegalStateException(
+            "trip lifecycle changed after its admission lock"
+          )
+        val orderedTerminalProgress = for
+          current <- stopProgress
+          priorSequence <- state.lastStopSequence
+          priorObservedAt <- state.lastStopObservedAt
+          observed <- observedAt
+          if terminalStop && observation.stopStatus.contains(
+            VehicleStopStatus.At
+          )
+          if priorSequence < current._1 && priorObservedAt.isBefore(observed)
+          if state.lastActualAt.forall(!_.isAfter(observed))
+          if state.state == "active" || state.state == "stale"
+        yield current
+        val terminalTransition = orderedTerminalProgress.nonEmpty
+        val advancesStopProgress = stopProgress.exists { current =>
+          state.state != "terminal" &&
+          state.lastStopSequence.forall(_ < current._1) &&
+          state.lastStopObservedAt.forall(_.isBefore(current._3))
+        }
+        val reactivates =
+          state.state == "stale" && observedAt.exists { current =>
+            current.isAfter(
+              state.lastActualAt.getOrElse(state.trackingStartedAt)
+            )
+          }
+        updateTripLifecycleObservation(
+          connection,
+          key,
+          scopeId,
+          source.datasetId.value,
+          source.feedId.value,
+          sourceNamespaceKind,
+          sourceNamespaceValue,
+          identity.eventId,
+          observedAt,
+          if advancesStopProgress then stopProgress else None,
+          terminalTransition,
+          reactivates
+        )
+
+  private def insertInitialTripLifecycleObservation(
+      connection: Connection,
+      key: TripInstanceKey,
+      scopeId: Long,
+      sourceDatasetId: String,
+      sourceFeedId: String,
+      sourceNamespaceKind: String,
+      sourceNamespaceValue: String,
+      eventId: String,
+      observedAt: Option[Instant],
+      stopProgress: Option[(Long, String, Instant)]
+  ): Unit =
+    val (occurrenceKind, occurrenceStart) = key.occurrence match
+      case TripOccurrence.Scheduled       => ("scheduled", None)
+      case TripOccurrence.Frequency(time) => ("frequency", Some(time.seconds))
+    val plannedBounds = tripLifecyclePlannedBounds(connection, key)
+    execute(
+      connection,
+      """INSERT INTO toolycity.realtime_trip_lifecycle
+        |  (provider_id, dataset_id, version_id, trip_id, service_date,
+        |   occurrence_kind, occurrence_start_seconds, lifecycle_state,
+        |   planned_start_at, planned_end_at,
+        |   tracking_started_at, first_actual_at, last_actual_at,
+        |   accepted_observation_count, last_event_id,
+        |   last_source_dataset_id, last_source_feed_id, last_source_scope_id,
+        |   last_source_namespace_kind, last_source_namespace_value,
+        |   last_stop_sequence, last_stop_id, last_stop_observed_at)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, transaction_timestamp(),
+        |        ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
+    ) { statement =>
+      bindTripLifecycleKey(statement, key, occurrenceKind, occurrenceStart)
+      setOptionalTimestamp(statement, 8, plannedBounds.map(_._1))
+      setOptionalTimestamp(statement, 9, plannedBounds.map(_._2))
+      setOptionalTimestamp(statement, 10, observedAt)
+      setOptionalTimestamp(statement, 11, observedAt)
+      statement.setString(12, eventId)
+      statement.setString(13, sourceDatasetId)
+      statement.setString(14, sourceFeedId)
+      statement.setLong(15, scopeId)
+      statement.setString(16, sourceNamespaceKind)
+      statement.setString(17, sourceNamespaceValue)
+      setOptionalLong(statement, 18, stopProgress.map(_._1))
+      setOptionalString(statement, 19, stopProgress.map(_._2))
+      setOptionalTimestamp(statement, 20, stopProgress.map(_._3))
+    }
+
+  private def updateTripLifecycleObservation(
+      connection: Connection,
+      key: TripInstanceKey,
+      scopeId: Long,
+      sourceDatasetId: String,
+      sourceFeedId: String,
+      sourceNamespaceKind: String,
+      sourceNamespaceValue: String,
+      eventId: String,
+      observedAt: Option[Instant],
+      stopProgress: Option[(Long, String, Instant)],
+      terminalTransition: Boolean,
+      reactivates: Boolean
+  ): Unit =
+    val (occurrenceKind, occurrenceStart) = key.occurrence match
+      case TripOccurrence.Scheduled       => ("scheduled", None)
+      case TripOccurrence.Frequency(time) => ("frequency", Some(time.seconds))
+    val updated = executeUpdate(
+      connection,
+      """WITH evidence AS (
+        |  SELECT ?::timestamptz AS observed_at,
+        |         ?::bigint AS stop_sequence,
+        |         ?::text AS stop_id,
+        |         ?::timestamptz AS stop_observed_at,
+        |         ?::text AS event_id,
+        |         ?::text AS source_dataset_id,
+        |         ?::text AS source_feed_id,
+        |         ?::bigint AS source_scope_id,
+        |         ?::text AS source_namespace_kind,
+        |         ?::text AS source_namespace_value,
+        |         ?::boolean AS terminal_transition,
+        |         ?::boolean AS reactivates
+        |)
+        |UPDATE toolycity.realtime_trip_lifecycle AS lifecycle
+        |SET lifecycle_state = CASE
+        |      WHEN evidence.terminal_transition THEN 'terminal'
+        |      WHEN lifecycle.lifecycle_state = 'stale' AND evidence.reactivates
+        |        THEN 'active'
+        |      ELSE lifecycle.lifecycle_state
+        |    END,
+        |    first_actual_at = CASE
+        |      WHEN evidence.observed_at IS NULL THEN lifecycle.first_actual_at
+        |      WHEN lifecycle.first_actual_at IS NULL
+        |        OR evidence.observed_at < lifecycle.first_actual_at
+        |        THEN evidence.observed_at
+        |      ELSE lifecycle.first_actual_at
+        |    END,
+        |    last_actual_at = CASE
+        |      WHEN evidence.observed_at IS NULL THEN lifecycle.last_actual_at
+        |      WHEN lifecycle.last_actual_at IS NULL
+        |        OR evidence.observed_at > lifecycle.last_actual_at
+        |        THEN evidence.observed_at
+        |      ELSE lifecycle.last_actual_at
+        |    END,
+        |    accepted_observation_count = lifecycle.accepted_observation_count + 1,
+        |    last_event_id = evidence.event_id,
+        |    last_source_dataset_id = evidence.source_dataset_id,
+        |    last_source_feed_id = evidence.source_feed_id,
+        |    last_source_scope_id = evidence.source_scope_id,
+        |    last_source_namespace_kind = evidence.source_namespace_kind,
+        |    last_source_namespace_value = evidence.source_namespace_value,
+        |    last_stop_sequence = COALESCE(evidence.stop_sequence, lifecycle.last_stop_sequence),
+        |    last_stop_id = COALESCE(evidence.stop_id, lifecycle.last_stop_id),
+        |    last_stop_observed_at = COALESCE(evidence.stop_observed_at, lifecycle.last_stop_observed_at),
+        |    terminal_outcome = CASE WHEN evidence.terminal_transition
+        |      THEN 'completed' ELSE lifecycle.terminal_outcome END,
+        |    terminal_reason = CASE WHEN evidence.terminal_transition
+        |      THEN 'ordered_terminal_stop_progression' ELSE lifecycle.terminal_reason END,
+        |    terminal_at = CASE WHEN evidence.terminal_transition
+        |      THEN evidence.observed_at ELSE lifecycle.terminal_at END,
+        |    terminal_event_id = CASE WHEN evidence.terminal_transition
+        |      THEN evidence.event_id ELSE lifecycle.terminal_event_id END,
+        |    terminal_accepted_at = CASE WHEN evidence.terminal_transition
+        |      THEN transaction_timestamp() ELSE lifecycle.terminal_accepted_at END,
+        |    terminal_cutoff_at = CASE WHEN evidence.terminal_transition
+        |      THEN transaction_timestamp() + interval '30 minutes'
+        |      ELSE lifecycle.terminal_cutoff_at END,
+        |    terminal_source_dataset_id = CASE WHEN evidence.terminal_transition
+        |      THEN evidence.source_dataset_id ELSE lifecycle.terminal_source_dataset_id END,
+        |    terminal_source_feed_id = CASE WHEN evidence.terminal_transition
+        |      THEN evidence.source_feed_id ELSE lifecycle.terminal_source_feed_id END,
+        |    terminal_source_scope_id = CASE WHEN evidence.terminal_transition
+        |      THEN evidence.source_scope_id ELSE lifecycle.terminal_source_scope_id END,
+        |    terminal_source_namespace_kind = CASE WHEN evidence.terminal_transition
+        |      THEN evidence.source_namespace_kind ELSE lifecycle.terminal_source_namespace_kind END,
+        |    terminal_source_namespace_value = CASE WHEN evidence.terminal_transition
+        |      THEN evidence.source_namespace_value ELSE lifecycle.terminal_source_namespace_value END,
+        |    updated_at = transaction_timestamp()
+        |FROM evidence
+        |WHERE lifecycle.provider_id = ? AND lifecycle.dataset_id = ?
+        |  AND lifecycle.version_id = ? AND lifecycle.trip_id = ?
+        |  AND lifecycle.service_date = ? AND lifecycle.occurrence_kind = ?
+        |  AND lifecycle.occurrence_start_seconds IS NOT DISTINCT FROM ?
+        |  AND (lifecycle.lifecycle_state IN ('active', 'stale')
+        |    OR (lifecycle.lifecycle_state = 'terminal'
+        |      AND lifecycle.terminal_outcome = 'completed'
+        |      AND transaction_timestamp() < lifecycle.terminal_cutoff_at
+        |      AND evidence.observed_at IS NOT NULL
+        |      AND evidence.observed_at <= lifecycle.terminal_at))""".stripMargin
+    ) { statement =>
+      setOptionalTimestamp(statement, 1, observedAt)
+      setOptionalLong(statement, 2, stopProgress.map(_._1))
+      setOptionalString(statement, 3, stopProgress.map(_._2))
+      setOptionalTimestamp(statement, 4, stopProgress.map(_._3))
+      statement.setString(5, eventId)
+      statement.setString(6, sourceDatasetId)
+      statement.setString(7, sourceFeedId)
+      statement.setLong(8, scopeId)
+      statement.setString(9, sourceNamespaceKind)
+      statement.setString(10, sourceNamespaceValue)
+      statement.setBoolean(11, terminalTransition)
+      statement.setBoolean(12, reactivates)
+      bindTripLifecycleKey(statement, key, occurrenceKind, occurrenceStart, 13)
+    }
+    if updated != 1 then
+      throw new IllegalStateException(
+        "trip lifecycle evidence could not be committed after admission"
+      )
 
   def processTripUpdateEvent(
       snapshot: FeedSnapshot[TripUpdate],
@@ -609,44 +2270,11 @@ final class RealtimeRepository private (
       transactions.transaction { connection =>
         val vehicles = query(
           connection,
-          """SELECT intent.provider_id, intent.namespace_kind,
+          s"""SELECT intent.provider_id, intent.namespace_kind,
             |       intent.namespace_value, intent.vehicle_id,
             |       state.projection_revision, intent.projection_revision,
-            |       jsonb_build_object(
-            |         'providerId', state.provider_id,
-            |         'datasetId', state.position_dataset_id,
-            |         'namespaceKind', state.namespace_kind,
-            |         'namespace', state.namespace_value,
-            |         'vehicleId', state.vehicle_id,
-            |         'position', jsonb_build_object(
-            |           'longitude', ST_X(state.position),
-            |           'latitude', ST_Y(state.position)
-            |         ),
-            |         'positionObservedAt', state.position_observed_at,
-            |         'positionReceivedAt', state.position_received_at,
-            |         'positionEvidence', state.position_evidence,
-            |         'status', CASE WHEN state.status_observation_id IS NULL THEN NULL
-            |           ELSE jsonb_strip_nulls(jsonb_build_object(
-            |             'observedAt', state.status_observed_at,
-            |             'receivedAt', state.status_received_at,
-            |             'tripInstanceId', state.status_trip_instance_id,
-            |             'stopNamespaceKind', state.status_stop_namespace_kind,
-            |             'stopNamespace', state.status_stop_namespace_value,
-            |             'stopId', state.status_stop_id,
-            |             'stopSequence', state.status_stop_sequence,
-            |             'occupancy', state.status_occupancy,
-            |             'vehicleStopStatus', state.status_vehicle_stop_status
-            |           )) END,
-            |         'revision', state.projection_revision
-            |       )::text,
-            |       CASE WHEN GREATEST(state.position_received_at,
-            |           COALESCE(state.status_received_at, state.position_received_at))
-            |           + interval '300 seconds' > clock_timestamp()
-            |         THEN GREATEST(0, LEAST(300000, FLOOR(EXTRACT(EPOCH FROM
-            |           GREATEST(state.position_received_at,
-            |             COALESCE(state.status_received_at, state.position_received_at))
-            |           + interval '300 seconds' - clock_timestamp()) * 1000)::bigint))
-            |         ELSE 0 END,
+            |       ${VehicleProjectionPayloadSql},
+            |       ${VehicleProjectionTtlSql},
             |       intent.requested_at
             |FROM toolycity.realtime_projection_intent AS intent
             |JOIN toolycity.realtime_latest_vehicle_state AS state
@@ -666,7 +2294,7 @@ final class RealtimeRepository private (
             ),
             result.getLong(5),
             result.getLong(6),
-            Some(result.getString(7)),
+            Option(result.getString(7)),
             result.getLong(8),
             result.getTimestamp(9).toInstant
           )
@@ -862,41 +2490,8 @@ final class RealtimeRepository private (
       s"""SELECT intent.provider_id, intent.namespace_kind,
          |       intent.namespace_value, intent.vehicle_id,
          |       state.projection_revision, intent.projection_revision,
-         |       jsonb_build_object(
-         |         'providerId', state.provider_id,
-         |         'datasetId', state.position_dataset_id,
-         |         'namespaceKind', state.namespace_kind,
-         |         'namespace', state.namespace_value,
-         |         'vehicleId', state.vehicle_id,
-         |         'position', jsonb_build_object(
-         |           'longitude', ST_X(state.position),
-         |           'latitude', ST_Y(state.position)
-         |         ),
-         |         'positionObservedAt', state.position_observed_at,
-         |         'positionReceivedAt', state.position_received_at,
-         |         'positionEvidence', state.position_evidence,
-         |         'status', CASE WHEN state.status_observation_id IS NULL THEN NULL
-         |           ELSE jsonb_strip_nulls(jsonb_build_object(
-         |             'observedAt', state.status_observed_at,
-         |             'receivedAt', state.status_received_at,
-         |             'tripInstanceId', state.status_trip_instance_id,
-         |             'stopNamespaceKind', state.status_stop_namespace_kind,
-         |             'stopNamespace', state.status_stop_namespace_value,
-         |             'stopId', state.status_stop_id,
-         |             'stopSequence', state.status_stop_sequence,
-         |             'occupancy', state.status_occupancy,
-         |             'vehicleStopStatus', state.status_vehicle_stop_status
-         |           )) END,
-         |         'revision', state.projection_revision
-         |       )::text,
-         |       CASE WHEN GREATEST(state.position_received_at,
-         |           COALESCE(state.status_received_at, state.position_received_at))
-         |           + interval '300 seconds' > clock_timestamp()
-         |         THEN GREATEST(0, LEAST(300000, FLOOR(EXTRACT(EPOCH FROM
-         |           GREATEST(state.position_received_at,
-         |             COALESCE(state.status_received_at, state.position_received_at))
-         |           + interval '300 seconds' - clock_timestamp()) * 1000)::bigint))
-         |         ELSE 0 END,
+         |       ${VehicleProjectionPayloadSql},
+         |       ${VehicleProjectionTtlSql},
          |       intent.requested_at
          |FROM toolycity.realtime_projection_intent AS intent
          |JOIN toolycity.realtime_latest_vehicle_state AS state
@@ -921,7 +2516,7 @@ final class RealtimeRepository private (
         ),
         result.getLong(5),
         result.getLong(6),
-        Some(result.getString(7)),
+        Option(result.getString(7)),
         result.getLong(8),
         result.getTimestamp(9).toInstant
       )
@@ -1126,43 +2721,15 @@ final class RealtimeRepository private (
           s"""SELECT state.provider_id, state.namespace_kind,
              |       state.namespace_value, state.vehicle_id,
              |       state.projection_revision,
-             |       jsonb_build_object(
-             |         'providerId', state.provider_id,
-             |         'datasetId', state.position_dataset_id,
-             |         'namespaceKind', state.namespace_kind,
-             |         'namespace', state.namespace_value,
-             |         'vehicleId', state.vehicle_id,
-             |         'position', jsonb_build_object(
-             |           'longitude', ST_X(state.position),
-             |           'latitude', ST_Y(state.position)
-             |         ),
-             |         'positionObservedAt', state.position_observed_at,
-             |         'positionReceivedAt', state.position_received_at,
-             |         'positionEvidence', state.position_evidence,
-             |         'status', CASE WHEN state.status_observation_id IS NULL THEN NULL
-             |           ELSE jsonb_strip_nulls(jsonb_build_object(
-             |             'observedAt', state.status_observed_at,
-             |             'receivedAt', state.status_received_at,
-             |             'tripInstanceId', state.status_trip_instance_id,
-             |             'stopNamespaceKind', state.status_stop_namespace_kind,
-             |             'stopNamespace', state.status_stop_namespace_value,
-             |             'stopId', state.status_stop_id,
-             |             'stopSequence', state.status_stop_sequence,
-             |             'occupancy', state.status_occupancy,
-             |             'vehicleStopStatus', state.status_vehicle_stop_status
-             |           )) END,
-             |         'revision', state.projection_revision
-             |       )::text,
-             |       GREATEST(0, LEAST(300000, FLOOR(EXTRACT(EPOCH FROM
-             |         GREATEST(state.position_received_at,
-             |           COALESCE(state.status_received_at, state.position_received_at))
-             |         + interval '300 seconds' - clock_timestamp()) * 1000)::bigint)),
+             |       ${VehicleProjectionPayloadSql},
+             |       ${VehicleProjectionTtlSql},
              |       GREATEST(state.position_received_at,
              |         COALESCE(state.status_received_at, state.position_received_at))
              |FROM toolycity.realtime_latest_vehicle_state AS state
-             |WHERE GREATEST(state.position_received_at,
-             |      COALESCE(state.status_received_at, state.position_received_at))
-             |    + interval '300 seconds' > clock_timestamp()
+             |WHERE ((state.position_observation_id IS NOT NULL
+             |        AND state.position_received_at + interval '300 seconds' > clock_timestamp())
+             |   OR (state.status_observation_id IS NOT NULL
+             |       AND state.status_received_at + interval '300 seconds' > clock_timestamp()))
              |  $afterCondition
              |ORDER BY state.provider_id, state.namespace_kind,
              |         state.namespace_value, state.vehicle_id
@@ -1187,7 +2754,7 @@ final class RealtimeRepository private (
             ),
             revision,
             revision,
-            Some(result.getString(6)),
+            Option(result.getString(6)),
             result.getLong(7),
             result.getTimestamp(8).toInstant
           )
@@ -1748,6 +3315,12 @@ final class RealtimeRepository private (
           new IllegalArgumentException("realtime event identity is invalid")
         )
       case Some(validated) =>
+        val lifecycleCancellations = typedLifecycleCancellations(typedWrite)
+        val lifecycleReferences = typedLifecycleReferences(typedWrite)
+        val cancellationKeys = lifecycleCancellations.map(_._1).toSet
+        val newLifecycleCapacity = lifecycleReferences.count { case (key, _) =>
+          !cancellationKeys.contains(key)
+        }
         val payloadBytes =
           typedWrite.toVector.flatMap(_.entities).foldLeft(0L) {
             case (total, entity) =>
@@ -1794,6 +3367,8 @@ final class RealtimeRepository private (
                 then 1L
                 else
                   2L + createsCapacity.toLong +
+                    lifecycleCancellations.size.toLong +
+                    newLifecycleCapacity.toLong +
                     (if needsReplacementCapacity then activeRows.toLong else 0L)
               val reserveBytes =
                 if initialDecision == ExistingRealtimeReceipt.RecordConflict
@@ -1801,6 +3376,8 @@ final class RealtimeRepository private (
                 else
                   2L * RealtimeReceiptLimits.RowBytes +
                     2L * payloadBytes +
+                    lifecycleCancellations.size.toLong * 2048L +
+                    newLifecycleCapacity.toLong * 4096L +
                     (if needsReplacementCapacity then activeRows.toLong * 256L
                      else 0L)
               admission
@@ -1908,59 +3485,719 @@ final class RealtimeRepository private (
                                   )
                                   RealtimeProcessingOutcome.Conflict
                                 case None =>
-                                  consumeReceiptGrowth(
-                                    connection,
-                                    reservation,
-                                    rows = 1L,
-                                    bytes = RealtimeReceiptLimits.RowBytes
-                                  )
-                                  insertLogicalMeasurement(
-                                    connection,
-                                    snapshot,
-                                    validated
-                                  )
-                                  val write = typedWrite.fold(
-                                    RealtimeSnapshotWriteResult(0, 0, 0, 0L)
-                                  )(value =>
-                                    writeTypedSnapshot(
-                                      connection,
-                                      snapshot,
-                                      validated,
-                                      value,
-                                      reservation
-                                    )
-                                  )
-                                  val outcome =
-                                    if write.revision < 0L then "stale"
-                                    else "applied"
-                                  consumeReceiptGrowth(
-                                    connection,
-                                    reservation,
-                                    rows = 1L,
-                                    bytes = RealtimeReceiptLimits.RowBytes
-                                  )
-                                  insertEventReceipt(
+                                  processNewTypedEvent(
                                     connection,
                                     snapshot,
                                     validated,
-                                    outcome,
-                                    validated.appendedAt.plusSeconds(
-                                      RealtimeReceiptLimits.snapshotRetentionSeconds
-                                    ),
-                                    capacityRows = 2,
-                                    capacityBytes =
-                                      2L * RealtimeReceiptLimits.RowBytes
+                                    typedWrite,
+                                    lifecycleReferences,
+                                    lifecycleCancellations,
+                                    reservation
                                   )
-                                  if outcome == "stale" then
-                                    RealtimeProcessingOutcome.Stale
-                                  else
-                                    RealtimeProcessingOutcome.AppliedSnapshot(
-                                      write
-                                    )
                     }
                     .flatTap(_ => reservation.commit(0L, 0L))
                 }
           }
+
+  private def typedLifecycleCancellations(
+      typedWrite: Option[TypedSnapshotWrite]
+  ): Vector[(TripInstanceKey, TypedEntityWrite)] =
+    typedWrite.toVector
+      .flatMap(_.entities)
+      .flatMap { entity =>
+        if !entity.relationship.contains(SourceTripRelationship.Canceled) then
+          None
+        else
+          entity.tripReference.flatMap { reference =>
+            reference.status match
+              case TripReferenceStatus.Resolved(key) => Some(key -> entity)
+              case _                                 => None
+          }
+      }
+      .groupMap(_._1)(_._2)
+      .toVector
+      .map { case (key, entities) =>
+        val cancellation = entities.maxBy(entity =>
+          (
+            entity.observedAt
+              .map(value => (value.getEpochSecond, value.getNano))
+              .getOrElse((Long.MinValue, 0)),
+            entity.entityKey
+          )
+        )
+        key -> cancellation
+      }
+      .sortBy(pair => tripLifecycleIdentity(pair._1))
+
+  private def typedLifecycleReferences(
+      typedWrite: Option[TypedSnapshotWrite]
+  ): Vector[(TripInstanceKey, TypedEntityWrite)] =
+    typedWrite.toVector
+      .flatMap(_.entities)
+      .flatMap { entity =>
+        entity.tripReference.flatMap { reference =>
+          reference.status match
+            case TripReferenceStatus.Resolved(key) => Some(key -> entity)
+            case TripReferenceStatus.Unresolved(_) |
+                TripReferenceStatus.Ambiguous(_, _) =>
+              None
+        }
+      }
+      .groupMap(_._1)(_._2)
+      .toVector
+      .map { case (key, entities) => key -> entities.minBy(_.entityKey) }
+      .sortBy(pair => tripLifecycleIdentity(pair._1))
+
+  private def processNewTypedEvent[A <: RealtimeCandidate](
+      connection: Connection,
+      snapshot: FeedSnapshot[A],
+      identity: ValidatedRealtimeEventIdentity,
+      typedWrite: Option[TypedSnapshotWrite],
+      lifecycleReferences: Vector[(TripInstanceKey, TypedEntityWrite)],
+      lifecycleCancellations: Vector[(TripInstanceKey, TypedEntityWrite)],
+      reservation: RealtimeStorageReservation
+  ): RealtimeProcessingOutcome =
+    val cancellationKeys = lifecycleCancellations.map(_._1).toSet
+    lockTripLifecycleReferences(
+      connection,
+      lifecycleReferences,
+      lifecycleCancellations,
+      typedWrite.toVector
+        .flatMap(_.entities)
+        .filter(_.tripReference.exists {
+          _.status match
+            case TripReferenceStatus.Resolved(_) => true
+            case TripReferenceStatus.Unresolved(_) |
+                TripReferenceStatus.Ambiguous(_, _) =>
+              false
+        })
+    ) match
+      case None =>
+        consumeReceiptGrowth(
+          connection,
+          reservation,
+          rows = 1L,
+          bytes = RealtimeReceiptLimits.RowBytes
+        )
+        insertEventReceipt(
+          connection,
+          snapshot,
+          identity,
+          "permanently_rejected",
+          terminalReceiptExpiry(connection)
+        )
+        RealtimeProcessingOutcome.PermanentlyRejected
+      case Some(admission) =>
+        val rejectedEntityKeys = typedWrite.toVector
+          .flatMap(_.entities)
+          .filter(entity =>
+            entity.tripReference.exists(_.status match
+              case TripReferenceStatus.Resolved(key) =>
+                admission.rejectedTripKeys.contains(key)
+              case TripReferenceStatus.Unresolved(_) |
+                  TripReferenceStatus.Ambiguous(_, _) =>
+                false)
+          )
+          .map(_.entityKey)
+          .toSet
+        val admittedWrite = typedWrite.map(write =>
+          write.copy(
+            completeness =
+              if rejectedEntityKeys.nonEmpty then SnapshotCompleteness.Partial
+              else write.completeness,
+            hasDiagnostics =
+              write.hasDiagnostics || rejectedEntityKeys.nonEmpty,
+            entities = write.entities.filterNot(entity =>
+              rejectedEntityKeys.contains(entity.entityKey)
+            )
+          )
+        )
+        consumeReceiptGrowth(
+          connection,
+          reservation,
+          rows = 1L,
+          bytes = RealtimeReceiptLimits.RowBytes
+        )
+        insertLogicalMeasurement(connection, snapshot, identity)
+        val write = admittedWrite.fold(
+          RealtimeSnapshotWriteResult(0, 0, 0, 0L)
+        )(value =>
+          writeTypedSnapshot(
+            connection,
+            snapshot,
+            identity,
+            value,
+            reservation,
+            rejectedEntityKeys
+          )
+        )
+        val outcome = if write.revision < 0L then "stale" else "applied"
+        val lockedCancellations = admission.acceptedReferences.filter(
+          reference => cancellationKeys.contains(reference.key)
+        )
+        if outcome == "applied" && lockedCancellations.nonEmpty then
+          persistTripUpdateCancellations(
+            connection,
+            snapshot,
+            identity,
+            lockedCancellations,
+            reservation
+          )
+        if outcome == "applied" then
+          val lifecycleCoverage =
+            admission.acceptedReferences.filter(reference =>
+              reference.previous.isEmpty &&
+                !cancellationKeys.contains(reference.key)
+            )
+          persistTypedLifecycleCoverage(
+            connection,
+            snapshot,
+            identity,
+            lifecycleCoverage,
+            reservation
+          )
+        consumeReceiptGrowth(
+          connection,
+          reservation,
+          rows = 1L,
+          bytes = RealtimeReceiptLimits.RowBytes
+        )
+        insertEventReceipt(
+          connection,
+          snapshot,
+          identity,
+          outcome,
+          identity.appendedAt.plusSeconds(
+            RealtimeReceiptLimits.snapshotRetentionSeconds
+          ),
+          capacityRows = 2,
+          capacityBytes = 2L * RealtimeReceiptLimits.RowBytes
+        )
+        if outcome == "stale" then RealtimeProcessingOutcome.Stale
+        else
+          RealtimeProcessingOutcome.AppliedSnapshot(
+            write.copy(rejectedEntities = rejectedEntityKeys.size)
+          )
+
+  private def lockTripLifecycleReferences(
+      connection: Connection,
+      references: Vector[(TripInstanceKey, TypedEntityWrite)],
+      cancellations: Vector[(TripInstanceKey, TypedEntityWrite)],
+      tripEntities: Vector[TypedEntityWrite]
+  ): Option[TripLifecycleAdmission] =
+    val cancellationByKey = cancellations.toVector
+      .groupMap(_._1)(_._2)
+      .view
+      .mapValues(
+        _.maxBy(entity =>
+          (
+            entity.observedAt
+              .map(value => (value.getEpochSecond, value.getNano))
+              .getOrElse((Long.MinValue, 0)),
+            entity.entityKey
+          )
+        )
+      )
+      .toMap
+    val ordered = references
+      .map { case (key, entity) =>
+        key -> cancellationByKey.getOrElse(key, entity)
+      }
+      .sortBy(pair => tripLifecycleIdentity(pair._1))
+    ordered.foreach(pair => lockTripLifecycleIdentity(connection, pair._1))
+    val acceptedAt =
+      query(connection, "SELECT transaction_timestamp()")(_ => ())(
+        _.getTimestamp(1).toInstant
+      ).head
+    val locked = ordered.map { case (key, entity) =>
+      val previous = readTripLifecycleState(connection, key, lockRow = true)
+      LockedTripReference(key, entity, previous, acceptedAt)
+    }
+    val futureEvidenceIsBounded = tripEntities.forall(_.observedAt.forall {
+      _.compareTo(acceptedAt.plusSeconds(5L * 60L)) <= 0
+    })
+    val (accepted, rejected) = locked.partition { reference =>
+      val isCancellation = cancellationByKey.contains(reference.key)
+      val cancellationAt = reference.entity.observedAt.getOrElse(acceptedAt)
+      val cancellationIsOrdered = !isCancellation ||
+        reference.previous
+          .flatMap(_.lastActualAt)
+          .forall(lastActualAt => !cancellationAt.isBefore(lastActualAt))
+      val lifecycleAllowsWrite = reference.previous match
+        case Some(state) =>
+          state.state == "active" || state.state == "stale" ||
+          (isCancellation && state.state == "terminal" &&
+            state.terminalOutcome.contains("cancelled"))
+        case None =>
+          TripLifecycleReplayEligibility.acceptsUnseenInstance(
+            reference.key,
+            reference.acceptedAt
+          )
+      lifecycleAllowsWrite && cancellationIsOrdered
+    }
+    Option.when(futureEvidenceIsBounded) {
+      TripLifecycleAdmission(accepted, rejected.map(_.key).toSet)
+    }
+
+  private def persistTypedLifecycleCoverage[A <: RealtimeCandidate](
+      connection: Connection,
+      snapshot: FeedSnapshot[A],
+      identity: ValidatedRealtimeEventIdentity,
+      references: Vector[LockedTripReference],
+      reservation: RealtimeStorageReservation
+  ): Unit =
+    if references.nonEmpty then
+      val scopeId = snapshotScopeId(connection, snapshot.scope)
+      references.foreach { reference =>
+        val source = RealtimeSourceContext
+          .from(
+            snapshot.scope.datasetId,
+            reference.entity.sourceNamespace,
+            snapshot.scope.feedId
+          )
+          .fold(
+            error => throw new RealtimePersistenceRejected(InvalidStoredData),
+            source => source
+          )
+        consumeReceiptGrowth(
+          connection,
+          reservation,
+          rows = 1L,
+          bytes = 4096L
+        )
+        insertInitialTripLifecycleCoverage(
+          connection,
+          scopeId,
+          reference.key,
+          source,
+          identity.eventId,
+          reference.acceptedAt
+        )
+      }
+
+  private def persistTripUpdateCancellations[A <: RealtimeCandidate](
+      connection: Connection,
+      snapshot: FeedSnapshot[A],
+      identity: ValidatedRealtimeEventIdentity,
+      cancellations: Vector[LockedTripReference],
+      reservation: RealtimeStorageReservation
+  ): Unit =
+    val updates = cancellations.filterNot(
+      _.previous.exists(state =>
+        state.state == "terminal" &&
+          state.terminalOutcome.contains("cancelled")
+      )
+    )
+    if updates.nonEmpty then
+      consumeReceiptGrowth(
+        connection,
+        reservation,
+        rows = updates.size.toLong,
+        bytes = updates.size.toLong * 2048L
+      )
+      updates.foreach { cancellation =>
+        persistTripUpdateCancellation(
+          connection,
+          snapshot,
+          identity.eventId,
+          cancellation
+        )
+      }
+
+  private def persistTripUpdateCancellation[A <: RealtimeCandidate](
+      connection: Connection,
+      snapshot: FeedSnapshot[A],
+      eventId: String,
+      cancellation: LockedTripReference
+  ): Unit =
+    val sourceDatasetId = snapshot.scope.datasetId.value
+    val sourceFeedId = snapshot.scope.feedId.value
+    val (sourceNamespaceKind, sourceNamespaceValue) =
+      namespace(snapshot.scope.identityNamespace)
+    val sourceScopeId = snapshotScopeId(connection, snapshot.scope)
+    val terminalAt = cancellation.entity.observedAt.getOrElse(
+      cancellation.acceptedAt
+    )
+    cancellation.previous match
+      case None =>
+        val (occurrenceKind, occurrenceStart) =
+          cancellation.key.occurrence match
+            case TripOccurrence.Scheduled       => ("scheduled", None)
+            case TripOccurrence.Frequency(time) =>
+              ("frequency", Some(time.seconds))
+        execute(
+          connection,
+          """INSERT INTO toolycity.realtime_trip_lifecycle
+            |  (provider_id, dataset_id, version_id, trip_id, service_date,
+            |   occurrence_kind, occurrence_start_seconds, lifecycle_state,
+            |   tracking_started_at, accepted_observation_count, last_event_id,
+            |   last_source_dataset_id, last_source_feed_id, last_source_scope_id,
+            |   last_source_namespace_kind, last_source_namespace_value,
+            |   terminal_outcome, terminal_reason, terminal_at, terminal_event_id,
+            |   terminal_accepted_at, terminal_cutoff_at,
+            |   terminal_source_dataset_id, terminal_source_feed_id,
+            |   terminal_source_scope_id, terminal_source_namespace_kind,
+            |   terminal_source_namespace_value)
+            |VALUES (?, ?, ?, ?, ?, ?, ?, 'terminal', ?, 0, ?, ?, ?, ?, ?, ?,
+            |        'cancelled', 'authoritative_cancellation', ?, ?, ?,
+            |        ?, ?, ?, ?, ?, ?)""".stripMargin
+        ) { statement =>
+          bindTripLifecycleKey(
+            statement,
+            cancellation.key,
+            occurrenceKind,
+            occurrenceStart
+          )
+          statement.setTimestamp(8, Timestamp.from(cancellation.acceptedAt))
+          statement.setString(9, eventId)
+          statement.setString(10, sourceDatasetId)
+          statement.setString(11, sourceFeedId)
+          statement.setLong(12, sourceScopeId)
+          statement.setString(13, sourceNamespaceKind)
+          statement.setString(14, sourceNamespaceValue)
+          statement.setTimestamp(15, Timestamp.from(terminalAt))
+          statement.setString(16, eventId)
+          statement.setTimestamp(17, Timestamp.from(cancellation.acceptedAt))
+          statement.setTimestamp(
+            18,
+            Timestamp.from(cancellation.acceptedAt.plusSeconds(30 * 60L))
+          )
+          statement.setString(19, sourceDatasetId)
+          statement.setString(20, sourceFeedId)
+          statement.setLong(21, sourceScopeId)
+          statement.setString(22, sourceNamespaceKind)
+          statement.setString(23, sourceNamespaceValue)
+        }
+      case Some(state) if state.state == "active" || state.state == "stale" =>
+        val (occurrenceKind, occurrenceStart) =
+          cancellation.key.occurrence match
+            case TripOccurrence.Scheduled       => ("scheduled", None)
+            case TripOccurrence.Frequency(time) =>
+              ("frequency", Some(time.seconds))
+        val updated = executeUpdate(
+          connection,
+          """UPDATE toolycity.realtime_trip_lifecycle
+            |SET lifecycle_state = 'terminal',
+            |    last_event_id = ?,
+            |    last_source_dataset_id = ?,
+            |    last_source_feed_id = ?,
+            |    last_source_scope_id = ?,
+            |    last_source_namespace_kind = ?,
+            |    last_source_namespace_value = ?,
+            |    terminal_outcome = 'cancelled',
+            |    terminal_reason = 'authoritative_cancellation',
+            |    terminal_at = ?,
+            |    terminal_event_id = ?,
+            |    terminal_accepted_at = ?,
+            |    terminal_cutoff_at = ?,
+            |    terminal_source_dataset_id = ?,
+            |    terminal_source_feed_id = ?,
+            |    terminal_source_scope_id = ?,
+            |    terminal_source_namespace_kind = ?,
+            |    terminal_source_namespace_value = ?,
+            |    updated_at = transaction_timestamp()
+            |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?
+            |  AND trip_id = ? AND service_date = ? AND occurrence_kind = ?
+            |  AND occurrence_start_seconds IS NOT DISTINCT FROM ?
+            |  AND lifecycle_state IN ('active', 'stale')""".stripMargin
+        ) { statement =>
+          statement.setString(1, eventId)
+          statement.setString(2, sourceDatasetId)
+          statement.setString(3, sourceFeedId)
+          statement.setLong(4, sourceScopeId)
+          statement.setString(5, sourceNamespaceKind)
+          statement.setString(6, sourceNamespaceValue)
+          statement.setTimestamp(7, Timestamp.from(terminalAt))
+          statement.setString(8, eventId)
+          statement.setTimestamp(9, Timestamp.from(cancellation.acceptedAt))
+          statement.setTimestamp(
+            10,
+            Timestamp.from(cancellation.acceptedAt.plusSeconds(30 * 60L))
+          )
+          statement.setString(11, sourceDatasetId)
+          statement.setString(12, sourceFeedId)
+          statement.setLong(13, sourceScopeId)
+          statement.setString(14, sourceNamespaceKind)
+          statement.setString(15, sourceNamespaceValue)
+          bindTripLifecycleKey(
+            statement,
+            cancellation.key,
+            occurrenceKind,
+            occurrenceStart,
+            16
+          )
+        }
+        if updated != 1 then
+          throw new IllegalStateException(
+            "trip lifecycle cancellation lost its admission lock"
+          )
+      case Some(_) => ()
+
+  def finalizeDueTripLifecycles(
+      maximumRows: Int = 64
+  ): IO[TripLifecycleFinalizationBatch] =
+    if maximumRows <= 0 || maximumRows > 100 then
+      IO.raiseError(
+        new IllegalArgumentException(
+          "trip lifecycle finalization limit is invalid"
+        )
+      )
+    else
+      countDueTripLifecycles(maximumRows).flatMap { due =>
+        if due.count == 0 then
+          transactions
+            .transaction(connection => tripLifecycleOldestDueAge(connection))
+            .map(age => TripLifecycleFinalizationBatch(0, age.nonEmpty, age))
+        else
+          val dueCount = due.count
+          val rowsPerFinalization = 2L
+          val bytesPerFinalization = 16_384L
+          val reservedRows = Math.multiplyExact(
+            dueCount.toLong,
+            rowsPerFinalization
+          )
+          val reservedBytes = Math.multiplyExact(
+            dueCount.toLong,
+            bytesPerFinalization
+          )
+          withRetentionAdmission(reservedRows, reservedBytes) {
+            (reservation, operationKind) =>
+              transactions
+                .transaction { connection =>
+                  StorageReservationGate.assertActive(
+                    connection,
+                    reservation.reservationId,
+                    operationKind,
+                    reservation.ownerId,
+                    reservation.fenceEpoch
+                  )
+                  val lifecycleIds = query(
+                    connection,
+                    """SELECT lifecycle_id
+                      |FROM toolycity.realtime_trip_lifecycle AS lifecycle
+                      |WHERE lifecycle.lifecycle_state = 'terminal'
+                      |  AND lifecycle.terminal_cutoff_at <= ?
+                      |ORDER BY lifecycle.terminal_cutoff_at, lifecycle.lifecycle_id
+                      |LIMIT ? FOR UPDATE SKIP LOCKED""".stripMargin
+                  ) { statement =>
+                    statement.setTimestamp(1, Timestamp.from(due.cutoff))
+                    statement.setInt(2, dueCount)
+                  }(_.getLong(1))
+                  if lifecycleIds.nonEmpty then
+                    val actualRows = Math.multiplyExact(
+                      lifecycleIds.size.toLong,
+                      rowsPerFinalization
+                    )
+                    val actualBytes = Math.multiplyExact(
+                      lifecycleIds.size.toLong,
+                      bytesPerFinalization
+                    )
+                    StorageReservationGate.consume(
+                      connection,
+                      reservation.reservationId,
+                      operationKind,
+                      reservation.ownerId,
+                      reservation.fenceEpoch,
+                      actualRows,
+                      actualBytes,
+                      "realtime"
+                    )
+                    lifecycleIds.foreach(lifecycleId =>
+                      finalizeTripLifecycleSummary(
+                        connection,
+                        lifecycleId,
+                        due.cutoff
+                      )
+                    )
+                  val oldestDueAge = tripLifecycleOldestDueAge(connection)
+                  TripLifecycleFinalizationBatch(
+                    lifecycleIds.size,
+                    oldestDueAge.nonEmpty,
+                    oldestDueAge
+                  )
+                }
+                .flatTap(batch =>
+                  reservation.commit(
+                    Math.multiplyExact(
+                      batch.finalized.toLong,
+                      rowsPerFinalization
+                    ),
+                    Math.multiplyExact(
+                      batch.finalized.toLong,
+                      bytesPerFinalization
+                    )
+                  )
+                )
+          }.flatMap {
+            case Right(batch) => IO.pure(batch)
+            case Left(denied) => IO.raiseError(denied)
+          }
+      }
+
+  private def countDueTripLifecycles(
+      maximumRows: Int
+  ): IO[DueTripLifecycleFinalization] =
+    transactions.transaction { connection =>
+      val cutoff = query(
+        connection,
+        "SELECT clock_timestamp()"
+      )(_ => ())(_.getTimestamp(1).toInstant).head
+      val count = query(
+        connection,
+        """SELECT count(*)::integer
+          |FROM (
+          |  SELECT lifecycle_id
+          |  FROM toolycity.realtime_trip_lifecycle
+          |  WHERE lifecycle_state = 'terminal'
+          |    AND terminal_cutoff_at <= ?
+          |  ORDER BY terminal_cutoff_at, lifecycle_id
+          |  LIMIT ?
+          |) AS due""".stripMargin
+      ) { statement =>
+        statement.setTimestamp(1, Timestamp.from(cutoff))
+        statement.setInt(2, maximumRows)
+      }(_.getInt(1)).headOption.getOrElse(0)
+      DueTripLifecycleFinalization(cutoff, count)
+    }
+
+  private def tripLifecycleOldestDueAge(
+      connection: Connection
+  ): Option[Long] =
+    query(
+      connection,
+      """SELECT CASE WHEN min(terminal_cutoff_at) IS NULL THEN NULL
+        |  ELSE floor(greatest(0, extract(epoch FROM
+        |    (clock_timestamp() - min(terminal_cutoff_at)))))::bigint END
+        |FROM toolycity.realtime_trip_lifecycle
+        |WHERE lifecycle_state = 'terminal'
+        |  AND terminal_cutoff_at <= clock_timestamp()""".stripMargin
+    )(_ => ()) { result =>
+      Option(result.getObject(1)).map(_ => result.getLong(1))
+    }.headOption.flatten
+
+  private def finalizeTripLifecycleSummary(
+      connection: Connection,
+      lifecycleId: Long,
+      finalizedAt: Instant
+  ): Unit =
+    execute(
+      connection,
+      """INSERT INTO toolycity.realtime_trip_summary
+        |  (provider_id, dataset_id, version_id, trip_id, service_date,
+        |   occurrence_kind, occurrence_start_seconds, terminal_outcome,
+        |   terminal_reason, planned_start_at, planned_end_at,
+        |   first_actual_at, last_actual_at,
+        |   accepted_observation_count, actual_span_microseconds, terminal_at,
+        |   terminal_event_id, terminal_accepted_at,
+        |   terminal_source_dataset_id, terminal_source_feed_id,
+        |   terminal_source_scope_id, terminal_source_namespace_kind,
+        |   terminal_source_namespace_value, finalized_at, expires_at)
+        |SELECT provider_id, dataset_id, version_id, trip_id, service_date,
+        |       occurrence_kind, occurrence_start_seconds, terminal_outcome,
+        |       terminal_reason, planned_start_at, planned_end_at,
+        |       first_actual_at, last_actual_at,
+        |       accepted_observation_count,
+        |       CASE WHEN first_actual_at IS NULL THEN NULL
+        |         ELSE (extract(epoch FROM (last_actual_at - first_actual_at))
+        |           * 1000000)::bigint END,
+        |       terminal_at, terminal_event_id, terminal_accepted_at,
+        |       terminal_source_dataset_id, terminal_source_feed_id,
+        |       terminal_source_scope_id, terminal_source_namespace_kind,
+         |       terminal_source_namespace_value, ?,
+         |       ?::timestamptz + (?::double precision * interval '1 second')
+        |FROM toolycity.realtime_trip_lifecycle
+        |WHERE lifecycle_id = ? AND lifecycle_state = 'terminal'
+        |  AND terminal_cutoff_at <= ?
+        |ON CONFLICT ON CONSTRAINT realtime_trip_summary_instance_unique
+        |DO NOTHING""".stripMargin
+    ) { statement =>
+      statement.setTimestamp(1, Timestamp.from(finalizedAt))
+      statement.setTimestamp(2, Timestamp.from(finalizedAt))
+      statement.setLong(
+        3,
+        TripLifecyclePolicy.DefaultSummaryRetention.getSeconds
+      )
+      statement.setLong(4, lifecycleId)
+      statement.setTimestamp(5, Timestamp.from(finalizedAt))
+    }
+    val exactSummaryExists = query(
+      connection,
+      """SELECT EXISTS (
+        |  SELECT 1
+        |  FROM toolycity.realtime_trip_summary AS summary
+        |  JOIN toolycity.realtime_trip_lifecycle AS lifecycle
+        |    ON summary.provider_id = lifecycle.provider_id
+        |   AND summary.dataset_id = lifecycle.dataset_id
+        |   AND summary.version_id = lifecycle.version_id
+        |   AND summary.trip_id = lifecycle.trip_id
+        |   AND summary.service_date = lifecycle.service_date
+        |   AND summary.occurrence_kind = lifecycle.occurrence_kind
+        |   AND summary.occurrence_start_seconds IS NOT DISTINCT FROM
+        |       lifecycle.occurrence_start_seconds
+        |  WHERE lifecycle.lifecycle_id = ?
+        |    AND summary.terminal_outcome = lifecycle.terminal_outcome
+        |    AND summary.terminal_reason = lifecycle.terminal_reason
+        |    AND summary.planned_start_at IS NOT DISTINCT FROM lifecycle.planned_start_at
+        |    AND summary.planned_end_at IS NOT DISTINCT FROM lifecycle.planned_end_at
+        |    AND summary.first_actual_at IS NOT DISTINCT FROM lifecycle.first_actual_at
+        |    AND summary.last_actual_at IS NOT DISTINCT FROM lifecycle.last_actual_at
+        |    AND summary.accepted_observation_count = lifecycle.accepted_observation_count
+        |    AND summary.actual_span_microseconds IS NOT DISTINCT FROM
+        |      CASE WHEN lifecycle.first_actual_at IS NULL THEN NULL
+        |        ELSE (extract(epoch FROM
+        |          (lifecycle.last_actual_at - lifecycle.first_actual_at))
+        |          * 1000000)::bigint END
+        |    AND summary.terminal_at = lifecycle.terminal_at
+        |    AND summary.terminal_event_id IS NOT DISTINCT FROM lifecycle.terminal_event_id
+        |    AND summary.terminal_accepted_at = lifecycle.terminal_accepted_at
+        |    AND summary.terminal_source_dataset_id IS NOT DISTINCT FROM lifecycle.terminal_source_dataset_id
+        |    AND summary.terminal_source_feed_id IS NOT DISTINCT FROM lifecycle.terminal_source_feed_id
+        |    AND summary.terminal_source_scope_id IS NOT DISTINCT FROM lifecycle.terminal_source_scope_id
+        |    AND summary.terminal_source_namespace_kind IS NOT DISTINCT FROM lifecycle.terminal_source_namespace_kind
+        |    AND summary.terminal_source_namespace_value IS NOT DISTINCT FROM lifecycle.terminal_source_namespace_value
+        |)""".stripMargin
+    )(_.setLong(1, lifecycleId))(_.getBoolean(1)).headOption.getOrElse(false)
+    if !exactSummaryExists then
+      throw new IllegalStateException(
+        "trip lifecycle summary conflicts with terminal evidence"
+      )
+    val updated = executeUpdate(
+      connection,
+      """UPDATE toolycity.realtime_trip_lifecycle
+        |SET lifecycle_state = 'finalized',
+        |    finalized_at = ?,
+         |    details_eligible_at = ?::timestamptz
+         |      + (?::double precision * interval '1 second'),
+         |    replay_protection_until = ?::timestamptz
+         |      + (?::double precision * interval '1 second'),
+        |    updated_at = ?
+        |WHERE lifecycle_id = ? AND lifecycle_state = 'terminal'
+        |  AND terminal_cutoff_at <= ?""".stripMargin
+    ) { statement =>
+      statement.setTimestamp(1, Timestamp.from(finalizedAt))
+      statement.setTimestamp(2, Timestamp.from(finalizedAt))
+      statement.setLong(
+        3,
+        TripLifecyclePolicy.TerminalDataGrace.getSeconds
+      )
+      statement.setTimestamp(4, Timestamp.from(finalizedAt))
+      statement.setLong(
+        5,
+        TripLifecyclePolicy.DefaultReplayProtectionHorizon.getSeconds
+      )
+      statement.setTimestamp(6, Timestamp.from(finalizedAt))
+      statement.setLong(7, lifecycleId)
+      statement.setTimestamp(8, Timestamp.from(finalizedAt))
+    }
+    if updated != 1 then
+      throw new IllegalStateException(
+        "trip lifecycle finalization lost its locked terminal row"
+      )
+
+  private def snapshotScopeId(
+      connection: Connection,
+      scope: FeedSnapshotScope
+  ): Long = admittedScopeId(connection, scope, None)
 
   private def lockAndAuthorizeTypedSnapshot[A <: RealtimeCandidate](
       connection: Connection,
@@ -2009,7 +4246,8 @@ final class RealtimeRepository private (
       snapshot: FeedSnapshot[A],
       identity: ValidatedRealtimeEventIdentity,
       write: TypedSnapshotWrite,
-      reservation: RealtimeStorageReservation
+      reservation: RealtimeStorageReservation,
+      protectedEntityKeys: Set[String]
   ): RealtimeSnapshotWriteResult =
     val scopeId = lockAndAdmitSnapshotScope(
       connection,
@@ -2104,7 +4342,10 @@ final class RealtimeRepository private (
         if write.mode == SnapshotUpdateMode.Full && write.mayReplaceFeedMembership
         then
           activeTypedEntityKeys(connection, snapshot.scope, scopeId)
-            .filterNot(upsertKeys.contains)
+            .filterNot(entityKey =>
+              upsertKeys.contains(entityKey) ||
+                protectedEntityKeys.contains(entityKey)
+            )
         else Vector.empty
       (removals ++ omitted).distinct.foreach { entityKey =>
         val revision = Math.addExact(lastProjectionRevision, 1L)
@@ -3444,8 +5685,6 @@ final class RealtimeRepository private (
            |      THEN 'expired_replay'
            |    WHEN timestamps.appended_at > timestamps.checked_at + interval '5 minutes'
            |      THEN 'permanently_rejected'
-           |    WHEN timestamps.observed_at IS NULL
-           |      THEN 'permanently_rejected'
            |    WHEN timestamps.observed_at < timestamps.checked_at - interval '2 hours'
            |      THEN 'expired_replay'
            |    WHEN timestamps.observed_at > timestamps.checked_at + interval '5 minutes'
@@ -4000,6 +6239,8 @@ final class RealtimeRepository private (
             |WHERE evidence.admission_purpose = 'production'
             |  AND evidence.provider_id = ? AND evidence.dataset_id = ?
             |  AND evidence.feed_id = ? AND evidence.feed_scope_id = ?
+            |  AND state.position_observation_id IS NOT NULL
+            |  AND state.position_received_at + interval '300 seconds' > clock_timestamp()
             |  AND state.position && ST_MakeEnvelope(?, ?, ?, ?, 4326)
             |  AND ST_Intersects(state.position, ST_MakeEnvelope(?, ?, ?, ?, 4326))
             |ORDER BY state.namespace_kind COLLATE "C", state.namespace_value COLLATE "C",
@@ -4387,17 +6628,17 @@ final class RealtimeRepository private (
       connection: Connection,
       id: VehicleId,
       receivedAt: Instant
-  ): Unit =
+  ): Boolean =
     val (kind, value) = namespace(id.namespace)
-    execute(
+    val inserted = query(
       connection,
       """INSERT INTO toolycity.realtime_vehicle_identity
         |  (provider_id, namespace_kind, namespace_value, dataset_namespace_id,
         |   authority_namespace_id, vehicle_id, first_received_at, last_received_at)
         |VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         |ON CONFLICT (provider_id, namespace_kind, namespace_value, vehicle_id)
-        |DO UPDATE SET first_received_at = LEAST(toolycity.realtime_vehicle_identity.first_received_at, EXCLUDED.first_received_at),
-        |  last_received_at = GREATEST(toolycity.realtime_vehicle_identity.last_received_at, EXCLUDED.last_received_at)""".stripMargin
+        |DO NOTHING
+        |RETURNING 1""".stripMargin
     ) { statement =>
       statement.setString(1, id.namespace.providerId.value)
       statement.setString(2, kind)
@@ -4411,6 +6652,107 @@ final class RealtimeRepository private (
       statement.setString(6, id.value)
       statement.setObject(7, receivedAt.atOffset(ZoneOffset.UTC))
       statement.setObject(8, receivedAt.atOffset(ZoneOffset.UTC))
+    }(_.getInt(1)).nonEmpty
+
+    if inserted then reserveVehicleIdentityCapacity(connection, id, kind, value)
+    else
+      execute(
+        connection,
+        """UPDATE toolycity.realtime_vehicle_identity
+          |SET first_received_at = LEAST(first_received_at, ?),
+          |    last_received_at = GREATEST(last_received_at, ?)
+          |WHERE provider_id = ? AND namespace_kind = ?
+          |  AND namespace_value = ? AND vehicle_id = ?""".stripMargin
+      ) { statement =>
+        statement.setObject(1, receivedAt.atOffset(ZoneOffset.UTC))
+        statement.setObject(2, receivedAt.atOffset(ZoneOffset.UTC))
+        statement.setString(3, id.namespace.providerId.value)
+        statement.setString(4, kind)
+        statement.setString(5, value)
+        statement.setString(6, id.value)
+      }
+    inserted
+
+  private def reserveVehicleIdentityCapacity(
+      connection: Connection,
+      id: VehicleId,
+      namespaceKind: String,
+      namespaceValue: String
+  ): Unit =
+    execute(
+      connection,
+      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
+        |  (capacity_scope, provider_id, retained_identities)
+        |VALUES ('provider', ?, 0)
+        |ON CONFLICT ON CONSTRAINT realtime_vehicle_identity_capacity_scope_unique
+        |DO NOTHING""".stripMargin
+    )(_.setString(1, id.namespace.providerId.value))
+    execute(
+      connection,
+      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
+        |  (capacity_scope, provider_id, namespace_kind, namespace_value,
+        |   retained_identities)
+        |VALUES ('namespace', ?, ?, ?, 0)
+        |ON CONFLICT ON CONSTRAINT realtime_vehicle_identity_capacity_scope_unique
+        |DO NOTHING""".stripMargin
+    ) { statement =>
+      statement.setString(1, id.namespace.providerId.value)
+      statement.setString(2, namespaceKind)
+      statement.setString(3, namespaceValue)
+    }
+    val capacityScopes = Vector(
+      (
+        "global",
+        Option.empty[String],
+        Option.empty[String],
+        Option.empty[String]
+      ),
+      ("provider", Some(id.namespace.providerId.value), None, None),
+      (
+        "namespace",
+        Some(id.namespace.providerId.value),
+        Some(namespaceKind),
+        Some(namespaceValue)
+      )
+    )
+    capacityScopes.foreach { (scope, providerId, kind, value) =>
+      val changed = query(
+        connection,
+        """UPDATE toolycity.realtime_vehicle_identity_capacity
+          |SET retained_identities = retained_identities + 1
+          |WHERE capacity_scope = ?
+          |  AND provider_id IS NOT DISTINCT FROM ?
+          |  AND namespace_kind IS NOT DISTINCT FROM ?
+          |  AND namespace_value IS NOT DISTINCT FROM ?
+          |  AND retained_identities < capacity_limit
+          |RETURNING 1""".stripMargin
+      ) { statement =>
+        statement.setString(1, scope)
+        setOptionalString(statement, 2, providerId)
+        setOptionalString(statement, 3, kind)
+        setOptionalString(statement, 4, value)
+      }(_.getInt(1)).nonEmpty
+
+      if !changed then
+        val exists = query(
+          connection,
+          """SELECT 1
+            |FROM toolycity.realtime_vehicle_identity_capacity
+            |WHERE capacity_scope = ?
+            |  AND provider_id IS NOT DISTINCT FROM ?
+            |  AND namespace_kind IS NOT DISTINCT FROM ?
+            |  AND namespace_value IS NOT DISTINCT FROM ?""".stripMargin
+        ) { statement =>
+          statement.setString(1, scope)
+          setOptionalString(statement, 2, providerId)
+          setOptionalString(statement, 3, kind)
+          setOptionalString(statement, 4, value)
+        }(_.getInt(1)).nonEmpty
+        if !exists then
+          throw new IllegalStateException(
+            "realtime vehicle identity capacity row is unavailable"
+          )
+        throw new RealtimePersistenceRejected(VehicleIdentityCapacityExceeded)
     }
 
   private def putTripInstance(
@@ -4436,6 +6778,9 @@ final class RealtimeRepository private (
             "AND frequency.semantics = 'exact_headway_schedule'"
           case SourceTripRelationship.Unscheduled =>
             "AND frequency.semantics = 'headway_based'"
+          case SourceTripRelationship.Canceled |
+              SourceTripRelationship.Deleted =>
+            "AND frequency.semantics IN ('exact_headway_schedule', 'headway_based')"
           case _ => "AND false"
         s"""EXISTS (
            |SELECT 1 FROM toolycity.schedule_frequency_window_readable AS frequency
@@ -5205,6 +7550,7 @@ final class RealtimeRepository private (
 object RealtimeRepository:
   def apply(
       transactions: JdbcTransactionRunner,
-      admission: RealtimeStorageAdmission
+      admission: RealtimeStorageAdmission,
+      schedules: ScheduleRepository
   ): RealtimeRepository =
-    new RealtimeRepository(transactions, admission)
+    new RealtimeRepository(transactions, admission, schedules)

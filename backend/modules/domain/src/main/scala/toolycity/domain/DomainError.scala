@@ -116,6 +116,43 @@ final case class InvalidLocalWallClockTime(problem: LocalWallClockProblem)
 final case class InvalidObservation(reason: String) extends DomainError:
   override def message: String = reason
 
+enum TripLifecycleProblem:
+  case InconsistentTripIdentity
+  case InvalidTimeline
+  case NotActualEvidence
+  case ConflictingEvidence
+  case EvidenceTooFarInFuture
+  case TerminalOutcomeAlreadyChosen
+  case LateEvidenceAfterCutoff
+  case FinalizationNotDue
+  case PurgeNotDue
+  case InvalidPolicy
+
+final case class InvalidTripLifecycle(problem: TripLifecycleProblem)
+    extends DomainError:
+  override def message: String =
+    problem match
+      case TripLifecycleProblem.InconsistentTripIdentity =>
+        "trip lifecycle evidence does not match the tracked trip instance"
+      case TripLifecycleProblem.InvalidTimeline =>
+        "trip lifecycle timestamps are inconsistent"
+      case TripLifecycleProblem.NotActualEvidence =>
+        "trip lifecycle progression requires accepted actual position evidence"
+      case TripLifecycleProblem.ConflictingEvidence =>
+        "trip lifecycle evidence conflicts with accepted evidence"
+      case TripLifecycleProblem.EvidenceTooFarInFuture =>
+        "trip lifecycle evidence exceeds the allowed future clock skew"
+      case TripLifecycleProblem.TerminalOutcomeAlreadyChosen =>
+        "trip lifecycle already has a different terminal outcome"
+      case TripLifecycleProblem.LateEvidenceAfterCutoff =>
+        "trip lifecycle evidence arrived at or after its terminal cutoff"
+      case TripLifecycleProblem.FinalizationNotDue =>
+        "trip lifecycle terminal grace has not elapsed"
+      case TripLifecycleProblem.PurgeNotDue =>
+        "trip lifecycle detail retention grace has not elapsed"
+      case TripLifecycleProblem.InvalidPolicy =>
+        "trip lifecycle policy is invalid"
+
 final case class InvalidFreshnessPolicy(reason: String) extends DomainError:
   override def message: String = reason
 

@@ -6,6 +6,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -196,7 +197,9 @@ def parse_tmpfs_entry(service, entry):
 def is_known_configuration_bind(service, target, source, read_only):
     known_service, known_target, known_source = KNOWN_CONFIGURATION_BIND
     try:
-        same_source = Path(source).resolve() == known_source.resolve()
+        same_source = normalized_host_path(source) == normalized_host_path(
+            known_source
+        )
     except (OSError, RuntimeError):
         same_source = False
     return (
@@ -207,11 +210,34 @@ def is_known_configuration_bind(service, target, source, read_only):
     )
 
 
+def normalized_host_path(source):
+    value = os.fspath(source).replace("\\", "/")
+    desktop_path = re.fullmatch(
+        r"/(?:run/desktop/mnt/host|host_mnt)/([A-Za-z])(?:/(.*))?",
+        value,
+    )
+    if desktop_path:
+        value = f"{desktop_path.group(1).upper()}:/{desktop_path.group(2) or ''}"
+
+    if re.match(r"^[A-Za-z]:/", value):
+        windows_path = value.replace("/", "\\")
+        if os.name == "nt":
+            return os.path.normcase(str(Path(windows_path).resolve()))
+        return ntpath.normcase(ntpath.normpath(windows_path))
+    return os.path.normcase(str(Path(value).resolve()))
+
+
 def is_collector_storage_path(source):
     try:
-        candidate = Path(source).resolve()
-        storage_root = (ROOT / ".local").resolve()
-        return candidate == storage_root or candidate.is_relative_to(storage_root)
+        candidate = normalized_host_path(source)
+        storage_root = normalized_host_path(ROOT / ".local")
+        if re.match(r"^[a-z]:\\", candidate):
+            return ntpath.commonpath((candidate, storage_root)) == storage_root
+        candidate_path = Path(candidate)
+        root_path = Path(storage_root)
+        return candidate_path == root_path or candidate_path.is_relative_to(
+            root_path
+        )
     except (OSError, RuntimeError):
         return False
 
@@ -491,7 +517,10 @@ def build_plan(compose, config, project, containers):
                         "target": target,
                     })
                     continue
-                source_id = mount_source_id("bind", f"{service}\0{target}\0{host_source}")
+                normalized_source = normalized_host_path(host_source)
+                source_id = mount_source_id(
+                    "bind", f"{service}\0{target}\0{normalized_source}"
+                )
                 expected.add(source_id)
                 if is_collector_storage_path(host_source):
                     bind_paths[source_id] = host_source
@@ -563,10 +592,13 @@ def build_plan(compose, config, project, containers):
                 read_only = not bool(mount.get("RW", True))
                 if is_known_configuration_bind(service, target, host_source, read_only):
                     continue
-                source_id = mount_source_id("bind", f"{service}\0{target}\0{host_source}")
+                normalized_source = normalized_host_path(host_source)
+                source_id = mount_source_id(
+                    "bind", f"{service}\0{target}\0{normalized_source}"
+                )
                 expected.add(source_id)
                 if is_collector_storage_path(host_source):
-                    bind_paths[source_id] = host_source
+                    bind_paths.setdefault(source_id, host_source)
                 else:
                     issues.append("persistent bind mount is outside the collector storage scope")
                 if configured is None:
@@ -596,7 +628,11 @@ def build_plan(compose, config, project, containers):
         expected.add(source_id)
         try:
             details = inspect_volume(name)
+            if not isinstance(details, dict) or details.get("Name") != name:
+                raise InvalidMeasurement("persistent volume inventory is inconsistent")
             labels = details.get("Labels") or {}
+            if not isinstance(labels, dict):
+                raise InvalidMeasurement("persistent volume labels are inconsistent")
             owner = labels.get("com.docker.compose.project")
             if owner and owner != project:
                 raise InvalidMeasurement("volume project identity is inconsistent")
@@ -672,6 +708,8 @@ def persistent_inventory_identity(mount_inventory, volume_details):
     volumes = []
     for name in sorted(volume_details):
         details = volume_details[name]
+        if details is None:
+            raise SourceUnavailable("persistent volume identity is unavailable")
         if not isinstance(details, dict) or details.get("Name") != name:
             raise InvalidMeasurement("persistent volume identity is inconsistent")
         created_at = details.get("CreatedAt")
@@ -682,14 +720,20 @@ def persistent_inventory_identity(mount_inventory, volume_details):
             created_at, driver, scope, mountpoint,
         )):
             raise SourceUnavailable("persistent volume identity is unavailable")
+        options = details.get("Options")
+        labels = details.get("Labels")
+        if (options is not None and not isinstance(options, dict)) or (
+            labels is not None and not isinstance(labels, dict)
+        ):
+            raise InvalidMeasurement("persistent volume metadata is inconsistent")
         volumes.append({
             "name": name,
             "created_at": created_at,
             "driver": driver,
             "scope": scope,
             "mountpoint": mountpoint,
-            "options": details.get("Options") or {},
-            "labels": details.get("Labels") or {},
+            "options": options or {},
+            "labels": labels or {},
         })
 
     payload = {
@@ -1254,10 +1298,6 @@ def publish_snapshot(path, result):
         ) from None
 
 
-def mark_inventory_changed(result, reason):
-    mark_inventory_invalid(result, reason)
-
-
 def mark_inventory_unavailable(result, reason):
     invalid = result.setdefault("invalid_sources", {})
     unavailable = result.setdefault("unavailable_sources", {})
@@ -1296,6 +1336,8 @@ def snapshot_inventory(compose, project):
     expected, _readers, mounts, issues, volume_names, by_service, volume_access, volume_details = build_plan(
         compose, config, project, containers
     )
+    if issues:
+        raise SourceUnavailable("Compose mount inventory is incomplete")
     persistent_identity = persistent_inventory_identity(mounts, volume_details)
     return {
         "config": config,
@@ -1352,8 +1394,10 @@ def collect_snapshot(args):
             )
         persistent_identity = None
         try:
+            if issues:
+                raise SourceUnavailable("Compose mount inventory is incomplete")
             persistent_identity = persistent_inventory_identity(mounts, volume_details)
-        except (InvalidMeasurement, SourceUnavailable):
+        except SourceUnavailable:
             issues.append("Persistent storage identity is unavailable")
 
         postgres_containers = by_service.get("postgres", [])
@@ -1462,7 +1506,7 @@ def collect_snapshot(args):
                 != after_baseline["database_incarnation_id"]
                 )
                 if changed:
-                    mark_inventory_changed(
+                    mark_inventory_invalid(
                         result,
                         "Compose or database identity changed during the scan",
                     )
@@ -1480,7 +1524,7 @@ def collect_snapshot(args):
                         "Compose inventory coverage changed during the scan",
                     )
         except InvalidMeasurement as error:
-            mark_inventory_changed(
+            mark_inventory_invalid(
                 result,
                 str(error),
             )

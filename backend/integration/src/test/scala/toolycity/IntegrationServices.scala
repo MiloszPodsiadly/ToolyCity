@@ -36,8 +36,11 @@ object IntegrationServices:
     case PartialFilesystem
     case MissingPostgresAllocation
     case PartialWithConflictingDatabaseIdentity
+    case ExplicitInvalidInventory
 
   private val postgresGate = new Semaphore(1)
+  private val KafkaStartupReadinessTimeout = 60.seconds
+  private val KafkaStartupReadinessPollInterval = 100.millis
 
   def runtimeMetrics: IO[RuntimeMetrics] =
     for
@@ -179,7 +182,7 @@ object IntegrationServices:
       fixture.database
     )
 
-  def writeRecoverableStorageEvidenceGap(
+  def writeStorageEvidenceGap(
       path: Path,
       gap: StorageEvidenceGap
   ): IO[Unit] = IO.blocking {
@@ -286,6 +289,25 @@ object IntegrationServices:
             "database_incarnation_id",
             Json.fromString(UUID.randomUUID().toString)
           )
+        )
+      case StorageEvidenceGap.ExplicitInvalidInventory =>
+        val coverage = nested("coverage")
+          .add("status", Json.fromString("invalid"))
+          .add("inventory_status", Json.fromString("partial"))
+        Json.fromJsonObject(
+          fields
+            .add("completeness", Json.fromString("invalid"))
+            .add("coverage", Json.fromJsonObject(coverage))
+            .add(
+              "invalid_sources",
+              Json.obj(
+                "compose_inventory" -> Json.fromString(
+                  "persistent inventory changed during scan"
+                )
+              )
+            )
+            .remove("covered_growth_watermark")
+            .remove("legacy_identity_reconciliation")
         )
 
     val serialized = Printer.noSpaces.print(changed)
@@ -432,6 +454,7 @@ object IntegrationServices:
        |"storage_identity":"${"0" * 64}",
        |"database_incarnation_id":"$databaseIncarnationId",
        |"persistent_inventory_identity":"$persistentInventoryIdentity",
+       |"legacy_identity_reconciliation":true,
        |"host_wide_vhdx":{"status":"unavailable","bytes":null,"reason":"test scope"},
        |"completeness":"complete",
        |"expected_sources":["postgres_volume","kafka_volume","postgres_logs","kafka_logs","redis_logs","backend_logs","migrate_logs"],
@@ -452,7 +475,29 @@ object IntegrationServices:
         container.withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false")
         container
       })
-      .evalTap(container => IO.blocking(container.start()))
+      .evalTap(container =>
+        IO.blocking(container.start()) *>
+          IO.blocking(container.getBootstrapServers)
+            .flatMap(awaitKafkaReadiness)
+      )
+
+  private def awaitKafkaReadiness(bootstrap: String): IO[Unit] =
+    Broker.admin(bootstrap).use { admin =>
+      def poll: IO[Unit] =
+        admin.listTopics.names.attempt.flatMap {
+          case Right(_) => IO.unit
+          case Left(_)  =>
+            IO.sleep(KafkaStartupReadinessPollInterval) *> IO.defer(poll)
+        }
+      poll.timeoutTo(
+        KafkaStartupReadinessTimeout,
+        IO.raiseError(
+          new java.util.concurrent.TimeoutException(
+            "Kafka container started without protocol readiness"
+          )
+        )
+      )
+    }
 
   final class RedisContainer(image: DockerImageName)
       extends GenericContainer[RedisContainer](image):

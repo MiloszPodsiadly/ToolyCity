@@ -574,6 +574,128 @@ final class RealtimePipelinePerformanceProfileSuite
     yield ()
   }
 
+  test("mixed retention progress needs publisher overlap in every region") {
+    val active = attempt(40, 0, baseTime).copy(
+      startedAt = Some(10.millis),
+      brokerAckAt = Some(30.millis)
+    )
+    val gate = RealtimePipelinePerformanceProfile.mixedProgressGatePassed
+    val details = Vector(1, 1)
+    val finalized = Vector(1, 1)
+    val unmatchedStart = Vector(2, 2)
+    val unmatchedDeleted = Vector(2, 2)
+
+    assert(
+      !gate(
+        Some(5.millis),
+        Vector(active),
+        details,
+        finalized,
+        unmatchedDeleted,
+        unmatchedStart,
+        2
+      )
+    )
+    assert(
+      !gate(
+        Some(35.millis),
+        Vector(active),
+        details,
+        finalized,
+        unmatchedDeleted,
+        unmatchedStart,
+        2
+      )
+    )
+    assert(
+      !gate(
+        Some(20.millis),
+        Vector(active),
+        details,
+        finalized,
+        Vector(0, 0),
+        unmatchedStart,
+        2
+      )
+    )
+    assert(
+      !gate(
+        Some(20.millis),
+        Vector(active),
+        details,
+        finalized,
+        Vector(2, 0),
+        unmatchedStart,
+        2
+      )
+    )
+    assert(
+      !gate(
+        Some(20.millis),
+        Vector(active),
+        Vector(1, 0),
+        finalized,
+        unmatchedDeleted,
+        unmatchedStart,
+        2
+      )
+    )
+    assert(
+      !gate(
+        Some(20.millis),
+        Vector(active),
+        details,
+        Vector(1, 0),
+        unmatchedDeleted,
+        unmatchedStart,
+        2
+      )
+    )
+    assert(
+      gate(
+        Some(20.millis),
+        Vector(active),
+        details,
+        finalized,
+        unmatchedDeleted,
+        unmatchedStart,
+        2
+      )
+    )
+  }
+
+  test("mixed retention progress fails when measured traffic ends first") {
+    for
+      trafficEnded <- Deferred[IO, Unit]
+      result <- RealtimePipelinePerformanceProfile
+        .awaitBeforeTrafficEnds(IO.never[Int], trafficEnded)
+        .start
+      _ <- trafficEnded.complete(())
+      failure <- result.joinWithNever.attempt
+    yield assert(
+      failure.left.toOption.exists(_.getMessage.contains("traffic ended"))
+    )
+  }
+
+  test("mixed retention gate cancellation releases its active work") {
+    for
+      trafficEnded <- Deferred[IO, Unit]
+      workStarted <- Deferred[IO, Unit]
+      cleanupCompleted <- Deferred[IO, Unit]
+      work = Resource
+        .make(workStarted.complete(()).void)(_ =>
+          cleanupCompleted.complete(()).void
+        )
+        .use(_ => IO.never[Int])
+      fiber <- RealtimePipelinePerformanceProfile
+        .awaitBeforeTrafficEnds(work, trafficEnded)
+        .start
+      _ <- workStarted.get
+      _ <- fiber.cancel
+      _ <- cleanupCompleted.get.timeout(1.second)
+    yield ()
+  }
+
   test("projection payload lifetime is reduced by the read-to-apply delay") {
     assertEquals(
       RealtimeProjectionWorker.remainingPayloadTtlMillis(1000L, 125L),

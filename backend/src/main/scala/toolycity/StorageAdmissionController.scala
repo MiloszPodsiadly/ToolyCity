@@ -67,8 +67,8 @@ final class StorageAdmissionController private (
     with RealtimeStorageAdmission:
   private val scheduleMaxRows = 100_000_001L
   private val scheduleMaxBytes = 14_000_000_000L
-  private val realtimeMaxRows = 1000L
-  private val realtimeMaxBytes = 5_000_000L
+  private val realtimeMaxRows = RealtimeStorageAdmission.MaxOperationRows
+  private val realtimeMaxBytes = RealtimeStorageAdmission.MaxOperationBytes
   private val sharedPoolCount = 15
   private val sharedPoolRows = realtimeMaxRows
   private val sharedPoolBytes = realtimeMaxBytes
@@ -177,6 +177,26 @@ final class StorageAdmissionController private (
           "realtime_history",
           reservationId.toString,
           StorageGrowthKind.RealtimeHistory,
+          rows,
+          estimatedBytes,
+          realtimeMaxRows,
+          realtimeMaxBytes
+        )
+      )(_.release)
+      .map(identity)
+
+  override private[toolycity] def reserveRetentionRecovery(
+      rows: Long,
+      estimatedBytes: Long
+  ): Resource[IO, RealtimeStorageReservation] =
+    val reservationId = UUID.randomUUID()
+    Resource
+      .make(
+        reserveDurably(
+          reservationId,
+          "realtime_retention",
+          reservationId.toString,
+          StorageGrowthKind.RetentionRecovery,
           rows,
           estimatedBytes,
           realtimeMaxRows,
@@ -650,7 +670,7 @@ final class StorageAdmissionController private (
                   consumed,
                   outstandingBytes(connection, None)
                 )
-                .fold(message => throw rejected(message), _ => ())
+                .fold(denial => throw rejected(denial), _ => ())
               activeReservationMetrics(connection, consumed)
             }
             .flatMap { active =>
@@ -667,6 +687,18 @@ final class StorageAdmissionController private (
       StorageGrowthKind.KafkaRetention,
       coalesceKafkaAdmission(maximumRetainedBytes, operation)
     )
+
+  /** Refreshes and validates the current physical measurement without reserving
+    * capacity. Provider pollers use this to stay quiet while storage evidence
+    * is stale or unavailable; integrity failures remain typed.
+    */
+  private[toolycity] def verifyRealtimeEvidence: IO[Unit] =
+    readMeasurement.flatMap { measurement =>
+      transactions.transaction { connection =>
+        lockState(connection)
+        refreshMeasurement(connection, measurement)
+      }
+    }
 
   private def coalesceKafkaAdmission(
       maximumRetainedBytes: Long,
@@ -959,6 +991,8 @@ final class StorageAdmissionController private (
           StorageAdmissionFailureKind.MeasurementStale
         case StorageGrowthRejectionKind.EvidenceIncomplete =>
           StorageAdmissionFailureKind.MeasurementIncomplete
+        case StorageGrowthRejectionKind.EvidenceInvalid =>
+          StorageAdmissionFailureKind.MeasurementInvalid
         case StorageGrowthRejectionKind.CapacityLimited =>
           StorageAdmissionFailureKind.CapacityLimited
         case StorageGrowthRejectionKind.InvalidRequest =>
@@ -1208,14 +1242,28 @@ final class StorageAdmissionController private (
     def incomplete(reason: String): Nothing =
       throw rejected(reason, StorageAdmissionFailureKind.MeasurementIncomplete)
 
+    measurement.completeness match
+      case MeasurementCompleteness.Invalid =>
+        throw rejected(
+          "storage measurement contains invalid evidence",
+          StorageAdmissionFailureKind.MeasurementInvalid
+        )
+      case MeasurementCompleteness.Unavailable =>
+        throw rejected(
+          "storage evidence is unavailable",
+          StorageAdmissionFailureKind.MeasurementUnavailable
+        )
+      case MeasurementCompleteness.Partial =>
+        incomplete("complete storage evidence is required for growth")
+      case MeasurementCompleteness.Complete => ()
+
     val databaseIncarnation = measurement.databaseIncarnationId.getOrElse(
       incomplete("storage measurement database identity is unavailable")
     )
     val persistentInventory = measurement.persistentInventoryIdentity.getOrElse(
       incomplete("storage measurement inventory identity is unavailable")
     )
-    if measurement.completeness != MeasurementCompleteness.Complete ||
-      measurement.inventoryStatus != "complete"
+    if measurement.inventoryStatus != "complete"
     then incomplete("complete storage evidence is required for growth")
 
     if measurement.spaceAvailability.status == "unavailable" then

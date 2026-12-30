@@ -95,7 +95,14 @@ final class GtfsScheduleImportService private (
       else
         preflight(input, ownership).flatMap { bytes =>
           GtfsSchedulePreparation
-            .prepare[IO](request, bytes, retrievedAt, limits, ownership)
+            .prepare[IO](
+              request,
+              bytes,
+              retrievedAt,
+              limits,
+              ownership,
+              input.sourceProvenance
+            )
             .flatMap {
               case Left(_) =>
                 IO.raiseError(

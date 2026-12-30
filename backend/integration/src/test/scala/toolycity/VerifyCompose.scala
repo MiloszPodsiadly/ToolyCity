@@ -7,9 +7,10 @@ object VerifyCompose extends IOApp.Simple:
   override def run: IO[Unit] =
     for
       database <- DatabaseConfig.load
-      migration <- DatabaseConfig.migration
       messaging <- MessagingConfig.load
-      _ <- Database.migrate(migration._1, migration._2)
+      app <- AppConfig.load
+      // Compose's migrate service has already applied the schema before the
+      // backend starts and acquires the projection ownership lock.
       _ <- Database.resource(database).use { connector =>
         connector.ready.flatMap(isReady =>
           IO.raiseUnless(isReady)(
@@ -23,15 +24,8 @@ object VerifyCompose extends IOApp.Simple:
       _ <- MessagingChecks.redis(messaging.cache)
       _ <- IO.println("Compose Redis authenticated connection and TTL PASS")
       _ <- RuntimeChecks.client.use { http =>
-        val runtime = RuntimeChecks.server(database, messaging)
-        runtime.use(server =>
-          RuntimeChecks
-            .live(http, server) *> RuntimeChecks.awaitReady(http, server, 200)
-        ) *>
-          runtime.use(server =>
-            RuntimeChecks
-              .live(http, server) *> RuntimeChecks.awaitReady(http, server, 200)
-          )
+        RuntimeChecks.compose(http, app.http.port)
       }
-      _ <- IO.println("Compose backend start, readiness and restart PASS")
+      _ <- IO.println("Packaged Compose backend liveness and readiness PASS")
+      _ <- ComposeRealtimeVerification.verify(database, messaging)
     yield ()

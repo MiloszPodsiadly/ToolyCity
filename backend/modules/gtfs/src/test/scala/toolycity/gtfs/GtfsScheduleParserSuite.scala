@@ -391,6 +391,79 @@ final class GtfsScheduleParserSuite extends CatsEffectSuite:
       assertEquals(acquiredTrips.toSet, Set(partition0, partition3))
   }
 
+  test("preserves scoped attribution and distinct feed and shapes licenses") {
+    val attributions =
+      "attribution_id,agency_id,route_id,trip_id,organization_name,is_producer,is_operator,is_authority,attribution_url\n" +
+        "ztm,agency,,,Zarzad Transportu Miejskiego,1,1,1,https://ztm.example.test\n" +
+        "publisher,,,,Community publisher,1,0,0,https://publisher.example.test\n"
+    val licenses =
+      "licensed_table_name,license_spdx_id,custom_license_url\n" +
+        "shapes,ODbL-1.0,\n" +
+        ",,https://publisher.example.test/schedule-terms\n"
+    val warsawTables = validTables.map {
+      case ("routes.txt", content) =>
+        "routes.txt" ->
+          (content +
+            "metro,1,agency,M,Metro line\n" +
+            "rail,2,agency,R,Rail line\n")
+      case entry => entry
+    }
+
+    parse(
+      archive(
+        warsawTables ++ Vector(
+          "attributions.txt" -> attributions,
+          "licenses.txt" -> licenses
+        )
+      )
+    ).map { result =>
+      val parsed = right(result)
+      assertEquals(parsed.metadata.attributionsCsv, Some(attributions))
+      assertEquals(parsed.metadata.licensesCsv, Some(licenses))
+      val modes = parsed.records.collect {
+        case ScheduleRecord.RouteValue(route) =>
+          route.mode
+      }.toSet
+      assertEquals(
+        modes,
+        Set(
+          TransportMode.Bus,
+          TransportMode.Tram,
+          TransportMode.Metro,
+          TransportMode.Rail
+        )
+      )
+    }
+  }
+
+  test(
+    "rejects malformed attribution roles and ambiguous license declarations"
+  ) {
+    val invalidAttribution =
+      "organization_name,is_producer,is_operator,is_authority\n" +
+        "Unverified organization,2,0,0\n"
+    val invalidLicense =
+      "licensed_table_name,license_spdx_id,custom_license_url\n" +
+        "shapes,ODbL-1.0,https://license.example.test/terms\n"
+
+    for
+      attributionResult <- parse(
+        archive(validTables :+ ("attributions.txt" -> invalidAttribution))
+      )
+      licenseResult <- parse(
+        archive(validTables :+ ("licenses.txt" -> invalidLicense))
+      )
+    yield
+      assertEquals(
+        attributionResult.swap.toOption.map(_.diagnostic.category),
+        Some(GtfsFailureCategory.Malformed)
+      )
+      assertEquals(
+        licenseResult.swap.toOption.map(_.diagnostic.category),
+        Some(GtfsFailureCategory.Malformed)
+      )
+  }
+
   test("applies publisher bounds to archive-wide positive service evidence") {
     val daily = Vector.fill(7)(1)
     val singleTrip = Vector("period-trip" -> "service")

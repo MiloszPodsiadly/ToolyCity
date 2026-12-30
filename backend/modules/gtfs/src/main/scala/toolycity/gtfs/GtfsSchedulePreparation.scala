@@ -19,18 +19,35 @@ private[toolycity] object GtfsArchiveIdentity:
 
   def versionId(
       request: ScheduleRequest,
-      archiveFingerprint: String
+      archiveFingerprint: String,
+      sourceProvenance: Option[ScheduleSourceProvenance] = None
   ): Either[DomainError, ScheduleVersionId] =
     if request == null || archiveFingerprint == null ||
-      !archiveFingerprint.matches("[a-f0-9]{64}")
+      !archiveFingerprint.matches("[a-f0-9]{64}") || sourceProvenance == null ||
+      sourceProvenance.exists(_ == null)
     then Left(InvalidSchedule("GTFS archive fingerprint is invalid"))
     else
-      val scope = List(
+      val baseScope = List(
         request.providerId.value,
         request.datasetId.value,
         request.feedId.value,
         purposeCode(request.purpose)
       ).mkString("\u0000")
+      val externalProvenance = sourceProvenance.filter(provenance =>
+        provenance.sourceUri.nonEmpty || provenance.terms.nonEmpty
+      )
+      val scope = externalProvenance.fold(baseScope) { provenance =>
+        val sourceFields = Vector.newBuilder[String]
+        sourceFields += provenance.sourceUri.fold("")(_.toString)
+        sourceFields += provenance.terms.size.toString
+        provenance.terms.foreach { term =>
+          sourceFields += term.uri.toString
+          sourceFields += term.appliesTo
+          sourceFields += term.version.getOrElse("")
+          sourceFields += term.publisherDeclared.toString
+        }
+        baseScope + "\u0000" + sourceFields.result().mkString("\u0000")
+      }
       val scopeFingerprint = HexFormat
         .of()
         .formatHex(
@@ -46,16 +63,21 @@ private[toolycity] object GtfsArchiveIdentity:
   def matches(
       request: ScheduleRequest,
       versionId: ScheduleVersionId,
-      archiveFingerprint: String
+      archiveFingerprint: String,
+      sourceProvenance: Option[ScheduleSourceProvenance] = None
   ): Boolean =
     versionId != null &&
-      versionId == versionIdFor(request, archiveFingerprint)
+      versionId == versionIdFor(request, archiveFingerprint, sourceProvenance)
 
   private def versionIdFor(
       request: ScheduleRequest,
-      archiveFingerprint: String
+      archiveFingerprint: String,
+      sourceProvenance: Option[ScheduleSourceProvenance]
   ): ScheduleVersionId =
-    versionId(request, archiveFingerprint).fold(_ => null, identity)
+    versionId(request, archiveFingerprint, sourceProvenance).fold(
+      _ => null,
+      identity
+    )
 
 private[toolycity] final case class GtfsPreparedSchedule[F[_]](
     archiveFingerprint: String,
@@ -73,11 +95,13 @@ private[toolycity] object GtfsSchedulePreparation:
       bytes: Array[Byte],
       retrievedAt: Instant,
       limits: GtfsLimits,
-      ownership: GtfsParserConcurrency.Ownership
+      ownership: GtfsParserConcurrency.Ownership,
+      sourceProvenance: Option[ScheduleSourceProvenance] = None
   ): F[Either[DomainError, GtfsPreparedSchedule[F]]] =
     val F = Async[F]
     if request == null || bytes == null || retrievedAt == null || limits == null ||
-      ownership == null
+      ownership == null || sourceProvenance == null ||
+      sourceProvenance.exists(_ == null)
     then F.pure(Left(InvalidSchedule("GTFS schedule input is incomplete")))
     else if request.datasetId.providerId != request.providerId ||
       bytes.length.toLong > limits.maxCompressedZipBytes
@@ -89,7 +113,7 @@ private[toolycity] object GtfsSchedulePreparation:
           .of()
           .formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
       ).flatMap { digest =>
-        GtfsArchiveIdentity.versionId(request, digest) match
+        GtfsArchiveIdentity.versionId(request, digest, sourceProvenance) match
           case Left(error) => F.pure(Left(error))
           case Right(id)   =>
             val replayBudget = GtfsScheduleParser.replayBudget(limits)
@@ -185,45 +209,81 @@ private[toolycity] object GtfsSchedulePreparation:
                             )
                         )
                     case Right(metadata) =>
-                      val version = ScheduleVersion
-                        .from(
-                          id,
-                          metadata.feedVersion,
-                          None,
-                          Some(retrievedAt.truncatedTo(ChronoUnit.MICROS)),
-                          metadata.effectivePeriod,
-                          Some(metadata.timeZone)
-                        )
-                        .fold(_ => null, identity)
-                      if version == null then
-                        F.pure(
-                          Left(
-                            InvalidSchedule("GTFS schedule version is invalid")
-                          )
-                        )
-                      else
-                        GtfsScheduleParser
-                          .acquisitionFromBytesOwned[F](
-                            request,
-                            version,
-                            bytes,
-                            limits,
-                            Some(replayBudget),
-                            Some(metadata),
-                            ownership
-                          )
-                          .map { acquisition =>
-                            Right(
-                              GtfsPreparedSchedule(
-                                digest,
-                                version,
-                                None,
-                                acquisition
+                      sourceEvidence(
+                        sourceProvenance,
+                        digest,
+                        metadata.attributionsCsv,
+                        metadata.licensesCsv
+                      ) match
+                        case Left(error)       => F.pure(Left(error))
+                        case Right(provenance) =>
+                          val version = ScheduleVersion
+                            .from(
+                              id,
+                              metadata.feedVersion,
+                              None,
+                              Some(retrievedAt.truncatedTo(ChronoUnit.MICROS)),
+                              metadata.effectivePeriod,
+                              Some(metadata.timeZone),
+                              Some(provenance)
+                            )
+                            .fold(_ => null, identity)
+                          if version == null then
+                            F.pure(
+                              Left(
+                                InvalidSchedule(
+                                  "GTFS schedule version is invalid"
+                                )
                               )
                             )
-                          }
+                          else
+                            GtfsScheduleParser
+                              .acquisitionFromBytesOwned[F](
+                                request,
+                                version,
+                                bytes,
+                                limits,
+                                Some(replayBudget),
+                                Some(metadata),
+                                ownership
+                              )
+                              .map { acquisition =>
+                                Right(
+                                  GtfsPreparedSchedule(
+                                    digest,
+                                    version,
+                                    None,
+                                    acquisition
+                                  )
+                                )
+                              }
                   }
       }
+
+  private def sourceEvidence(
+      source: Option[ScheduleSourceProvenance],
+      digest: String,
+      attributionsCsv: Option[String],
+      licensesCsv: Option[String]
+  ): Either[DomainError, ScheduleSourceProvenance] =
+    def mergedEvidence(
+        declared: Option[String],
+        archive: Option[String]
+    ): Option[String] =
+      (declared, archive) match
+        case (Some(left), Some(right)) if left == right => Some(left)
+        case (Some(left), Some(right)) => Some(s"$left\n$right")
+        case (value @ Some(_), None)   => value
+        case (None, value @ Some(_))   => value
+        case (None, None)              => None
+
+    ScheduleSourceProvenance.from(
+      source.flatMap(_.sourceUri),
+      Some(digest),
+      source.fold(Vector.empty[ScheduleSourceTermsReference])(_.terms),
+      mergedEvidence(source.flatMap(_.attributionsCsv), attributionsCsv),
+      mergedEvidence(source.flatMap(_.licensesCsv), licensesCsv)
+    )
 
   private def limitProviderError(request: ScheduleRequest): ProviderError =
     ProviderError.InvalidPayload(

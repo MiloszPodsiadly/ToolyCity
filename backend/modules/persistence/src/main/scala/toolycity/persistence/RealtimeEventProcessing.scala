@@ -55,7 +55,8 @@ final case class RealtimeSnapshotWriteResult(
     storedEntities: Int,
     changedEntities: Int,
     removedEntities: Int,
-    revision: Long
+    revision: Long,
+    rejectedEntities: Int = 0
 )
 
 final case class RealtimeTypedCleanupResult(
