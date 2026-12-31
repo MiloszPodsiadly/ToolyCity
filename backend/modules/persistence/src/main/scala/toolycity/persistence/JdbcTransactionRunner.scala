@@ -488,6 +488,7 @@ final class JdbcTransactionRunner private (
         ForkJoinPool.commonPool(),
         JdbcTransactionRunner.networkTimeoutMillis(timeout)
       )
+      connection.setReadOnly(true)
       isolationLevel.foreach(connection.setTransactionIsolation)
       connection.setAutoCommit(false)
       transactionStarted = true
@@ -607,10 +608,10 @@ object JdbcTransactionRunner:
       if previousContext == null then activeReadContext.remove()
       else activeReadContext.set(previousContext)
 
-  private[persistence] def registerReadStatement(statement: Statement): Unit =
+  private[toolycity] def registerReadStatement(statement: Statement): Unit =
     Option(activeReadContext.get()).foreach(_.register(statement))
 
-  private[persistence] def clearReadStatement(statement: Statement): Unit =
+  private[toolycity] def clearReadStatement(statement: Statement): Unit =
     Option(activeReadContext.get()).foreach(_.clear(statement))
 
   private[persistence] def applyReadDeadline(connection: Connection): Unit =

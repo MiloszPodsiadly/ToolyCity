@@ -8,6 +8,7 @@ import java.time.Instant
 import scala.concurrent.duration.*
 import toolycity.Database
 import toolycity.domain.*
+import toolycity.RuntimeMetrics
 import toolycity.persistence.ProviderCatalogSnapshot
 
 final case class ApiCity(id: String, name: String, networkIds: Vector[String])
@@ -287,12 +288,15 @@ final case class PublicReadScopeEvidence(
     metadata: ProviderMetadata,
     scope: PublicReadScope,
     attribution: Option[String],
-    availability: String
+    availability: String,
+    exclusiveDatasetCapabilityScope: Boolean = false
 )
 
 final case class PublicCapabilityScopeSnapshot(
     status: ApiCapabilityStatus,
-    scopes: Vector[PublicReadScopeEvidence]
+    scopes: Vector[PublicReadScopeEvidence],
+    expectedScopes: Vector[PublicReadScopeEvidence],
+    scopeGeneration: Long
 )
 
 object ProductRegionCatalog:
@@ -441,10 +445,28 @@ object PublicCatalogProjector:
       .map(value => (value.providerId, value.feedId) -> value)
       .toMap
 
+    val candidatesByRegion = productRegions.map { region =>
+      region.id.value -> providerEntries.flatMap { entry =>
+        scopesFor(entry, region).map(entry -> _)
+      }
+    }.toMap
+    val allCandidates = candidatesByRegion.valuesIterator.flatten.toVector
+    val exclusiveDatasetCapabilityScopes = allCandidates
+      .groupBy { case (_, evidence) =>
+        evidence.scope.datasetId -> evidence.scope.capability
+      }
+      .collect {
+        case (key, values) if values.map(_._2.scope.key).distinct.size == 1 =>
+          key
+      }
+      .toSet
+
     val providerStatuses = providerEntries
       .flatMap { entry =>
         val scopes = productRegions.flatMap(region =>
-          scopesFor(entry, region).map(scope => region.id -> scope)
+          candidatesByRegion
+            .getOrElse(region.id.value, Vector.empty)
+            .collect { case (`entry`, scope) => region.id -> scope }
         )
         Option.when(scopes.nonEmpty)(
           providerStatus(entry, scopes, policy, runtimeByFeed, now)
@@ -453,22 +475,22 @@ object PublicCatalogProjector:
       .sortBy(_.providerId)
 
     val regionCapabilities = productRegions.map { region =>
-      val candidates = providerEntries.flatMap { entry =>
-        scopesFor(entry, region).map(scope => entry -> scope)
-      }
+      val candidates =
+        candidatesByRegion.getOrElse(region.id.value, Vector.empty)
       val capabilityStatuses = Capabilities.map(capability =>
         capabilityStatus(capability, candidates, policy, runtimeByFeed, now)
       )
       val publicReadScopes = candidates
-        .collect {
-          case (entry, evidence)
-              if publicationAuthorized(entry, evidence, policy) =>
-            PublicReadScopeEvidence(
-              entry.metadata,
-              evidence.scope,
-              entry.attribution,
-              scopeAvailability(entry, evidence, policy, runtimeByFeed, now)
+        .collect { case (entry, evidence) =>
+          PublicReadScopeEvidence(
+            entry.metadata,
+            evidence.scope,
+            entry.attribution,
+            scopeAvailability(entry, evidence, policy, runtimeByFeed, now),
+            exclusiveDatasetCapabilityScopes.contains(
+              evidence.scope.datasetId -> evidence.scope.capability
             )
+          )
         }
         .distinctBy(_.scope.key)
         .sortBy(_.scope.key)
@@ -575,6 +597,11 @@ object PublicCatalogProjector:
       entry: ProviderCatalogEntry,
       region: ProductRegion
   ): Vector[ScopeEvidence] =
+    val regionNetworkIds = region.networks.map(_.id).toSet ++
+      entry.citiesByNetwork.collect {
+        case (networkId, cities) if cities.exists(_.regionId == region.id) =>
+          networkId
+      }
     val regionCoverage = coverageIncludes(
       entry.metadata.coverage.regions,
       Some(region.id)
@@ -586,7 +613,9 @@ object PublicCatalogProjector:
         identityScope <- feed.scopes
         datasetId <- identityScope.datasetIds.toVector
         declaration <- feed.capabilities
-        network <- entry.networks
+        network <- entry.networks.filter(network =>
+          regionNetworkIds.contains(network.id)
+        )
         networkCoverage <- Vector(
           coverageIncludes(
             entry.metadata.coverage.networks,
@@ -751,14 +780,23 @@ object PublicCatalogProjector:
       ) match
         case None          => operationalName(entry.metadata.operationalState)
         case Some(runtime) =>
-          val stale = runtime.lastSuccessfulAt.exists { lastSuccess =>
-            runtime.staleAfter > Duration.Zero &&
-            now.isAfter(lastSuccess.plusNanos(runtime.staleAfter.toNanos))
-          }
-          if stale then "stale"
-          else if runtime.state == ProviderRuntimeState.Healthy && runtime.available
-          then "available"
-          else runtimeName(runtime, now)
+          val stale = runtime.staleAfter > Duration.Zero &&
+            (runtime.lastSuccessfulAt.exists(lastSuccess =>
+              now.isAfter(lastSuccess.plusNanos(runtime.staleAfter.toNanos))
+            ) || runtime.sourceObservedAt.exists(sourceObservedAt =>
+              now.isAfter(
+                sourceObservedAt.plusNanos(runtime.staleAfter.toNanos)
+              )
+            ))
+          runtime.state match
+            case ProviderRuntimeState.Disabled => "disabled"
+            case ProviderRuntimeState.AuthorizationBlocked |
+                ProviderRuntimeState.Unavailable =>
+              "unavailable"
+            case _ if stale => "stale"
+            case _ if runtime.available && runtime.lastSuccessfulAt.nonEmpty =>
+              "available"
+            case _ => runtimeName(runtime, now)
 
   private def publicationAuthorized(
       entry: ProviderCatalogEntry,
@@ -873,19 +911,38 @@ object PublicCatalogProjector:
         value.map(candidate => subset.values.exists(_ == candidate))
 
 final class PublicCatalogService private (
-    state: Ref[
-      IO,
-      (Either[CatalogEvidenceFailure, PublicCatalogSnapshot], FiniteDuration)
-    ]
+    state: Ref[IO, PublicCatalogService.State],
+    metrics: Option[RuntimeMetrics]
 ):
-  private val MaximumSnapshotAge = 5.seconds
-
   def snapshot: IO[Either[CatalogEvidenceFailure, PublicCatalogSnapshot]] =
+    current
+      .map { current =>
+        val (result, age, _) = current
+        result -> age
+      }
+      .flatMap { (result, age) =>
+        metrics
+          .traverse_(value =>
+            IO.delay(value.apiCatalogValidationAge(age.toNanos))
+          )
+          .as(result)
+      }
+
+  private def current: IO[
+    (
+        Either[CatalogEvidenceFailure, PublicCatalogSnapshot],
+        FiniteDuration,
+        Map[String, Long]
+    )
+  ] =
     (state.get, IO.monotonic).mapN { (current, now) =>
-      val (result, sampledAt) = current
-      if now - sampledAt > MaximumSnapshotAge then
-        Left(CatalogEvidenceFailure.Unavailable)
-      else result
+      val PublicCatalogService.State(result, sampledAt, generations) = current
+      val age = now - sampledAt
+      val usable =
+        if age > PublicCatalogService.MaximumSnapshotAge then
+          Left(CatalogEvidenceFailure.Unavailable)
+        else result
+      (usable, age, generations)
     }
 
   def capabilityScopes(
@@ -897,36 +954,54 @@ final class PublicCatalogService private (
         new IllegalArgumentException("catalog scope lookup is invalid")
       )
     else
-      snapshot.map(_.map { current =>
-        current.capabilitiesByRegion.get(regionId.value).map { region =>
-          val capabilityCode = PublicReadScope.capabilityCode(capability)
-          val status = region.capabilities.find(_.capability == capabilityCode)
-          val scopes = current.readScopesByRegion
-            .getOrElse(regionId.value, Vector.empty)
-            .filter(_.scope.capability == capability)
-            .filter(_.availability == "available")
-          status
-            .map(PublicCapabilityScopeSnapshot(_, scopes))
-            .getOrElse(
-              throw new IllegalStateException(
-                "catalog capability status is missing"
+      current.map { (snapshot, _, generations) =>
+        snapshot.map { current =>
+          current.capabilitiesByRegion.get(regionId.value).map { region =>
+            val capabilityCode = PublicReadScope.capabilityCode(capability)
+            val status =
+              region.capabilities.find(_.capability == capabilityCode)
+            val expectedScopes = current.readScopesByRegion
+              .getOrElse(regionId.value, Vector.empty)
+              .filter(_.scope.capability == capability)
+            val scopes = expectedScopes.filter(_.availability == "available")
+            status
+              .map(value =>
+                PublicCapabilityScopeSnapshot(
+                  value,
+                  scopes,
+                  expectedScopes,
+                  generations.getOrElse(regionId.value, 0L)
+                )
               )
-            )
+              .getOrElse(
+                throw new IllegalStateException(
+                  "catalog capability status is missing"
+                )
+              )
+          }
         }
-      })
+      }
 
 object PublicCatalogService:
-  private val RefreshInterval = 2.seconds
+  private[toolycity] val RefreshInterval = 2.seconds
+  private[toolycity] val MaximumSnapshotAge = 5.seconds
+
+  private final case class State(
+      result: Either[CatalogEvidenceFailure, PublicCatalogSnapshot],
+      sampledAt: FiniteDuration,
+      scopeGenerations: Map[String, Long]
+  )
 
   def resource(
       database: Database,
       candidateProviders: Vector[ProviderCatalogEntry],
       policy: PublicReadPolicy,
       runtimeEvidence: IO[Vector[ProviderRuntimeEvidence]],
-      productRegions: Vector[ProductRegion] = ProductRegionCatalog.all
+      productRegions: Vector[ProductRegion] = ProductRegionCatalog.all,
+      metrics: Option[RuntimeMetrics] = None
   ): Resource[IO, PublicCatalogService] =
     if database == null || candidateProviders == null || policy == null ||
-      runtimeEvidence == null || productRegions == null
+      runtimeEvidence == null || productRegions == null || metrics == null
     then
       Resource.eval(
         IO.raiseError(
@@ -936,19 +1011,26 @@ object PublicCatalogService:
     else
       for
         state <- Resource.eval(
-          Ref.of[
-            IO,
-            (
-                Either[CatalogEvidenceFailure, PublicCatalogSnapshot],
-                FiniteDuration
+          Ref.of[IO, State](
+            State(
+              Left(CatalogEvidenceFailure.Unavailable),
+              Duration.Zero,
+              Map.empty
             )
-          ]((Left(CatalogEvidenceFailure.Unavailable), Duration.Zero))
+          )
         )
-        service = new PublicCatalogService(state)
+        service = new PublicCatalogService(state, metrics)
         refresh =
-          (database.catalog.providerCatalogSnapshots, runtimeEvidence).tupled
-            .flatMap { (registered, runtime) =>
-              val entries = mergeProviderEntries(candidateProviders, registered)
+          for
+            started <- IO.monotonic
+            sampled <- (
+              database.catalog.providerCatalogSnapshotsWithQueryCount,
+              runtimeEvidence
+            ).tupled.flatMap { (registered, runtime) =>
+              val entries = mergeProviderEntries(
+                candidateProviders,
+                registered.snapshots
+              )
               IO.realTimeInstant.map(now =>
                 PublicCatalogProjector.project(
                   productRegions,
@@ -956,18 +1038,65 @@ object PublicCatalogService:
                   policy,
                   runtime,
                   now
-                )
+                ) -> registered.queryCount
               )
-            }
-            .attempt
-            .flatMap {
-              case Right(snapshot) =>
-                IO.monotonic.flatMap(now => state.set((Right(snapshot), now)))
+            }.attempt
+            finished <- IO.monotonic
+            _ <- sampled match
+              case Right((snapshot, queryCount)) =>
+                val expected = snapshot.readScopesByRegion.valuesIterator
+                  .map(_.size)
+                  .sum
+                val available =
+                  snapshot.readScopesByRegion.valuesIterator.flatten
+                    .count(_.availability == "available")
+                val outcome =
+                  if available == expected then "complete"
+                  else if available == 0 then "unavailable"
+                  else "partial"
+                state.get.flatMap { previous =>
+                  val generations = nextScopeGenerations(
+                    previous.result.toOption,
+                    previous.scopeGenerations,
+                    snapshot,
+                    productRegions
+                  )
+                  IO.monotonic.flatMap(now =>
+                    state.set(State(Right(snapshot), now, generations)) *>
+                      metrics.traverse_(value =>
+                        IO.delay(
+                          value.apiCatalogRefresh(
+                            outcome,
+                            (finished - started).toNanos,
+                            available,
+                            expected,
+                            queryCount
+                          )
+                        )
+                      )
+                  )
+                }
               case Left(_) =>
                 IO.monotonic.flatMap(now =>
-                  state.set((Left(CatalogEvidenceFailure.Unavailable), now))
+                  state.update(
+                    _.copy(
+                      result = Left(CatalogEvidenceFailure.Unavailable),
+                      sampledAt = now
+                    )
+                  ) *>
+                    metrics.traverse_(value =>
+                      IO.delay(
+                        value.apiCatalogRefresh(
+                          "unavailable",
+                          (finished - started).toNanos,
+                          0,
+                          0,
+                          0
+                        )
+                      )
+                    )
                 )
-            }
+          yield ()
         _ <- Resource.eval(refresh)
         _ <- Stream
           .fixedDelay[IO](RefreshInterval)
@@ -976,6 +1105,42 @@ object PublicCatalogService:
           .drain
           .background
       yield service
+
+  private def nextScopeGenerations(
+      previous: Option[PublicCatalogSnapshot],
+      previousGenerations: Map[String, Long],
+      current: PublicCatalogSnapshot,
+      regions: Vector[ProductRegion]
+  ): Map[String, Long] =
+    regions.map { region =>
+      val priorGeneration = previousGenerations.getOrElse(region.id.value, 0L)
+      val changed = previous.forall(previousSnapshot =>
+        scopeIdentity(previousSnapshot, region.id.value) !=
+          scopeIdentity(current, region.id.value)
+      )
+      region.id.value ->
+        (if changed then priorGeneration + 1L else priorGeneration)
+    }.toMap
+
+  private def scopeIdentity(
+      snapshot: PublicCatalogSnapshot,
+      regionId: String
+  ): Vector[String] =
+    val scopes = snapshot.readScopesByRegion
+      .getOrElse(regionId, Vector.empty)
+      .map(value =>
+        s"${value.scope.key}|${value.availability}|${value.attribution.getOrElse("")}|${value.exclusiveDatasetCapabilityScope}"
+      )
+      .sorted
+    val capabilities = snapshot.capabilitiesByRegion
+      .get(regionId)
+      .toVector
+      .flatMap(_.capabilities)
+      .map(value =>
+        s"${value.capability}|${value.declared}|${value.availability}|${value.providerIds.sorted.mkString(",")}"
+      )
+      .sorted
+    scopes ++ capabilities
 
   private def mergeProviderEntries(
       candidates: Vector[ProviderCatalogEntry],

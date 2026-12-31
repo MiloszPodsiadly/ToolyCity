@@ -3,6 +3,7 @@ package toolycity
 import cats.effect.{IO, Resource}
 import org.flywaydb.core.Flyway
 import java.sql.Connection
+import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 import scala.util.control.NonFatal
 import toolycity.persistence.CatalogRepository
@@ -22,6 +23,7 @@ private[toolycity] final case class RealtimeProjectionOwnership(
 final class Database private (
     transactions: JdbcTransactionRunner,
     timeoutSeconds: Int,
+    val maxPoolSize: Int,
     persistenceTelemetry: PersistenceTelemetry,
     val storageAdmission: StorageAdmissionController
 ):
@@ -36,6 +38,12 @@ final class Database private (
 
   private[toolycity] def transaction[A](work: Connection => A): IO[A] =
     transactions.transaction(work)
+
+  private[toolycity] def readTransaction[A](
+      timeout: FiniteDuration,
+      isolationLevel: Int
+  )(work: Connection => A): IO[A] =
+    transactions.readTransaction(timeout, isolationLevel)(work)
 
   private[toolycity] def realtimeProjectionOwnership
       : Resource[IO, Option[RealtimeProjectionOwnership]] =
@@ -122,6 +130,7 @@ object Database:
             new Database(
               transactions,
               target.timeoutSeconds,
+              config.maxPoolSize,
               persistenceTelemetry,
               storageAdmission
             )

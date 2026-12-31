@@ -214,7 +214,8 @@ final class RealtimeRepository private (
   import RealtimePersistenceRejectionKind.*
 
   private val MaxSnapshotRecords = 1000
-  private val MaxLatestPositions = 500
+  private val MaxLatestPositions =
+    RealtimeRepository.PublicReadMaxLatestPositions
   private val MaxPublicReadScopes = 16
   private val TypedStateStorageOverheadBytes = 1024L
   private val VehicleStateExpiryStateBytes = 8192L
@@ -2334,11 +2335,11 @@ final class RealtimeRepository private (
         new IllegalArgumentException("typed realtime snapshot read is invalid")
       )
     else
-      transactions.transaction { connection =>
-        connection.setTransactionIsolation(
-          Connection.TRANSACTION_REPEATABLE_READ
-        )
-        val scopeId = lockAndAdmitSnapshotScope(connection, scope, None)
+      transactions.readTransaction(
+        750.millis,
+        Connection.TRANSACTION_REPEATABLE_READ
+      ) { connection =>
+        val scopeId = admittedScopeId(connection, scope, None)
         val feedState = query(
           connection,
           """SELECT last_snapshot_received_at, last_snapshot_published_at,
@@ -7893,6 +7894,8 @@ final class RealtimeRepository private (
   )
 
 object RealtimeRepository:
+  val PublicReadMaxLatestPositions: Int = 5000
+
   def apply(
       transactions: JdbcTransactionRunner,
       admission: RealtimeStorageAdmission,

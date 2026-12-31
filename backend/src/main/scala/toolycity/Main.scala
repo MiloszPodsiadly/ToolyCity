@@ -380,7 +380,8 @@ object Main extends IOApp:
           warsawGps,
           messaging.realtimeProcessingEnabled
         ),
-        ProductRegionCatalog.all
+        ProductRegionCatalog.all,
+        Some(metrics)
       )
     yield RuntimeDependencies(
       pool,
@@ -575,7 +576,8 @@ object Main extends IOApp:
         case WarsawStaticScheduleState.AuthorizationBlocked =>
           ProviderRuntimeState.AuthorizationBlocked
         case WarsawStaticScheduleState.OwnedElsewhere =>
-          ProviderRuntimeState.Unavailable
+          if staticStatus.ready then ProviderRuntimeState.Starting
+          else ProviderRuntimeState.Unavailable
         case WarsawStaticScheduleState.Starting |
             WarsawStaticScheduleState.Fetching =>
           ProviderRuntimeState.Starting
@@ -587,7 +589,8 @@ object Main extends IOApp:
           ProviderRuntimeState.Healthy
         case WarsawStaticScheduleState.InvalidContent |
             WarsawStaticScheduleState.BudgetRefused =>
-          ProviderRuntimeState.Unavailable
+          if staticStatus.ready then ProviderRuntimeState.Degraded
+          else ProviderRuntimeState.Unavailable
       val staticEvidence = ProviderRuntimeEvidence(
         WarsawProviderCatalog.providerId,
         WarsawProviderCatalog.staticFeedId,
@@ -621,18 +624,17 @@ object Main extends IOApp:
             case ProviderIngestionFeedState.Blocked =>
               ProviderRuntimeState.Unavailable
         }
+        val lastCompletePublication = runtime.flatMap(
+          _.lastCompletePublication
+        )
         ProviderRuntimeEvidence(
           WarsawGpsProviderCatalog.providerId,
           feed.feedId,
           state,
-          runtime.exists(status =>
-            status.lastSuccessfulPoll.nonEmpty &&
-              (status.state == ProviderIngestionFeedState.Published ||
-                status.state == ProviderIngestionFeedState.Unchanged)
-          ),
+          lastCompletePublication.nonEmpty,
           None,
-          runtime.flatMap(_.lastSuccessfulPoll),
-          runtime.flatMap(_.lastSourceSignal),
+          lastCompletePublication.map(_.validatedAt),
+          lastCompletePublication.flatMap(_.sourceObservedAt),
           (gpsConfig.pollIntervalSeconds.seconds) * 3
         )
       }

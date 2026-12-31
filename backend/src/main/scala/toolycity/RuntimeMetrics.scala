@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.{
   DoubleAdder,
   LongAdder
 }
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.*
 import toolycity.persistence.*
 import toolycity.provider.krakow.*
 import toolycity.provider.warsaw.WarsawGpsFeed
@@ -123,6 +123,42 @@ final class RuntimeMetrics private (
   private val apiViewAvailableRegions = new AtomicInteger(0)
   private val apiViewUnavailableRegions = new AtomicInteger(0)
   private val apiViewRows = new AtomicInteger(0)
+  private val apiViewRegionOutcomes = Map.from(
+    for
+      region <- RuntimeMetrics.ApiViewRegions
+      outcome <- RuntimeMetrics.ApiViewRegionOutcomes
+    yield (region -> outcome) -> new LongAdder
+  )
+  private val apiViewRegionRefreshDuration = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new FixedHistogram)
+  )
+  private val apiViewRegionRows = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new AtomicInteger(0))
+  )
+  private val apiViewRegionEstimatedBytes = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new AtomicLong(0L))
+  )
+  private val apiViewRegionValidationAgeNanos = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new AtomicLong(-1L))
+  )
+  private val apiViewRegionGenerationChanges = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new LongAdder)
+  )
+  private val apiViewRegionGenerationReuses = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new LongAdder)
+  )
+  private val apiViewRegionPreparedRows = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new LongAdder)
+  )
+  private val apiViewEstimatedBytesHighWater = new AtomicLong(0L)
+  private val apiCatalogRefreshes = Map.from(
+    RuntimeMetrics.ApiCatalogRefreshOutcomes.map(_ -> new LongAdder)
+  )
+  private val apiCatalogRefreshDuration = new FixedHistogram
+  private val apiCatalogExpectedScopes = new AtomicInteger(0)
+  private val apiCatalogAvailableScopes = new AtomicInteger(0)
+  private val apiCatalogQueryCount = new AtomicInteger(0)
+  private val apiCatalogValidationAgeSeconds = new AtomicLong(-1L)
 
   private val admissionCounts = Map.from(
     for
@@ -379,6 +415,59 @@ final class RuntimeMetrics private (
     apiViewAvailableRegions.set(available)
     apiViewUnavailableRegions.set(unavailable)
     apiViewRows.set(nonNegative(rows))
+
+  def apiReadViewRegionRefresh(
+      region: String,
+      outcome: String,
+      elapsedNanos: Long,
+      rows: Int,
+      regionEstimatedBytes: Long,
+      totalEstimatedBytes: Long,
+      validationAgeNanos: Long,
+      preparedRows: Int,
+      generationChanged: Boolean
+  ): Unit =
+    val safeRegion = RuntimeMetrics.ApiViewRegions.find(_ == region)
+    val safeOutcome = RuntimeMetrics.ApiViewRegionOutcomes
+      .find(_ == outcome)
+      .getOrElse("unavailable")
+    safeRegion.foreach { value =>
+      apiViewRegionOutcomes(value -> safeOutcome).increment()
+      apiViewRegionRefreshDuration(value).record(elapsedNanos)
+      apiViewRegionRows(value).set(nonNegative(rows))
+      apiViewRegionEstimatedBytes(value).set(nonNegative(regionEstimatedBytes))
+      apiViewRegionValidationAgeNanos(value).set(validationAgeNanos)
+      apiViewRegionPreparedRows(value).add(nonNegative(preparedRows).toLong)
+      if generationChanged then
+        apiViewRegionGenerationChanges(value).increment()
+      else if safeOutcome == "unchanged" then
+        apiViewRegionGenerationReuses(value).increment()
+    }
+    apiViewEstimatedBytesHighWater.accumulateAndGet(
+      nonNegative(totalEstimatedBytes),
+      (left, right) => math.max(left, right)
+    )
+
+  def apiCatalogRefresh(
+      outcome: String,
+      elapsedNanos: Long,
+      availableScopes: Int,
+      expectedScopes: Int,
+      queryCount: Int
+  ): Unit =
+    val safeOutcome = RuntimeMetrics.ApiCatalogRefreshOutcomes
+      .find(_ == outcome)
+      .getOrElse("unavailable")
+    apiCatalogRefreshes(safeOutcome).increment()
+    apiCatalogRefreshDuration.record(elapsedNanos)
+    apiCatalogExpectedScopes.set(nonNegative(expectedScopes))
+    apiCatalogAvailableScopes.set(nonNegative(availableScopes))
+    apiCatalogQueryCount.set(nonNegative(queryCount))
+
+  def apiCatalogValidationAge(ageNanos: Long): Unit =
+    apiCatalogValidationAgeSeconds.set(
+      math.max(0L, ageNanos) / 1.second.toNanos
+    )
 
   def tripLifecycleCycleCompleted(
       markedStale: Int,
@@ -738,6 +827,34 @@ final class RuntimeMetrics private (
     } ++ apiViewRefreshDuration.render(
       "toolycity_api_view_refresh_duration_seconds",
       "scope=\"regions\""
+    ) ++ RuntimeMetrics.ApiViewRegions.flatMap { region =>
+      RuntimeMetrics.ApiViewRegionOutcomes.map { outcome =>
+        s"toolycity_api_view_region_refreshes_total{region=\"$region\",outcome=\"$outcome\"} ${apiViewRegionOutcomes(region -> outcome).sum()}"
+      }
+    } ++ RuntimeMetrics.ApiViewRegions.flatMap { region =>
+      apiViewRegionRefreshDuration(region).render(
+        "toolycity_api_view_region_refresh_duration_seconds",
+        s"region=\"$region\""
+      ) ++ List(
+        s"toolycity_api_view_region_rows{region=\"$region\"} ${apiViewRegionRows(region).get()}",
+        s"toolycity_api_view_region_estimated_bytes{region=\"$region\"} ${apiViewRegionEstimatedBytes(region).get()}",
+        s"toolycity_api_view_region_validation_age_seconds{region=\"$region\"} ${renderAgeSeconds(apiViewRegionValidationAgeNanos(region).get())}",
+        s"toolycity_api_view_region_generation_changes_total{region=\"$region\"} ${apiViewRegionGenerationChanges(region).sum()}",
+        s"toolycity_api_view_region_generation_reuses_total{region=\"$region\"} ${apiViewRegionGenerationReuses(region).sum()}",
+        s"toolycity_api_view_region_prepared_rows_total{region=\"$region\"} ${apiViewRegionPreparedRows(region).sum()}"
+      )
+    } ++ List(
+      s"toolycity_api_view_estimated_bytes_high_water ${apiViewEstimatedBytesHighWater.get()}"
+    ) ++ RuntimeMetrics.ApiCatalogRefreshOutcomes.map { outcome =>
+      s"toolycity_api_catalog_refreshes_total{outcome=\"$outcome\"} ${apiCatalogRefreshes(outcome).sum()}"
+    } ++ apiCatalogRefreshDuration.render(
+      "toolycity_api_catalog_refresh_duration_seconds",
+      "scope=\"all\""
+    ) ++ List(
+      s"toolycity_api_catalog_expected_scopes ${apiCatalogExpectedScopes.get()}",
+      s"toolycity_api_catalog_available_scopes ${apiCatalogAvailableScopes.get()}",
+      s"toolycity_api_catalog_refresh_query_count ${apiCatalogQueryCount.get()}",
+      s"toolycity_api_catalog_validation_age_seconds ${apiCatalogValidationAgeSeconds.get()}"
     )
     val admissions = StorageGrowthKind.values.toList.flatMap { growth =>
       val growthLabel = growthLabelName(growth)
@@ -974,6 +1091,18 @@ object RuntimeMetrics:
     "resync_closed"
   )
   private val ApiViewRefreshOutcomes =
+    List("complete", "partial", "unavailable")
+  private val ApiViewRegions =
+    List("warsaw", "krakow", "gdansk", "poznan", "gzm")
+  private val ApiViewRegionOutcomes =
+    List(
+      "available",
+      "unchanged",
+      "unsupported",
+      "unavailable",
+      "capacity_exceeded"
+    )
+  private val ApiCatalogRefreshOutcomes =
     List("complete", "partial", "unavailable")
   private val RealtimeStageNames = List(
     "publisher_operation",

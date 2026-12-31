@@ -27,6 +27,14 @@ enum ProviderIngestionPublicationResult:
   case Published
   case Unchanged
 
+final case class ProviderIngestionCompletePublication(
+    validatedAt: Instant,
+    sourceObservedAt: Option[Instant],
+    observationCount: Int,
+    result: ProviderIngestionPublicationResult,
+    publishedEventCount: Int
+)
+
 final case class ProviderIngestionFeedStatus(
     state: ProviderIngestionFeedState,
     consecutiveFailures: Int,
@@ -49,7 +57,8 @@ final case class ProviderIngestionFeedStatus(
     totalRejectedObservations: Long = 0L,
     totalOmittedObservations: Long = 0L,
     totalPartialSnapshots: Long = 0L,
-    totalPublishedEvents: Long = 0L
+    totalPublishedEvents: Long = 0L,
+    lastCompletePublication: Option[ProviderIngestionCompletePublication] = None
 )
 
 final case class ProviderIngestionFeed(
@@ -294,7 +303,23 @@ object ProviderIngestionRuntime:
             totalPartialSnapshots = previous.totalPartialSnapshots +
               (if summary.exists(_.partial) then 1L else 0L),
             totalPublishedEvents = previous.totalPublishedEvents +
-              summary.fold(0L)(_ => publishedEventCount.max(0).toLong)
+              summary.fold(0L)(_ => publishedEventCount.max(0).toLong),
+            lastCompletePublication = summary
+              .filterNot(_.partial)
+              .flatMap { _ =>
+                lastSuccess.map { validatedAt =>
+                  ProviderIngestionCompletePublication(
+                    validatedAt,
+                    lastSignal,
+                    observationCount.max(0),
+                    publicationResult.getOrElse(
+                      ProviderIngestionPublicationResult.Unchanged
+                    ),
+                    publishedEventCount.max(0)
+                  )
+                }
+              }
+              .orElse(previous.lastCompletePublication)
           )
           current.updated(feed.id, next) -> next
         }
@@ -638,7 +663,8 @@ object ProviderIngestionRuntime:
           try Some(now.plus(MaximumSourceSignalFutureSkew))
           catch case _: java.time.DateTimeException => None
         val trustworthySignals = sourceSignals.filter(signal =>
-          latestAllowedSignal.forall(allowed => !signal.isAfter(allowed))
+          !signal.isAfter(now) &&
+            latestAllowedSignal.forall(allowed => !signal.isAfter(allowed))
         )
         SnapshotSummary(
           records.upserts.size,

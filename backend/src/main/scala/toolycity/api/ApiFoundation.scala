@@ -2,6 +2,7 @@ package toolycity.api
 
 import cats.data.OptionT
 import cats.effect.{IO, Resource}
+import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import io.circe.{Decoder, Encoder, Json, Printer}
 import io.circe.syntax.*
@@ -104,6 +105,12 @@ enum ApiProblemKind(
         422,
         "The viewport contains more current vehicles than the response limit; narrow the viewport."
       )
+  case CapacityExceeded
+      extends ApiProblemKind(
+        "read_capacity_exceeded",
+        503,
+        "The complete current vehicle population exceeds the supported regional read capacity."
+      )
   case ResponseTooLarge
       extends ApiProblemKind(
         "response_too_large",
@@ -202,6 +209,7 @@ object ApiFoundation:
     notFoundVariant,
     conflictVariant,
     unsupportedVariant,
+    rateLimitedVariant,
     unavailableVariant
   )
   private val catalogErrorOutput =
@@ -469,7 +477,7 @@ object ApiFoundation:
       .name("listServiceAlerts")
       .summary("Return a bounded page of current authorized service alerts")
 
-  private def openApiDocument(includeCatalog: Boolean): Json =
+  private[api] def openApiDocument(includeCatalog: Boolean): Json =
     val endpoints =
       if includeCatalog then
         List(
@@ -521,11 +529,19 @@ object ApiFoundation:
       metrics: Option[RuntimeMetrics],
       requestIdGenerator: () => String = () => UUID.randomUUID().toString
   ): Resource[IO, HttpRoutes[IO]] =
+    val (boundedViewConcurrency, boundedScheduleConcurrency) =
+      publicPoolConcurrency(database.maxPoolSize, config)
+    val boundedConfig = config.copy(
+      maxConcurrentRegionReads = boundedViewConcurrency
+    )
     for
+      scheduleReadSlots <- Resource.eval(
+        Semaphore[IO](boundedScheduleConcurrency.toLong)
+      )
       vehicleReadView <- PublicVehicleReadView.resource(
         database,
         catalog,
-        config,
+        boundedConfig,
         metrics
       )
       admission <- ApiRequestAdmission.resource(config)
@@ -537,13 +553,31 @@ object ApiFoundation:
             Some(catalog),
             admission,
             metrics,
-            Some(new PublicMobilityReader(database, catalog, vehicleReadView))
+            Some(
+              new PublicMobilityReader(
+                database,
+                catalog,
+                vehicleReadView,
+                scheduleReadSlots
+              )
+            )
           )
         )
       )
     yield routes
 
-  private def routes(
+  private[api] def publicPoolConcurrency(
+      maxPoolSize: Int,
+      config: ApiGatewayConfig
+  ): (Int, Int) =
+    val publicPoolBudget = (maxPoolSize / 2).max(1)
+    val boundedViewConcurrency = config.maxConcurrentRegionReads
+      .min((publicPoolBudget - 1).max(1))
+    val boundedScheduleConcurrency = config.maxConcurrentScheduleReads
+      .min((publicPoolBudget - boundedViewConcurrency).max(0))
+    boundedViewConcurrency -> boundedScheduleConcurrency
+
+  private[api] def routes(
       requestIdGenerator: () => String,
       document: Json,
       catalog: Option[PublicCatalogService],
@@ -593,7 +627,7 @@ object ApiFoundation:
       if !isVersionedApiPath(request) then routes(request)
       else
         OptionT(
-          admission.acquire(request.remoteAddr.map(_.toString)).flatMap {
+          admission.request(request.remoteAddr.map(_.toString)).use {
             case false =>
               val candidate = request.headers.headers
                 .find(_.name == RequestIdHeader)
@@ -605,13 +639,7 @@ object ApiFoundation:
                   renderProblem(
                     ApiProblem.from(ApiProblemKind.RateLimited, requestId),
                     requestId
-                  ).map(response =>
-                    Some(
-                      response.putHeaders(
-                        org.http4s.Header.Raw(CIString("Retry-After"), "1")
-                      )
-                    )
-                  )
+                  ).map(response => Some(withRetryAfter(response)))
             case true =>
               IO.monotonic.flatMap { started =>
                 routes(request).value
@@ -629,11 +657,18 @@ object ApiFoundation:
                       )
                     }
                   }
-                  .guarantee(admission.release)
+                  .map(_.map(withRetryAfter))
               }
           }
         )
     }
+
+  private[api] def withRetryAfter(response: Response[IO]): Response[IO] =
+    if response.status.code == ApiProblemKind.RateLimited.status then
+      response.putHeaders(
+        org.http4s.Header.Raw(CIString("Retry-After"), "1")
+      )
+    else response
 
   private def apiEndpointName(request: Request[IO]): String =
     val path = request.uri.path.renderString

@@ -1,6 +1,7 @@
 package toolycity.api.mobility
 
 import cats.effect.{IO, Ref}
+import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.{Decoder, Encoder, Json, parser}
@@ -20,7 +21,6 @@ import toolycity.api.catalog.{
 }
 import toolycity.domain.*
 import toolycity.persistence.{
-  LatestVehiclePosition,
   DepartureServiceWindow,
   RoutePageKey,
   StopPageKey,
@@ -424,7 +424,8 @@ object ApiStopPage:
 final class PublicMobilityReader private[toolycity] (
     database: Database,
     catalog: PublicCatalogService,
-    vehicleReadView: PublicVehicleReadView
+    vehicleReadView: PublicVehicleReadView,
+    scheduleReadSlots: Semaphore[IO]
 ):
   private final case class SentVehicleSnapshot(
       cursor: String,
@@ -433,6 +434,7 @@ final class PublicMobilityReader private[toolycity] (
 
   private val PolandZone = ZoneId.of("Europe/Warsaw")
   private val MaximumScopes = 16
+  private val MaximumConcurrentScopeReads = 4
   private val MaximumPublicResponseBytes = 8L * 1024L * 1024L
 
   def vehiclesInViewport(
@@ -459,17 +461,19 @@ final class PublicMobilityReader private[toolycity] (
         vehicleReadView.region(regionId).map {
           case Left(problem)     => Left(problem)
           case Right(generation) =>
-            generation.positions.find(_.vehicleId == vehicleId) match
-              case None           => Left(ApiProblemKind.NotFound)
-              case Some(position) =>
-                toApiVehicle(position, generation.scopes, regionId).flatMap {
-                  value =>
-                    Either.cond(
-                      vehicleResponseWithinBudget(Vector(value)),
-                      value,
-                      ApiProblemKind.ResponseTooLarge
-                    )
-                }
+            PublicVehicleId
+              .encode(vehicleId)
+              .toOption
+              .flatMap(generation.byPublicId.get)
+              .map(_.vehicle)
+              .toRight(ApiProblemKind.NotFound)
+              .flatMap { value =>
+                Either.cond(
+                  vehicleResponseWithinBudget(Vector(value)),
+                  value,
+                  ApiProblemKind.ResponseTooLarge
+                )
+              }
         }
 
   def stopsInViewport(
@@ -479,15 +483,17 @@ final class PublicMobilityReader private[toolycity] (
       cursor: Option[String]
   ): IO[Either[ApiProblemKind, ApiStopPage]] =
     val normalizedFilter = PublicSpatialRequest.viewportKey(bounds)
-    IO.realTimeInstant.flatMap(now =>
-      stopPage(
-        regionId,
-        normalizedFilter,
-        limit,
-        cursor,
-        None,
-        Some(bounds),
-        now
+    withScheduleRead(
+      IO.realTimeInstant.flatMap(now =>
+        stopPage(
+          regionId,
+          normalizedFilter,
+          limit,
+          cursor,
+          None,
+          Some(bounds),
+          now
+        )
       )
     )
 
@@ -499,15 +505,17 @@ final class PublicMobilityReader private[toolycity] (
       cursor: Option[String]
   ): IO[Either[ApiProblemKind, ApiStopPage]] =
     val normalizedFilter = PublicSpatialRequest.nearbyKey(center, radius)
-    IO.realTimeInstant.flatMap(now =>
-      stopPage(
-        regionId,
-        normalizedFilter,
-        limit,
-        cursor,
-        Some(center -> radius),
-        None,
-        now
+    withScheduleRead(
+      IO.realTimeInstant.flatMap(now =>
+        stopPage(
+          regionId,
+          normalizedFilter,
+          limit,
+          cursor,
+          Some(center -> radius),
+          None,
+          now
+        )
       )
     )
 
@@ -516,110 +524,121 @@ final class PublicMobilityReader private[toolycity] (
       limit: Int,
       cursor: Option[String]
   ): IO[Either[ApiProblemKind, ApiRoutePage]] =
+    withScheduleRead(routesAuthorized(regionId, limit, cursor))
+
+  private def routesAuthorized(
+      regionId: RegionId,
+      limit: Int,
+      cursor: Option[String]
+  ): IO[Either[ApiProblemKind, ApiRoutePage]] =
     IO.realTimeInstant.flatMap { now =>
       capabilityScopes(regionId, TransitCapability.StaticSchedule).flatMap {
         case Left(problem)   => IO.pure(Left(problem))
         case Right(resolved) =>
-          val scopes = resolved.scopes
-          val byDataset = scopes.groupBy(_.scope.datasetId)
-          val unsafeCoverage = scopes.exists(_.scope.mode.nonEmpty) ||
-            byDataset.values.exists(_.map(_.scope.networkId).distinct.size != 1)
-          val datasets = byDataset.keys.toVector.sortBy(dataset =>
-            dataset.providerId.value + "|" + dataset.value
-          )
-          val serviceDates = byDataset.toVector.flatMap {
-            (datasetId, evidence) =>
-              evidence.headOption.flatMap { first =>
-                first.metadata.datasets
-                  .find(_.id == datasetId)
-                  .flatMap(_.timeZone)
-                  .map(zone => now.atZone(zone).toLocalDate)
-              }
-          }.distinct
-          if unsafeCoverage || datasets.isEmpty || datasets.size > MaximumScopes ||
-            serviceDates.size != 1
-          then IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
-          else
-            val serviceDate = serviceDates.head
-            decodeRouteCursor(cursor) match
-              case Left(problem) => IO.pure(Left(problem))
-              case Right(Some(decoded))
-                  if decoded.regionId != regionId.value ||
-                    decoded.serviceDate != serviceDate =>
-                IO.pure(Left(ApiProblemKind.ObsoleteSnapshot))
-              case Right(decoded) =>
-                val after = decoded.flatMap(_.after)
-                database.schedules
-                  .publicRoutes(
-                    datasets,
-                    serviceDate,
-                    after,
-                    limit
-                  )
-                  .attempt
-                  .flatMap {
-                    case Left(_) =>
-                      IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
-                    case Right(page) if page.activeVersions.isEmpty =>
-                      IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
-                    case Right(page)
-                        if decoded.exists(_.versions != page.activeVersions) =>
-                      IO.pure(Left(ApiProblemKind.ObsoleteSnapshot))
-                    case Right(page) =>
-                      val sourceByDataset = scopes
-                        .groupBy(_.scope.datasetId)
-                        .view
-                        .mapValues(_.head)
-                        .toMap
-                      val mapped = page.routes.traverse { row =>
-                        sourceByDataset
-                          .get(row.versionId.datasetId)
-                          .toRight(ApiProblemKind.EvidenceUnavailable)
-                          .flatMap(source => toApiRoute(row, regionId, source))
-                      }
-                      val nextCursor =
-                        if page.hasMore then
-                          page.routes.lastOption.map(row =>
-                            encodeRouteCursor(
-                              RouteCursor(
-                                regionId.value,
-                                serviceDate,
-                                page.activeVersions,
-                                Some(
-                                  RoutePageKey(
-                                    row.versionId.datasetId.providerId,
-                                    row.versionId.datasetId,
-                                    row.route.id
+          val scopes = exactStaticSources(resolved)
+          scopes match
+            case Left(problem)   => IO.pure(Left(problem))
+            case Right(evidence) =>
+              val byDataset = evidence.groupBy(_.scope.datasetId)
+              val datasets = byDataset.keys.toVector.sortBy(dataset =>
+                dataset.providerId.value + "|" + dataset.value
+              )
+              val serviceDates = byDataset.toVector.flatMap {
+                (datasetId, datasetEvidence) =>
+                  datasetEvidence.headOption.flatMap { first =>
+                    first.metadata.datasets
+                      .find(_.id == datasetId)
+                      .flatMap(_.timeZone)
+                      .map(zone => now.atZone(zone).toLocalDate)
+                  }
+              }.distinct
+              if datasets.isEmpty || datasets.size > MaximumScopes ||
+                serviceDates.size != 1
+              then IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
+              else
+                val serviceDate = serviceDates.head
+                decodeRouteCursor(cursor) match
+                  case Left(problem) => IO.pure(Left(problem))
+                  case Right(Some(decoded))
+                      if decoded.regionId != regionId.value ||
+                        decoded.serviceDate != serviceDate ||
+                        decoded.scopeGeneration != resolved.scopeGeneration =>
+                    IO.pure(Left(ApiProblemKind.ObsoleteSnapshot))
+                  case Right(decoded) =>
+                    val after = decoded.flatMap(_.after)
+                    database.schedules
+                      .publicRoutes(datasets, serviceDate, after, limit)
+                      .attempt
+                      .flatMap {
+                        case Left(_) =>
+                          IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
+                        case Right(page) if page.activeVersions.isEmpty =>
+                          IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
+                        case Right(page)
+                            if decoded.exists(
+                              _.versions != page.activeVersions
+                            ) =>
+                          IO.pure(Left(ApiProblemKind.ObsoleteSnapshot))
+                        case Right(page) =>
+                          val sourceByDataset = evidence
+                            .groupBy(_.scope.datasetId)
+                            .view
+                            .mapValues(_.head)
+                            .toMap
+                          val mapped = page.routes.traverse { row =>
+                            sourceByDataset
+                              .get(row.versionId.datasetId)
+                              .toRight(ApiProblemKind.EvidenceUnavailable)
+                              .flatMap(source =>
+                                toApiRoute(row, regionId, source)
+                              )
+                          }
+                          val nextCursor =
+                            if page.hasMore then
+                              page.routes.lastOption.map(row =>
+                                encodeRouteCursor(
+                                  RouteCursor(
+                                    regionId.value,
+                                    serviceDate,
+                                    page.activeVersions,
+                                    resolved.scopeGeneration,
+                                    Some(
+                                      RoutePageKey(
+                                        row.versionId.datasetId.providerId,
+                                        row.versionId.datasetId,
+                                        row.route.id
+                                      )
+                                    )
                                   )
                                 )
                               )
-                            )
-                          )
-                        else None
-                      mapped match
-                        case Left(problem) => IO.pure(Left(problem))
-                        case Right(values)
-                            if !routeResponseWithinBudget(
-                              values,
-                              page.activeVersions,
-                              nextCursor
-                            ) =>
-                          IO.pure(Left(ApiProblemKind.ResponseTooLarge))
-                        case Right(values) =>
-                          IO.pure(
-                            Right(
-                              ApiRoutePage(
-                                now.toString,
-                                regionId.value,
-                                page.activeVersions.map(version =>
-                                  s"${version.datasetId.providerId.value}/${version.datasetId.value}/${version.value}"
-                                ),
-                                values,
-                                nextCursor
+                            else None
+                          mapped match
+                            case Left(problem) => IO.pure(Left(problem))
+                            case Right(values)
+                                if !routeResponseWithinBudget(
+                                  values,
+                                  page.activeVersions,
+                                  nextCursor
+                                ) =>
+                              IO.pure(Left(ApiProblemKind.ResponseTooLarge))
+                            case Right(values) =>
+                              revalidateScopeGeneration(
+                                regionId,
+                                resolved.scopeGeneration,
+                                Right(
+                                  ApiRoutePage(
+                                    now.toString,
+                                    regionId.value,
+                                    page.activeVersions.map(version =>
+                                      s"${version.datasetId.providerId.value}/${version.datasetId.value}/${version.value}"
+                                    ),
+                                    values,
+                                    nextCursor
+                                  )
+                                )
                               )
-                            )
-                          )
-                  }
+                      }
       }
     }
 
@@ -636,40 +655,53 @@ final class PublicMobilityReader private[toolycity] (
     if limit <= 0 || limit > 100 || invalidCursor then
       IO.pure(Left(ApiProblemKind.InvalidParameter))
     else
-      vehicleReadView.tryAcquireStream.flatMap {
-        case false => IO.pure(Left(ApiProblemKind.RateLimited))
-        case true  =>
-          vehicleReadView
-            .region(regionId)
-            .flatMap {
-              case Left(problem) =>
-                vehicleReadView.releaseStream.as(Left(problem))
-              case Right(generation) =>
-                vehicleSnapshot(regionId, bounds, limit, generation) match
-                  case Left(problem) =>
-                    vehicleReadView.releaseStream.as(Left(problem))
-                  case Right(snapshot) =>
-                    val initial = ApiVehicleSseFrame
-                      .event(
-                        snapshot.snapshotCursor,
-                        "snapshot",
-                        snapshot.asJson.noSpaces
+      val prepare = vehicleReadView.region(regionId).flatMap {
+        case Left(problem)     => IO.pure(Left(problem))
+        case Right(generation) =>
+          vehicleSnapshot(regionId, bounds, limit, generation) match
+            case Left(problem)   => IO.pure(Left(problem))
+            case Right(snapshot) =>
+              val initial = ApiVehicleSseFrame
+                .event(
+                  snapshot.snapshotCursor,
+                  "snapshot",
+                  snapshot.asJson.noSpaces
+                )
+                .toOption
+                .filter(frameWithinSseBudget)
+              initial match
+                case None => IO.pure(Left(ApiProblemKind.ResponseTooLarge))
+                case Some(frame) =>
+                  IO.pure(
+                    Right(
+                      vehicleStreamBody(
+                        regionId,
+                        bounds,
+                        limit,
+                        generation,
+                        snapshot,
+                        frame
                       )
-                      .toOption
-                      .filter(frameWithinSseBudget)
-                    initial match
-                      case None =>
-                        vehicleReadView.releaseStream
-                          .as(Left(ApiProblemKind.ResponseTooLarge))
-                      case Some(_) =>
-                        val body = vehicleStreamBody(regionId, bounds, limit)
-                          .onFinalize(vehicleReadView.releaseStream)
-                        IO.pure(Right(body))
-            }
-            .onError(_ => vehicleReadView.releaseStream)
+                    )
+                  )
       }
+      PublicMobilityReader.withStreamSlot(
+        vehicleReadView.tryAcquireStream,
+        vehicleReadView.releaseStream,
+        prepare
+      )(body => body.onFinalize(vehicleReadView.releaseStream))
 
   def routeGeometry(
+      regionId: RegionId,
+      rawRouteId: String,
+      direction: Option[String],
+      shape: Option[String]
+  ): IO[Either[ApiProblemKind, ApiRouteGeometry]] =
+    withScheduleRead(
+      routeGeometryAuthorized(regionId, rawRouteId, direction, shape)
+    )
+
+  private def routeGeometryAuthorized(
       regionId: RegionId,
       rawRouteId: String,
       direction: Option[String],
@@ -691,12 +723,21 @@ final class PublicMobilityReader private[toolycity] (
                       case Left(problem)         => IO.pure(Left(problem))
                       case Right(geometryScopes) =>
                         val matchingScopes = for
-                          scheduleScope <- scheduleScopes.scopes
-                          geometryScope <- geometryScopes.scopes
-                          if scheduleScope.scope.datasetId == scopedRoute.datasetId &&
-                            geometryScope.scope.datasetId == scopedRoute.datasetId &&
+                          scheduleScope <- exactAvailableScope(
+                            scheduleScopes,
+                            scopedRoute.datasetId,
+                            TransitCapability.StaticSchedule
+                          ).toVector
+                          geometryScope <- exactAvailableScope(
+                            geometryScopes,
+                            scopedRoute.datasetId,
+                            TransitCapability.RouteGeometry
+                          ).toVector
+                          if scheduleScope.scope.feedId == geometryScope.scope.feedId &&
+                            scheduleScope.scope.namespace == geometryScope.scope.namespace &&
                             scheduleScope.scope.networkId == geometryScope.scope.networkId &&
-                            scheduleScope.scope.mode.isEmpty && geometryScope.scope.mode.isEmpty
+                            scheduleScope.scope.mode.isEmpty &&
+                            geometryScope.scope.mode.isEmpty
                         yield scheduleScope
                         matchingScopes.headOption match
                           case Some(source) =>
@@ -778,110 +819,101 @@ final class PublicMobilityReader private[toolycity] (
                                             )
                                           case Right(result) =>
                                             val versionId = result.versionId.get
-                                            database.schedules
-                                              .findVersion(versionId)
-                                              .attempt
-                                              .map {
-                                                case Left(_) =>
-                                                  Left(
-                                                    ApiProblemKind.EvidenceUnavailable
-                                                  )
-                                                case Right(None) =>
-                                                  Left(
-                                                    ApiProblemKind.ObsoleteSnapshot
-                                                  )
-                                                case Right(Some(version)) =>
-                                                  result.variants
-                                                    .traverse { variant =>
-                                                      val shapePublicId =
-                                                        variant.shapeId
-                                                          .traverse(id =>
-                                                            PublicScopedId
-                                                              .encode(
-                                                                scopedRoute.providerId,
-                                                                scopedRoute.datasetId,
-                                                                id
-                                                              )
-                                                              .left
-                                                              .map(_ =>
-                                                                ApiProblemKind.EvidenceUnavailable
-                                                              )
-                                                          )
-                                                      val directionPublicId =
-                                                        variant.directionId
-                                                          .traverse(id =>
-                                                            PublicScopedId
-                                                              .encode(
-                                                                scopedRoute.providerId,
-                                                                scopedRoute.datasetId,
-                                                                id
-                                                              )
-                                                              .left
-                                                              .map(_ =>
-                                                                ApiProblemKind.EvidenceUnavailable
-                                                              )
-                                                          )
-                                                      for
-                                                        shapeIdValue <-
-                                                          shapePublicId
-                                                        directionIdValue <-
-                                                          directionPublicId
-                                                        variantId <-
-                                                          PublicScopedId
-                                                            .encode(
-                                                              scopedRoute.providerId,
-                                                              scopedRoute.datasetId,
-                                                              s"${variant.directionId.getOrElse("-")}|${variant.shapeId.getOrElse("no-shape")}"
-                                                            )
-                                                            .left
-                                                            .map(_ =>
-                                                              ApiProblemKind.EvidenceUnavailable
-                                                            )
-                                                      yield ApiRouteVariant(
-                                                        variantId,
-                                                        directionIdValue,
-                                                        shapeIdValue,
-                                                        Option.when(
-                                                          variant.points.size >= 2
-                                                        )(
-                                                          ApiLineString(
-                                                            "LineString",
-                                                            variant.points.map(
-                                                              point =>
-                                                                ApiCoordinate(
-                                                                  point.longitude.value,
-                                                                  point.latitude.value
-                                                                )
-                                                            )
-                                                          )
-                                                        ),
-                                                        if variant.shapeId.isEmpty
-                                                        then "missing_shape"
-                                                        else if variant.points.size < 2
-                                                        then
-                                                          "insufficient_geometry"
-                                                        else "available"
+                                            result.variants
+                                              .traverse { variant =>
+                                                val shapePublicId =
+                                                  variant.shapeId.traverse(id =>
+                                                    PublicScopedId
+                                                      .encode(
+                                                        scopedRoute.providerId,
+                                                        scopedRoute.datasetId,
+                                                        id
                                                       )
-                                                    }
-                                                    .flatMap { variants =>
-                                                      val response =
-                                                        ApiRouteGeometry(
-                                                          regionId.value,
-                                                          rawRouteId,
-                                                          versionId.value,
-                                                          version.publishedAt
-                                                            .map(_.toString),
-                                                          variants
+                                                      .left
+                                                      .map(_ =>
+                                                        ApiProblemKind.EvidenceUnavailable
+                                                      )
+                                                  )
+                                                val directionPublicId =
+                                                  variant.directionId.traverse(
+                                                    id =>
+                                                      PublicScopedId
+                                                        .encode(
+                                                          scopedRoute.providerId,
+                                                          scopedRoute.datasetId,
+                                                          id
                                                         )
-                                                      Either.cond(
-                                                        routeGeometryResponseWithinBudget(
-                                                          response
-                                                        ),
-                                                        response,
-                                                        ApiProblemKind.ResponseTooLarge
+                                                        .left
+                                                        .map(_ =>
+                                                          ApiProblemKind.EvidenceUnavailable
+                                                        )
+                                                  )
+                                                for
+                                                  shapeIdValue <- shapePublicId
+                                                  directionIdValue <-
+                                                    directionPublicId
+                                                  variantId <- PublicScopedId
+                                                    .encode(
+                                                      scopedRoute.providerId,
+                                                      scopedRoute.datasetId,
+                                                      s"${variant.directionId.getOrElse("-")}|${variant.shapeId.getOrElse("no-shape")}"
+                                                    )
+                                                    .left
+                                                    .map(_ =>
+                                                      ApiProblemKind.EvidenceUnavailable
+                                                    )
+                                                yield ApiRouteVariant(
+                                                  variantId,
+                                                  directionIdValue,
+                                                  shapeIdValue,
+                                                  Option.when(
+                                                    variant.points.size >= 2
+                                                  )(
+                                                    ApiLineString(
+                                                      "LineString",
+                                                      variant.points.map(
+                                                        point =>
+                                                          ApiCoordinate(
+                                                            point.longitude.value,
+                                                            point.latitude.value
+                                                          )
                                                       )
-                                                    }
+                                                    )
+                                                  ),
+                                                  if variant.shapeId.isEmpty
+                                                  then "missing_shape"
+                                                  else if variant.points.size < 2
+                                                  then "insufficient_geometry"
+                                                  else "available"
+                                                )
                                               }
+                                              .flatMap { variants =>
+                                                val response = ApiRouteGeometry(
+                                                  regionId.value,
+                                                  rawRouteId,
+                                                  versionId.value,
+                                                  result.publishedAt
+                                                    .map(_.toString),
+                                                  variants
+                                                )
+                                                Either.cond(
+                                                  routeGeometryResponseWithinBudget(
+                                                    response
+                                                  ),
+                                                  response,
+                                                  ApiProblemKind.ResponseTooLarge
+                                                )
+                                              }
+                                              .fold(
+                                                problem =>
+                                                  IO.pure(Left(problem)),
+                                                response =>
+                                                  revalidateScopeGeneration(
+                                                    regionId,
+                                                    scheduleScopes.scopeGeneration,
+                                                    Right(response)
+                                                  )
+                                              )
                                         }
                                     }
                           case None => IO.pure(Left(ApiProblemKind.NotFound))
@@ -895,22 +927,37 @@ final class PublicMobilityReader private[toolycity] (
       rawHorizonMinutes: Option[String],
       rawLimit: Option[String]
   ): IO[Either[ApiProblemKind, ApiDeparturePage]] =
+    withScheduleRead(
+      departuresAuthorized(
+        regionId,
+        rawStopId,
+        rawFrom,
+        rawHorizonMinutes,
+        rawLimit
+      )
+    )
+
+  private def departuresAuthorized(
+      regionId: RegionId,
+      rawStopId: String,
+      rawFrom: String,
+      rawHorizonMinutes: Option[String],
+      rawLimit: Option[String]
+  ): IO[Either[ApiProblemKind, ApiDeparturePage]] =
     val parsedRequest = for
-      stopValue <- PublicScopedId
+      stopValue <- PublicStaticId
         .parse(rawStopId)
-        .left
-        .map(_ => ApiProblemKind.InvalidParameter)
-      stop <- StopId
-        .from(
-          SourceNamespace.forDataset(stopValue.datasetId),
-          stopValue.nativeId
-        )
         .left
         .map(_ => ApiProblemKind.InvalidParameter)
       from <- Either
         .catchNonFatal(java.time.OffsetDateTime.parse(rawFrom).toInstant)
         .left
         .map(_ => ApiProblemKind.InvalidParameter)
+      _ <- Either.cond(
+        !from.isAfter(Instant.MAX.minusSeconds(120L * 60L)),
+        (),
+        ApiProblemKind.InvalidParameter
+      )
       horizon <- rawHorizonMinutes match
         case None        => Right(60)
         case Some(value) =>
@@ -923,10 +970,10 @@ final class PublicMobilityReader private[toolycity] (
           value.toIntOption
             .filter(rows => rows > 0 && rows <= 100)
             .toRight(ApiProblemKind.InvalidParameter)
-    yield (stopValue, stop, from, horizon, limit)
+    yield (stopValue, from, horizon, limit)
     parsedRequest match
-      case Left(problem) => IO.pure(Left(problem))
-      case Right((stopValue, stop, from, horizon, limit)) =>
+      case Left(problem)                            => IO.pure(Left(problem))
+      case Right((stopValue, from, horizon, limit)) =>
         capabilityScopes(regionId, TransitCapability.StaticSchedule).flatMap {
           case Left(problem)         => IO.pure(Left(problem))
           case Right(scheduleScopes) =>
@@ -934,26 +981,21 @@ final class PublicMobilityReader private[toolycity] (
               .flatMap {
                 case Left(problem)          => IO.pure(Left(problem))
                 case Right(departureScopes) =>
-                  val staticByDataset = scheduleScopes.scopes
-                    .filter(_.scope.mode.isEmpty)
-                    .groupBy(_.scope.datasetId)
-                  val supportedDatasets = departureScopes.scopes
-                    .filter(_.scope.mode.isEmpty)
-                    .filter(scope =>
-                      staticByDataset
-                        .get(scope.scope.datasetId)
-                        .exists(
-                          _.exists(_.scope.networkId == scope.scope.networkId)
-                        )
+                  val selected = for
+                    scheduleScope <- exactAvailableScope(
+                      scheduleScopes,
+                      stopValue.datasetId,
+                      TransitCapability.StaticSchedule
                     )
-                    .map(_.scope.datasetId)
-                    .toSet
-                  val selected = staticByDataset
-                    .get(stopValue.datasetId)
-                    .flatMap(_.headOption)
-                    .filter(_ =>
-                      supportedDatasets.contains(stopValue.datasetId)
+                    departureScope <- exactAvailableScope(
+                      departureScopes,
+                      stopValue.datasetId,
+                      TransitCapability.StopDepartures
                     )
+                    if scheduleScope.scope.feedId == departureScope.scope.feedId &&
+                      scheduleScope.scope.namespace == departureScope.scope.namespace &&
+                      scheduleScope.scope.networkId == departureScope.scope.networkId
+                  yield scheduleScope
                   selected match
                     case None         => IO.pure(Left(ApiProblemKind.NotFound))
                     case Some(source) =>
@@ -969,10 +1011,14 @@ final class PublicMobilityReader private[toolycity] (
                           val until = from.plusSeconds(horizon.toLong * 60L)
                           val currentServiceDate =
                             from.atZone(scheduleZone).toLocalDate
-                          val serviceDates = Vector(
-                            currentServiceDate.minusDays(1),
-                            currentServiceDate
-                          )
+                          val serviceDates =
+                            Vector(-1L, 0L, 1L).flatMap(offset =>
+                              Either
+                                .catchNonFatal(
+                                  currentServiceDate.plusDays(offset)
+                                )
+                                .toOption
+                            )
                           val windows = serviceDates.flatMap { date =>
                             val serviceDay = ServiceDate
                               .from(date)
@@ -991,17 +1037,18 @@ final class PublicMobilityReader private[toolycity] (
                                   java.time.Duration.between(dayStart, from)
                                 val upperDuration =
                                   java.time.Duration.between(dayStart, until)
-                                val lower = lowerDuration.getSeconds
-                                val upper = upperDuration.getSeconds +
-                                  (if upperDuration.getNano > 0 then 1L else 0L)
+                                val lower = lowerDuration.getSeconds +
+                                  (if lowerDuration.getNano > 0 then 1L else 0L)
+                                val upper = upperDuration.getSeconds
+                                val clampedLower = math.max(0L, lower)
                                 Option.when(
-                                  upper >= 0 && lower >= 0 && upper >= lower
+                                  upper >= 0 && upper >= clampedLower
                                 )(
                                   DepartureServiceWindow(
                                     stopValue.datasetId,
-                                    stop,
+                                    stopValue.stopId,
                                     date,
-                                    lower,
+                                    clampedLower,
                                     upper
                                   )
                                 )
@@ -1019,7 +1066,7 @@ final class PublicMobilityReader private[toolycity] (
                                     Left(ApiProblemKind.EvidenceUnavailable)
                                   )
                                 case Right(page)
-                                    if page.activeVersions.isEmpty =>
+                                    if page.activeVersions.size != windows.size =>
                                   IO.pure(
                                     Left(ApiProblemKind.EvidenceUnavailable)
                                   )
@@ -1089,21 +1136,20 @@ final class PublicMobilityReader private[toolycity] (
                                             tripPublicId <- tripId
                                             routePublicId <- routeId
                                             _ <- Either.cond(
-                                              !time.isBefore(from) && !time
-                                                .isAfter(until),
+                                              departure.frequencySemantics.nonEmpty == frequencyEnd.nonEmpty,
                                               (),
                                               ApiProblemKind.EvidenceUnavailable
                                             )
-                                            sourceScope <- staticByDataset
-                                              .get(
-                                                departure.versionId.datasetId
-                                              )
-                                              .flatMap(_.headOption)
-                                              .toRight(
-                                                ApiProblemKind.EvidenceUnavailable
-                                              )
-                                            source = sourceInfo(
-                                              sourceScope,
+                                            _ <- Either.cond(
+                                              !time.isAfter(until) &&
+                                                frequencyEnd.fold(
+                                                  !time.isBefore(from)
+                                                )(_.isAfter(from)),
+                                              (),
+                                              ApiProblemKind.EvidenceUnavailable
+                                            )
+                                            publicSource = sourceInfo(
+                                              source,
                                               SourceNamespace.forDataset(
                                                 departure.versionId.datasetId
                                               )
@@ -1132,7 +1178,7 @@ final class PublicMobilityReader private[toolycity] (
                                               departure.routeMode
                                             ),
                                             departure.pickupRule,
-                                            source,
+                                            publicSource,
                                             departure.versionId.value,
                                             departure.publishedAt
                                               .map(_.toString)
@@ -1141,36 +1187,54 @@ final class PublicMobilityReader private[toolycity] (
                                   }
                                   mapped match
                                     case Left(problem) => IO.pure(Left(problem))
-                                    case Right(values)
-                                        if !departureResponseWithinBudget(
-                                          values.sortBy(value =>
-                                            (value.departureAt, value.id)
-                                          ),
-                                          page.activeVersions
-                                        ) =>
-                                      IO.pure(
-                                        Left(ApiProblemKind.ResponseTooLarge)
-                                      )
                                     case Right(values) =>
-                                      IO.realTimeInstant.map(now =>
-                                        Right(
-                                          ApiDeparturePage(
-                                            now.toString,
-                                            regionId.value,
-                                            from.toString,
-                                            horizon,
-                                            page.activeVersions.map {
-                                              (date, version) =>
-                                                s"${date.toString}:${version.datasetId.providerId.value}/${version.datasetId.value}/${version.value}"
-                                            },
-                                            "scheduled_only",
-                                            values.sortBy(value =>
-                                              (value.departureAt, value.id)
-                                            ),
-                                            page.hasMore
+                                      val inHorizon = values.filter { value =>
+                                        val start =
+                                          Instant.parse(value.departureAt)
+                                        val frequencyEnd = value.frequencyEndAt
+                                          .map(Instant.parse)
+                                        PublicMobilityReader
+                                          .departureWithinHorizon(
+                                            start,
+                                            frequencyEnd,
+                                            from,
+                                            until
+                                          )
+                                      }
+                                      val ordered = inHorizon.sortBy(value =>
+                                        (value.departureAt, value.id)
+                                      )
+                                      val pageValues = ordered.take(limit)
+                                      if !departureResponseWithinBudget(
+                                          pageValues,
+                                          page.activeVersions
+                                        )
+                                      then
+                                        IO.pure(
+                                          Left(ApiProblemKind.ResponseTooLarge)
+                                        )
+                                      else
+                                        IO.realTimeInstant.flatMap(now =>
+                                          revalidateScopeGeneration(
+                                            regionId,
+                                            scheduleScopes.scopeGeneration,
+                                            Right(
+                                              ApiDeparturePage(
+                                                now.toString,
+                                                regionId.value,
+                                                from.toString,
+                                                horizon,
+                                                page.activeVersions.map {
+                                                  (date, version) =>
+                                                    s"${date.toString}:${version.datasetId.providerId.value}/${version.datasetId.value}/${version.value}"
+                                                },
+                                                "scheduled_only",
+                                                pageValues,
+                                                page.hasMore || ordered.size > limit
+                                              )
+                                            )
                                           )
                                         )
-                                      )
                               }
               }
         }
@@ -1188,10 +1252,17 @@ final class PublicMobilityReader private[toolycity] (
           case Left(problem) => IO.pure(Left(problem))
           case Right(resolved) if resolved.status.availability != "available" =>
             IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
+          case Right(resolved) if resolved.scopes.isEmpty =>
+            IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
           case Right(resolved) if resolved.scopes.size > MaximumScopes =>
             IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
           case Right(resolved) =>
-            val evidence = resolved.scopes.sortBy(_.scope.key)
+            val evidence = resolved.scopes.sortWith((left, right) =>
+              PublicMobilityReader.compareDatabaseText(
+                left.scope.key,
+                right.scope.key
+              ) < 0
+            )
             val scopeKeys = evidence.map(_.scope.key)
             decodeAlertCursor(rawCursor) match
               case Left(problem) => IO.pure(Left(problem))
@@ -1202,19 +1273,25 @@ final class PublicMobilityReader private[toolycity] (
                 toFeedScopes(evidence) match
                   case Left(problem)     => IO.pure(Left(problem))
                   case Right(feedScopes) =>
-                    val reads = evidence.zip(feedScopes).parTraverse {
-                      case (source, feedScope) =>
-                        val after =
-                          decoded.flatMap(_.after.get(source.scope.key))
-                        database.realtime
-                          .readTypedCurrentSnapshotPage(
-                            feedScope,
-                            after,
-                            limit + 1
-                          )
-                          .attempt
-                          .map(result => (source, result))
-                    }
+                    val reads = evidence
+                      .zip(feedScopes)
+                      .grouped(MaximumConcurrentScopeReads)
+                      .toVector
+                      .traverse { batch =>
+                        batch.parTraverse { (source, feedScope) =>
+                          val after =
+                            decoded.flatMap(_.after.get(source.scope.key))
+                          database.realtime
+                            .readTypedCurrentSnapshotPage(
+                              feedScope,
+                              after,
+                              limit + 1
+                            )
+                            .attempt
+                            .map(result => (source, result))
+                        }
+                      }
+                      .map(_.flatten)
                     reads.flatMap { results =>
                       results.collectFirst { case (_, Left(_)) => () } match
                         case Some(_) =>
@@ -1236,8 +1313,18 @@ final class PublicMobilityReader private[toolycity] (
                                 .flatMap { (source, page) =>
                                   page.values.map(state => (source, state))
                                 }
-                                .sortBy { (source, state) =>
-                                  (source.scope.key, state.entityKey)
+                                .sortWith { (left, right) =>
+                                  val scopeOrder =
+                                    PublicMobilityReader.compareDatabaseText(
+                                      left._1.scope.key,
+                                      right._1.scope.key
+                                    )
+                                  if scopeOrder != 0 then scopeOrder < 0
+                                  else
+                                    PublicMobilityReader.compareDatabaseText(
+                                      left._2.entityKey,
+                                      right._2.entityKey
+                                    ) < 0
                                 }
                               val decodedAlerts = rows.traverse {
                                 (source, state) =>
@@ -1268,15 +1355,30 @@ final class PublicMobilityReader private[toolycity] (
                                     case None => rows
                                     case Some((cutoffScope, cutoffEntity)) =>
                                       rows.filter { (source, state) =>
-                                        source.scope.key < cutoffScope ||
-                                        (source.scope.key == cutoffScope &&
-                                          state.entityKey <= cutoffEntity)
+                                        val scopeOrder =
+                                          PublicMobilityReader
+                                            .compareDatabaseText(
+                                              source.scope.key,
+                                              cutoffScope
+                                            )
+                                        scopeOrder < 0 ||
+                                        (scopeOrder == 0 &&
+                                          PublicMobilityReader
+                                            .compareDatabaseText(
+                                              state.entityKey,
+                                              cutoffEntity
+                                            ) <= 0)
                                       }
-                                  val nextAfter = consumed
-                                    .groupBy(_._1.scope.key)
-                                    .view
-                                    .mapValues(_.map(_._2.entityKey).max)
-                                    .toMap
+                                  val previousAfter = decoded.fold(
+                                    Map.empty[String, String]
+                                  )(_.after)
+                                  val nextAfter =
+                                    PublicMobilityReader.advanceAlertAfter(
+                                      previousAfter,
+                                      consumed.map { (source, state) =>
+                                        source.scope.key -> state.entityKey
+                                      }
+                                    )
                                   val nextCursor = Option.when(hasMore)(
                                     encodeAlertCursor(
                                       AlertCursor(
@@ -1305,12 +1407,11 @@ final class PublicMobilityReader private[toolycity] (
                                       )
                                   }
                                   val sourceStatus =
-                                    if sourceSnapshots.exists(
-                                        _.completeness == "partial"
-                                      )
-                                    then "partial"
-                                    else if active.isEmpty then "complete_empty"
-                                    else "complete"
+                                    PublicMobilityReader.alertSourceStatus(
+                                      sourceSnapshots.map(_.completeness),
+                                      hasMore,
+                                      active.size
+                                    )
                                   if !alertResponseWithinBudget(
                                       alertValues,
                                       sourceSnapshots,
@@ -1321,18 +1422,31 @@ final class PublicMobilityReader private[toolycity] (
                                       Left(ApiProblemKind.ResponseTooLarge)
                                     )
                                   else
-                                    IO.pure(
-                                      Right(
-                                        ApiAlertPage(
-                                          now.toString,
-                                          regionId.value,
-                                          sourceStatus,
-                                          sourceSnapshots,
-                                          alertValues,
-                                          nextCursor
-                                        )
+                                    catalog
+                                      .capabilityScopes(
+                                        regionId,
+                                        TransitCapability.ServiceAlerts
                                       )
-                                    )
+                                      .map {
+                                        case Right(Some(current))
+                                            if current.scopeGeneration == resolved.scopeGeneration =>
+                                          Right(
+                                            ApiAlertPage(
+                                              now.toString,
+                                              regionId.value,
+                                              sourceStatus,
+                                              sourceSnapshots,
+                                              alertValues,
+                                              nextCursor
+                                            )
+                                          )
+                                        case Right(Some(_)) =>
+                                          Left(ApiProblemKind.ObsoleteSnapshot)
+                                        case Right(None) | Left(_) =>
+                                          Left(
+                                            ApiProblemKind.EvidenceUnavailable
+                                          )
+                                      }
                     }
         }
       }
@@ -1349,12 +1463,21 @@ final class PublicMobilityReader private[toolycity] (
     capabilityScopes(regionId, TransitCapability.StaticSchedule).flatMap {
       case Left(problem)   => IO.pure(Left(problem))
       case Right(resolved) =>
-        val allScheduleScopes = resolved.scopes
-        val scheduleScopes = resolved.scopes.filter(_.scope.mode.isEmpty)
+        val allScheduleScopes = resolved.expectedScopes.filter(
+          _.scope.capability == TransitCapability.StaticSchedule
+        )
+        val scheduleScopes = resolved.scopes.filter(
+          _.scope.capability == TransitCapability.StaticSchedule
+        )
         val byDataset = scheduleScopes.groupBy(_.scope.datasetId)
         val unsafeScopeCoverage =
-          allScheduleScopes.exists(_.scope.mode.nonEmpty) ||
-            byDataset.values.exists(_.map(_.scope.networkId).distinct.size != 1)
+          allScheduleScopes.exists(scope =>
+            scope.scope.mode.nonEmpty ||
+              scope.availability != "available" ||
+              !scope.exclusiveDatasetCapabilityScope
+          ) || allScheduleScopes.size != scheduleScopes.size ||
+            allScheduleScopes.map(_.scope.key).sorted !=
+            scheduleScopes.map(_.scope.key).sorted
         val datasets = byDataset.keys.toVector.sortBy(dataset =>
           dataset.providerId.value + "|" + dataset.value
         )
@@ -1370,7 +1493,7 @@ final class PublicMobilityReader private[toolycity] (
         else
           val serviceDate = now.atZone(PolandZone).toLocalDate
           val effectiveFilter =
-            s"$filterKey|service-date=${serviceDate.toString}"
+            s"$filterKey|service-date=${serviceDate.toString}|scope-generation=${resolved.scopeGeneration}"
           decodeStopCursor(rawCursor) match
             case Left(problem) => IO.pure(Left(problem))
             case Right(Some(decoded))
@@ -1449,7 +1572,9 @@ final class PublicMobilityReader private[toolycity] (
                         ) =>
                       IO.pure(Left(ApiProblemKind.ResponseTooLarge))
                     case Right(stops) =>
-                      IO.pure(
+                      revalidateScopeGeneration(
+                        regionId,
+                        resolved.scopeGeneration,
                         Right(
                           ApiStopPage(
                             now.toString,
@@ -1484,6 +1609,70 @@ final class PublicMobilityReader private[toolycity] (
       case Right(Some(value)) => Right(value)
     }
 
+  private def withScheduleRead[A](
+      operation: IO[Either[ApiProblemKind, A]]
+  ): IO[Either[ApiProblemKind, A]] =
+    IO.uncancelable { poll =>
+      scheduleReadSlots.tryAcquire.flatMap {
+        case false => IO.pure(Left(ApiProblemKind.RateLimited))
+        case true  => poll(operation).guarantee(scheduleReadSlots.release)
+      }
+    }
+
+  private def exactStaticSources(
+      snapshot: PublicCapabilityScopeSnapshot
+  ): Either[ApiProblemKind, Vector[PublicReadScopeEvidence]] =
+    val expected = snapshot.expectedScopes.filter(
+      _.scope.capability == TransitCapability.StaticSchedule
+    )
+    val available = snapshot.scopes.filter(
+      _.scope.capability == TransitCapability.StaticSchedule
+    )
+    val expectedKeys = expected.map(_.scope.key).sorted
+    val availableKeys = available.map(_.scope.key).sorted
+    Either.cond(
+      expected.nonEmpty && expected.size == available.size &&
+        expectedKeys == availableKeys &&
+        available.forall(scope =>
+          scope.scope.mode.isEmpty && scope.exclusiveDatasetCapabilityScope
+        ),
+      available.sortBy(_.scope.key),
+      ApiProblemKind.EvidenceUnavailable
+    )
+
+  private def exactAvailableScope(
+      snapshot: PublicCapabilityScopeSnapshot,
+      datasetId: DatasetId,
+      capability: TransitCapability
+  ): Option[PublicReadScopeEvidence] =
+    val expected = snapshot.expectedScopes.filter(scope =>
+      scope.scope.datasetId == datasetId && scope.scope.capability == capability
+    )
+    val available = snapshot.scopes.filter(scope =>
+      scope.scope.datasetId == datasetId && scope.scope.capability == capability
+    )
+    Option.when(
+      expected.size == 1 && available.size == 1 &&
+        expected.head.scope.key == available.head.scope.key &&
+        available.head.scope.mode.isEmpty &&
+        available.head.exclusiveDatasetCapabilityScope
+    )(available.head)
+
+  private def revalidateScopeGeneration[A](
+      regionId: RegionId,
+      expectedGeneration: Long,
+      result: Either[ApiProblemKind, A]
+  ): IO[Either[ApiProblemKind, A]] =
+    catalog
+      .capabilityScopes(regionId, TransitCapability.StaticSchedule)
+      .map {
+        case Right(Some(current))
+            if current.scopeGeneration == expectedGeneration =>
+          result
+        case Right(Some(_)) => Left(ApiProblemKind.ObsoleteSnapshot)
+        case _              => Left(ApiProblemKind.EvidenceUnavailable)
+      }
+
   private def toFeedScopes(
       evidence: Vector[PublicReadScopeEvidence]
   ): Either[ApiProblemKind, Vector[FeedSnapshotScope]] =
@@ -1508,55 +1697,6 @@ final class PublicMobilityReader private[toolycity] (
             .map(_ => ApiProblemKind.EvidenceUnavailable)
         )
     }
-
-  private def traverseVehicles(
-      positions: Vector[LatestVehiclePosition],
-      evidence: Vector[PublicReadScopeEvidence]
-  ): Either[ApiProblemKind, Vector[ApiVehicle]] =
-    positions.traverse { position =>
-      Option(position.regionId).flatten
-        .toRight(ApiProblemKind.EvidenceUnavailable)
-        .flatMap(region => toApiVehicle(position, evidence, region))
-    }
-
-  private def toApiVehicle(
-      position: LatestVehiclePosition,
-      evidence: Vector[PublicReadScopeEvidence],
-      regionId: RegionId
-  ): Either[ApiProblemKind, ApiVehicle] =
-    for
-      networkId <- Option(position.networkId).flatten
-        .toRight(ApiProblemKind.EvidenceUnavailable)
-      source <- evidence
-        .find(value =>
-          value.scope.providerId == position.datasetId.providerId &&
-            value.scope.datasetId == position.datasetId &&
-            value.scope.feedId == position.feedId &&
-            value.scope.namespace == position.vehicleId.namespace &&
-            value.scope.regionId == regionId &&
-            value.scope.networkId == networkId
-        )
-        .toRight(ApiProblemKind.EvidenceUnavailable)
-      apiSource = sourceInfo(source, position.vehicleId.namespace)
-      publicId <- PublicVehicleId
-        .encode(position.vehicleId)
-        .left
-        .map(_ => ApiProblemKind.EvidenceUnavailable)
-    yield ApiVehicle(
-      publicId,
-      regionId.value,
-      networkId.value,
-      position.vehicleId.value,
-      apiSource,
-      ApiCoordinate(
-        position.position.longitude.value,
-        position.position.latitude.value
-      ),
-      position.observedAt.toString,
-      position.receivedAt.toString,
-      position.publishedAt.map(_.toString),
-      position.evidence.toString.toLowerCase(java.util.Locale.ROOT)
-    )
 
   private def toApiStop(
       row: toolycity.persistence.VersionedScheduleStop,
@@ -1887,7 +2027,7 @@ final class PublicMobilityReader private[toolycity] (
       sources: Vector[ApiAlertSourceSnapshot],
       cursor: Option[String]
   ): Boolean =
-    boundedUtf8Bytes(
+    cursor.forall(PublicCursor.withinMaximumLength) && boundedUtf8Bytes(
       cursor.iterator ++ sources.iterator.flatMap(source =>
         Iterator(
           source.providerId,
@@ -2025,6 +2165,14 @@ final class PublicMobilityReader private[toolycity] (
       initial
     )
 
+  private def accessibilityName(value: AccessibilityStatus): String =
+    value match
+      case AccessibilityStatus.Accessible          => "accessible"
+      case AccessibilityStatus.NotAccessible       => "not_accessible"
+      case AccessibilityStatus.InheritedFromParent => "inherited_from_parent"
+      case AccessibilityStatus.Unknown             => "unknown"
+      case AccessibilityStatus.Other(_)            => "other"
+
   private def sourceInfo(
       evidence: PublicReadScopeEvidence,
       namespace: SourceNamespace
@@ -2040,14 +2188,6 @@ final class PublicMobilityReader private[toolycity] (
       namespace.value,
       evidence.attribution
     )
-
-  private def accessibilityName(value: AccessibilityStatus): String =
-    value match
-      case AccessibilityStatus.Accessible          => "accessible"
-      case AccessibilityStatus.NotAccessible       => "not_accessible"
-      case AccessibilityStatus.InheritedFromParent => "inherited_from_parent"
-      case AccessibilityStatus.Unknown             => "unknown"
-      case AccessibilityStatus.Other(_)            => "other"
 
   private def vehicleResponseWithinBudget(values: Vector[ApiVehicle]): Boolean =
     val estimatedStructuralBytes = 256L + values.size.toLong * 320L
@@ -2080,16 +2220,18 @@ final class PublicMobilityReader private[toolycity] (
       generation: PublicVehicleRegionGeneration
   ): Either[ApiProblemKind, ApiVehicleSnapshot] =
     val filter = s"${PublicSpatialRequest.viewportKey(bounds)};limit=$limit"
-    traverseVehicles(generation.positions, generation.scopes).flatMap {
-      vehicles =>
-        val inViewport = vehicles
-          .filter(vehicle =>
-            vehicle.position.longitude >= bounds.west.value &&
-              vehicle.position.longitude <= bounds.east.value &&
-              vehicle.position.latitude >= bounds.south.value &&
-              vehicle.position.latitude <= bounds.north.value
-          )
-          .sortBy(_.id)
+    generation
+      .inViewport(
+        bounds.west.value,
+        bounds.south.value,
+        bounds.east.value,
+        bounds.north.value,
+        limit
+      )
+      .left
+      .map(_ => ApiProblemKind.ViewportTooDense)
+      .flatMap { selected =>
+        val inViewport = selected.map(_.vehicle)
         if inViewport.size > limit then Left(ApiProblemKind.ViewportTooDense)
         else if !vehicleResponseWithinBudget(inViewport) then
           Left(ApiProblemKind.ResponseTooLarge)
@@ -2106,38 +2248,85 @@ final class PublicMobilityReader private[toolycity] (
               vehicles = inViewport
             )
           )
-    }
+      }
 
   private def vehicleStreamBody(
       regionId: RegionId,
       bounds: BoundingBox,
-      limit: Int
+      limit: Int,
+      initialGeneration: PublicVehicleRegionGeneration,
+      initialSnapshot: ApiVehicleSnapshot,
+      initialFrame: String
   ): Stream[IO, String] =
     Stream.eval(Ref.of[IO, Option[SentVehicleSnapshot]](None)).flatMap {
       lastSent =>
+        val initial = Stream
+          .eval(
+            initialVehicleFrame(
+              regionId,
+              initialGeneration,
+              initialSnapshot,
+              initialFrame,
+              lastSent
+            )
+          )
+          .unNone
         val updates = vehicleReadView
           .changes(regionId)
           .evalMap(_ => nextStreamFrame(regionId, bounds, limit, lastSent))
           .unNoneTerminate
           .unNone
         val heartbeats = Stream
-          .awakeEvery[IO](15.seconds)
+          .awakeEvery[IO](1.second)
           .evalMap(_ =>
-            IO.fromEither(
-              ApiVehicleSseFrame
-                .comment("keepalive")
-                .left
-                .map(message => new IllegalStateException(message))
-            ).flatTap(frame =>
-              IO(
-                vehicleReadView.recordStreamEvent(
-                  "heartbeat",
-                  frame.getBytes(StandardCharsets.UTF_8).length
-                )
+            vehicleReadView.region(regionId).flatMap {
+              case Left(_) =>
+                IO(vehicleReadView.recordStreamEvent("resync_closed", 0))
+                  .as(None)
+              case Right(_) =>
+                IO.fromEither(
+                  ApiVehicleSseFrame
+                    .comment("keepalive")
+                    .left
+                    .map(message => new IllegalStateException(message))
+                ).flatTap(frame =>
+                  IO(
+                    vehicleReadView.recordStreamEvent(
+                      "heartbeat",
+                      frame.getBytes(StandardCharsets.UTF_8).length
+                    )
+                  )
+                ).map(Some(_))
+            }
+          )
+          .unNoneTerminate
+        initial ++ updates.mergeHaltBoth(heartbeats)
+    }
+
+  private def initialVehicleFrame(
+      regionId: RegionId,
+      generation: PublicVehicleRegionGeneration,
+      snapshot: ApiVehicleSnapshot,
+      frame: String,
+      lastSent: Ref[IO, Option[SentVehicleSnapshot]]
+  ): IO[Option[String]] =
+    vehicleReadView.region(regionId).flatMap {
+      case Right(current)
+          if current.epoch == generation.epoch &&
+            current.revision == generation.revision &&
+            current.scopeGeneration == generation.scopeGeneration =>
+        lastSent
+          .set(Some(sentVehicleSnapshot(snapshot, generation)))
+          .flatTap(_ =>
+            IO(
+              vehicleReadView.recordStreamEvent(
+                "snapshot",
+                frame.getBytes(StandardCharsets.UTF_8).length
               )
             )
           )
-        updates.mergeHaltBoth(heartbeats)
+          .as(Some(frame))
+      case _ => IO.pure(None)
     }
 
   private def nextStreamFrame(
@@ -2163,20 +2352,19 @@ final class PublicMobilityReader private[toolycity] (
                 ) match
                   case None        => IO.pure(None)
                   case Some(frame) =>
-                    lastSent
-                      .set(Some(sentVehicleSnapshot(snapshot)))
-                      .flatTap(_ =>
-                        IO(
-                          vehicleReadView.recordStreamEvent(
-                            "snapshot",
-                            frame.getBytes(StandardCharsets.UTF_8).length
-                          )
-                        )
-                      )
-                      .as(Some(Some(frame)))
+                    confirmedVehicleFrame(
+                      regionId,
+                      generation,
+                      snapshot,
+                      frame,
+                      "snapshot",
+                      lastSent
+                    )
               case Some(previous) =>
                 val newById = snapshot.vehicles.iterator
-                  .map(value => value.id -> vehicleFingerprint(value))
+                  .map(value =>
+                    value.id -> generation.byPublicId(value.id).fingerprint
+                  )
                   .toMap
                 if previous.fingerprints == newById then IO.pure(Some(None))
                 else
@@ -2205,36 +2393,55 @@ final class PublicMobilityReader private[toolycity] (
                   ) match
                     case None        => IO.pure(None)
                     case Some(frame) =>
-                      lastSent
-                        .set(Some(sentVehicleSnapshot(snapshot)))
-                        .flatTap(_ =>
-                          IO(
-                            vehicleReadView.recordStreamEvent(
-                              "delta",
-                              frame.getBytes(StandardCharsets.UTF_8).length
-                            )
-                          )
-                        )
-                        .as(Some(Some(frame)))
+                      confirmedVehicleFrame(
+                        regionId,
+                        generation,
+                        snapshot,
+                        frame,
+                        "delta",
+                        lastSent
+                      )
             }
     }
 
+  private def confirmedVehicleFrame(
+      regionId: RegionId,
+      generation: PublicVehicleRegionGeneration,
+      snapshot: ApiVehicleSnapshot,
+      frame: String,
+      event: String,
+      lastSent: Ref[IO, Option[SentVehicleSnapshot]]
+  ): IO[Option[Option[String]]] =
+    vehicleReadView.region(regionId).flatMap {
+      case Right(current)
+          if current.epoch == generation.epoch &&
+            current.revision == generation.revision &&
+            current.scopeGeneration == generation.scopeGeneration =>
+        lastSent
+          .set(Some(sentVehicleSnapshot(snapshot, generation)))
+          .flatTap(_ =>
+            IO(
+              vehicleReadView.recordStreamEvent(
+                event,
+                frame.getBytes(StandardCharsets.UTF_8).length
+              )
+            )
+          )
+          .as(Some(Some(frame)))
+      case _ =>
+        IO(vehicleReadView.recordStreamEvent("resync_closed", 0)).as(None)
+    }
+
   private def sentVehicleSnapshot(
-      snapshot: ApiVehicleSnapshot
+      snapshot: ApiVehicleSnapshot,
+      generation: PublicVehicleRegionGeneration
   ): SentVehicleSnapshot =
     SentVehicleSnapshot(
       snapshot.snapshotCursor,
       snapshot.vehicles.iterator
-        .map(value => value.id -> vehicleFingerprint(value))
+        .map(value => value.id -> generation.byPublicId(value.id).fingerprint)
         .toMap
     )
-
-  private def vehicleFingerprint(vehicle: ApiVehicle): String =
-    MessageDigest
-      .getInstance("SHA-256")
-      .digest(vehicle.asJson.noSpaces.getBytes(StandardCharsets.UTF_8))
-      .map(byte => f"${byte & 0xff}%02x")
-      .mkString
 
   private def encodedVehicleEvent(
       id: String,
@@ -2323,6 +2530,7 @@ final class PublicMobilityReader private[toolycity] (
       regionId: String,
       serviceDate: LocalDate,
       versions: Vector[ScheduleVersionId],
+      scopeGeneration: Long,
       after: Option[RoutePageKey]
   )
 
@@ -2337,6 +2545,7 @@ final class PublicMobilityReader private[toolycity] (
     val json = Json.obj(
       "region" -> Json.fromString(value.regionId),
       "serviceDate" -> Json.fromString(value.serviceDate.toString),
+      "scopeGeneration" -> Json.fromLong(value.scopeGeneration),
       "versions" -> Json.fromValues(
         value.versions.map(version =>
           Json.arr(
@@ -2378,6 +2587,10 @@ final class PublicMobilityReader private[toolycity] (
               .catchNonFatal(LocalDate.parse(serviceDateText))
               .left
               .map(_ => ApiProblemKind.InvalidParameter)
+            scopeGeneration <- json.hcursor
+              .get[Long]("scopeGeneration")
+              .left
+              .map(_ => ApiProblemKind.InvalidParameter)
             versionsJson <- json.hcursor
               .get[Vector[Json]]("versions")
               .left
@@ -2399,15 +2612,23 @@ final class PublicMobilityReader private[toolycity] (
                 _.keys.toSet == Set(
                   "region",
                   "serviceDate",
+                  "scopeGeneration",
                   "versions",
                   "after"
                 )
               ) &&
-                versions.nonEmpty && versions.size <= MaximumScopes,
+                scopeGeneration >= 0L && versions.nonEmpty &&
+                versions.size <= MaximumScopes,
               (),
               ApiProblemKind.InvalidParameter
             )
-          yield RouteCursor(region, serviceDate, versions, after)
+          yield RouteCursor(
+            region,
+            serviceDate,
+            versions,
+            scopeGeneration,
+            after
+          )
         }
     }
 
@@ -2484,6 +2705,8 @@ final class PublicMobilityReader private[toolycity] (
                 _.keys.toSet == Set("region", "scopes", "generations", "after")
               ) &&
                 scopes.nonEmpty && scopes.size <= MaximumScopes &&
+                scopes
+                  .forall(scope => scope.nonEmpty && scope.length <= 1024) &&
                 scopes.distinct.size == scopes.size &&
                 generations.map(_._1) == scopes &&
                 generations.map(_._1).distinct.size == generations.size &&
@@ -2751,6 +2974,9 @@ private object PublicCursor:
   private val Decoder = Base64.getUrlDecoder
   private val MaximumLength = 8192
 
+  def withinMaximumLength(value: String): Boolean =
+    value != null && value.length <= MaximumLength
+
   def encode(prefix: String, value: Json): String =
     prefix + Encoder.encodeToString(
       value.noSpaces.getBytes(StandardCharsets.UTF_8)
@@ -2884,3 +3110,67 @@ object PublicSpatialRequest:
             "number must be finite"
           )
         )
+
+private[mobility] object PublicMobilityReader:
+  def compareDatabaseText(left: String, right: String): Int =
+    val leftBytes = left.getBytes(StandardCharsets.UTF_8)
+    val rightBytes = right.getBytes(StandardCharsets.UTF_8)
+    val commonLength = math.min(leftBytes.length, rightBytes.length)
+    var index = 0
+    while index < commonLength do
+      val comparison = java.lang.Byte.compareUnsigned(
+        leftBytes(index),
+        rightBytes(index)
+      )
+      if comparison != 0 then return comparison
+      index += 1
+    java.lang.Integer.compare(leftBytes.length, rightBytes.length)
+
+  def advanceAlertAfter(
+      previous: Map[String, String],
+      consumed: Vector[(String, String)]
+  ): Map[String, String] =
+    consumed.foldLeft(previous) { case (progress, (scope, entity)) =>
+      progress.get(scope) match
+        case Some(current) if compareDatabaseText(current, entity) >= 0 =>
+          progress
+        case _ => progress.updated(scope, entity)
+    }
+
+  def alertSourceStatus(
+      completeness: Vector[String],
+      hasMore: Boolean,
+      activeCount: Int
+  ): String =
+    if completeness.contains("partial") then "partial"
+    else if activeCount == 0 && !hasMore then "complete_empty"
+    else "complete"
+
+  def departureWithinHorizon(
+      start: Instant,
+      frequencyEnd: Option[Instant],
+      from: Instant,
+      until: Instant
+  ): Boolean =
+    frequencyEnd match
+      case Some(end) => end.isAfter(from) && !start.isAfter(until)
+      case None      => !start.isBefore(from) && !start.isAfter(until)
+
+  def withStreamSlot[A](
+      acquire: IO[Boolean],
+      release: IO[Unit],
+      prepare: IO[Either[ApiProblemKind, A]]
+  )(transfer: A => A): IO[Either[ApiProblemKind, A]] =
+    IO.uncancelable { poll =>
+      acquire.flatMap {
+        case false => IO.pure(Left(ApiProblemKind.RateLimited))
+        case true  =>
+          poll(prepare.map(_.map(transfer)))
+            .onCancel(release)
+            .onError(_ => release)
+            .flatMap {
+              case Left(problem) => release.as(Left(problem))
+              case Right(value)  => IO.pure(Right(value))
+            }
+      }
+    }

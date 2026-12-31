@@ -13,13 +13,13 @@ private[api] final class ApiRequestAdmission private (
 ):
   import ApiRequestAdmission.*
 
-  def acquire(remoteAddress: Option[String]): IO[Boolean] =
-    slots.tryAcquire.flatMap {
-      case false => IO.pure(false)
-      case true  =>
-        IO.monotonic.flatMap { now =>
-          rate
-            .modify { previous =>
+  def request(remoteAddress: Option[String]): Resource[IO, Boolean] =
+    Resource.makeFull[IO, Boolean] { poll =>
+      slots.tryAcquire.flatMap {
+        case false => IO.pure(false)
+        case true  =>
+          val checkRate = IO.monotonic.flatMap { now =>
+            rate.modify { previous =>
               val nowNanos = now.toNanos
               val global = nextBucket(
                 previous.global,
@@ -54,14 +54,19 @@ private[api] final class ApiRequestAdmission private (
                 ) -> true
               else previous.copy(peers = cleanedPeers) -> false
             }
+          }
+          poll(checkRate)
+            .onCancel(slots.release)
+            .onError(_ => slots.release)
             .flatMap {
               case true  => IO.pure(true)
               case false => slots.release.as(false)
             }
-        }
+      }
+    } {
+      case true  => slots.release
+      case false => IO.unit
     }
-
-  def release: IO[Unit] = slots.release
 
 private[api] object ApiRequestAdmission:
   private val PeerBucketLifetime = 60.seconds

@@ -3,7 +3,7 @@ package toolycity.persistence
 import cats.effect.IO
 import java.sql.{Connection, PreparedStatement, ResultSet, Types}
 import java.time.{DayOfWeek, Instant, LocalDate, ZoneId, ZoneOffset}
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.*
 import scala.util.Using
 import toolycity.domain.*
 
@@ -59,7 +59,8 @@ final case class PublicRouteGeometry(
     versionId: Option[ScheduleVersionId],
     routeExists: Boolean,
     variants: Vector[PublicRouteShapeVariant],
-    hasMoreVariants: Boolean
+    hasMoreVariants: Boolean,
+    publishedAt: Option[Instant] = None
 )
 
 final case class DepartureServiceWindow(
@@ -100,6 +101,8 @@ final class ScheduleRepository private (
     transactions: JdbcTransactionRunner,
     catalog: CatalogRepository
 ):
+  private val PublicReadDeadline = 2.seconds
+
   private[persistence] def putVersion(version: ScheduleVersion): IO[Unit] =
     transactions.transaction(connection => putVersion(connection, version))
 
@@ -697,10 +700,10 @@ final class ScheduleRepository private (
     else if after.exists(key => !datasetIds.contains(key.datasetId))
     then IO.raiseError(ScheduleDataInvalid())
     else
-      transactions.transaction { connection =>
-        connection.setTransactionIsolation(
-          Connection.TRANSACTION_REPEATABLE_READ
-        )
+      transactions.readTransaction(
+        PublicReadDeadline,
+        Connection.TRANSACTION_REPEATABLE_READ
+      ) { connection =>
         val activeVersions = query(
           connection,
           activeVersionsSql(datasetIds)
@@ -844,10 +847,10 @@ final class ScheduleRepository private (
       after.exists(key => !datasetIds.contains(key.datasetId))
     then IO.raiseError(ScheduleDataInvalid())
     else
-      transactions.transaction { connection =>
-        connection.setTransactionIsolation(
-          Connection.TRANSACTION_REPEATABLE_READ
-        )
+      transactions.readTransaction(
+        PublicReadDeadline,
+        Connection.TRANSACTION_REPEATABLE_READ
+      ) { connection =>
         val activeVersions = query(
           connection,
           activeVersionsSql(datasetIds)
@@ -960,10 +963,10 @@ final class ScheduleRepository private (
       maximumPointsPerVariant <= 0 || maximumPointsPerVariant > ScheduleRepository.MaxPublicRoutePoints
     then IO.raiseError(ScheduleDataInvalid())
     else
-      transactions.transaction { connection =>
-        connection.setTransactionIsolation(
-          Connection.TRANSACTION_REPEATABLE_READ
-        )
+      transactions.readTransaction(
+        PublicReadDeadline,
+        Connection.TRANSACTION_REPEATABLE_READ
+      ) { connection =>
         val activeVersions = query(
           connection,
           activeVersionsSql(Vector(datasetId))
@@ -978,6 +981,14 @@ final class ScheduleRepository private (
         activeVersions.headOption match
           case None => PublicRouteGeometry(None, false, Vector.empty, false)
           case Some(versionId) =>
+            val publishedAtRows = query(
+              connection,
+              """SELECT published_at FROM toolycity.schedule_version_readable
+                |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?""".stripMargin
+            ) { statement =>
+              bindVersion(statement, versionId)
+            }(result => Option(result.getTimestamp(1)).map(_.toInstant))
+            val publishedAt = publishedAtRows.headOption.flatten
             val routeExists = query(
               connection,
               """SELECT 1 FROM toolycity.schedule_route_readable
@@ -1062,7 +1073,13 @@ final class ScheduleRepository private (
                 )
                 PublicRouteShapeVariant(direction, shape, shapePoints, tooMany)
               }
-              PublicRouteGeometry(Some(versionId), true, decoded, hasMore)
+              PublicRouteGeometry(
+                Some(versionId),
+                true,
+                decoded,
+                hasMore,
+                publishedAt
+              )
       }
 
   def publicDepartures(
@@ -1104,10 +1121,10 @@ final class ScheduleRepository private (
           statement.setLong(index + 4, window.fromServiceSeconds)
           statement.setLong(index + 5, window.throughServiceSeconds)
         }
-      transactions.transaction { connection =>
-        connection.setTransactionIsolation(
-          Connection.TRANSACTION_REPEATABLE_READ
-        )
+      transactions.readTransaction(
+        PublicReadDeadline,
+        Connection.TRANSACTION_REPEATABLE_READ
+      ) { connection =>
         val activeVersions = query(
           connection,
           s"""$requestedCte
@@ -1239,7 +1256,7 @@ final class ScheduleRepository private (
                |  WHERE stop_time.stop_id = active.stop_id
                |    AND COALESCE(stop_time.departure_seconds, stop_time.arrival_seconds) IS NOT NULL
                |    AND stop_time.pickup_rule IS DISTINCT FROM 'not_available'
-               |    AND frequency.end_seconds + COALESCE(stop_time.departure_seconds, stop_time.arrival_seconds) - first_stop.start_seconds >= active.from_seconds
+               |    AND frequency.end_seconds + COALESCE(stop_time.departure_seconds, stop_time.arrival_seconds) - first_stop.start_seconds > active.from_seconds
                |    AND frequency.start_seconds + COALESCE(stop_time.departure_seconds, stop_time.arrival_seconds) - first_stop.start_seconds <= active.through_seconds
                |    AND (exception.exception_kind = 'added' OR
                |      (exception.exception_kind IS NULL AND weekly.start_date <= active.service_date
@@ -1254,15 +1271,25 @@ final class ScheduleRepository private (
                |  SELECT * FROM regular_departures
                |  UNION ALL
                |  SELECT * FROM frequency_departures
+               |),
+               |ranked AS (
+               |  SELECT candidates.*,
+               |    ROW_NUMBER() OVER (
+               |      PARTITION BY provider_id, dataset_id, service_date
+               |      ORDER BY departure_seconds, trip_id COLLATE "C", sequence,
+               |        frequency_sequence NULLS FIRST
+               |    ) AS candidate_rank
+               |  FROM candidates
                |)
                |SELECT provider_id, dataset_id, version_id, service_date, trip_id, route_id,
                |  direction_id, headsign, sequence, frequency_sequence, departure_seconds,
                |  frequency_end_seconds, headway_seconds, frequency_semantics, pickup_rule,
                |  route_name, route_short_name, mode, mode_source_code, published_at
-               |FROM candidates
-               |ORDER BY departure_seconds, provider_id COLLATE "C", dataset_id COLLATE "C",
-               |  trip_id COLLATE "C", sequence, frequency_sequence NULLS FIRST
-               |LIMIT ?""".stripMargin
+               |FROM ranked
+               |WHERE candidate_rank <= ?
+               |ORDER BY service_date, departure_seconds, provider_id COLLATE "C",
+               |  dataset_id COLLATE "C", trip_id COLLATE "C", sequence,
+               |  frequency_sequence NULLS FIRST""".stripMargin
           ) { statement =>
             bindWindows(statement)
             statement.setInt(windows.size * 6 + 1, limit + 1)
