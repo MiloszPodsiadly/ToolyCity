@@ -26,6 +26,66 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
   override val munitTimeout = 3.minutes
 
   test(
+    "regional current-state snapshot returns 501 rows and signals exact overflow"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val (metadata, _, dataset, _, feed, namespace, _, _) = scopeFixture()
+      val scope = admittedScope(metadata, feed, dataset, namespace)
+      val now = instantNow()
+      val observedAt = now.minusSeconds(1)
+      val position = right(
+        GeoPosition.from(52.2297, 21.0122).toEither.left.map(_.head)
+      )
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database.copy(maxPoolSize = 4)).use {
+          db =>
+            for
+              _ <- db.catalog.registerProviderMetadata(metadata)
+              _ <- (0 until 501).toVector.traverse_ { index =>
+                val vehicle = right(
+                  VehicleId.from(namespace, s"capacity-vehicle-$index")
+                )
+                val event = snapshot(
+                  scope,
+                  dataset,
+                  feed,
+                  namespace,
+                  Some(vehicle),
+                  Some(observedAt),
+                  None,
+                  now,
+                  Some(position),
+                  Some(PositionEvidence.Observed),
+                  None,
+                  None,
+                  None,
+                  None,
+                  None,
+                  Some(s"capacity-entity-$index"),
+                  Some(s"capacity-source-$index"),
+                  now
+                )
+                RealtimePersistenceTestSupport
+                  .processVehicleSnapshot(db, event)
+                  .void
+              }
+              complete <- db.realtime
+                .latestPositionsForScopesSnapshot(Vector(scope), 1000)
+              bounded <- db.realtime
+                .latestPositionsForScopesSnapshot(Vector(scope), 500)
+              _ = assertEquals(complete.positions.size, 501)
+              _ = assert(!complete.hasMore)
+              _ = assertEquals(bounded.positions.size, 500)
+              _ = assert(bounded.hasMore)
+            yield ()
+        }
+      yield ()
+    }
+  }
+
+  test(
     "production vehicle snapshots persist evidence and conditionally project latest state"
   ) {
     IntegrationServices.postgres.use { fixture =>

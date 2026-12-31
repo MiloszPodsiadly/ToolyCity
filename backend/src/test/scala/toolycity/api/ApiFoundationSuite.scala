@@ -3,13 +3,29 @@ package toolycity.api
 import cats.effect.IO
 import io.circe.Json
 import munit.CatsEffectSuite
-import org.http4s.{Header, Method, Request, Status}
+import org.http4s.{Header, Method, Request, Response, Status}
 import org.http4s.circe.CirceEntityDecoder.*
 import org.http4s.implicits.*
 import org.typelevel.ci.CIString
+import toolycity.ApiGatewayConfig
 
 final class ApiFoundationSuite extends CatsEffectSuite:
   private val requestIdHeader = CIString("X-Request-Id")
+
+  test("static and view database permits fit the public pool budget") {
+    assertEquals(
+      ApiFoundation.publicPoolConcurrency(4, ApiGatewayConfig.defaults),
+      (1, 1)
+    )
+    assertEquals(
+      ApiFoundation.publicPoolConcurrency(16, ApiGatewayConfig.defaults),
+      (2, 4)
+    )
+    assertEquals(
+      ApiFoundation.publicPoolConcurrency(2, ApiGatewayConfig.defaults),
+      (1, 0)
+    )
+  }
 
   test("interpreted v1 index returns a typed envelope and safe request ID") {
     ApiFoundation.resource(() => "generated-safe-001").use { routes =>
@@ -114,6 +130,26 @@ final class ApiFoundationSuite extends CatsEffectSuite:
   test("shared problem mapping preserves the agreed HTTP semantics") {
     val statuses = ApiProblemKind.values.map(_.status).toList
     assertEquals(statuses.toSet, Set(400, 404, 409, 422, 429, 503))
+  }
+
+  test("all rate-limited responses carry Retry-After") {
+    val limited = ApiFoundation.withRetryAfter(
+      Response[IO](Status.TooManyRequests)
+    )
+    val successful = ApiFoundation.withRetryAfter(Response[IO](Status.Ok))
+
+    assertEquals(
+      limited.headers.headers
+        .find(_.name == CIString("Retry-After"))
+        .map(_.value),
+      Some("1")
+    )
+    assertEquals(
+      successful.headers.headers
+        .find(_.name == CIString("Retry-After"))
+        .map(_.value),
+      None
+    )
   }
 
   test("generated contract declares its response and error schemas") {

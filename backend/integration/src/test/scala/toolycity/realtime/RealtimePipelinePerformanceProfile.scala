@@ -633,6 +633,7 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       retentionWorker: RetentionWorker,
       mixedLifecycleRetention: Boolean
   ): IO[Result] =
+    val adminDataSource = postgres.database.target.dataSource(postgres.admin)
     RealtimeEventConsumer
       .resource(
         bootstrap,
@@ -789,6 +790,7 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                           database,
                           profile,
                           worker.ownerGeneration,
+                          adminDataSource,
                           mixedLifecycleRetention
                         )
                       measuredResult = measuredRun._1
@@ -1023,6 +1025,7 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       database: Database,
       profile: Profile,
       ownerGeneration: Long,
+      adminDataSource: javax.sql.DataSource,
       includeMixedLifecycleRetention: Boolean
   ): IO[
     (
@@ -1056,7 +1059,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                     .activateAndAwaitConcurrentProgress(
                       database,
                       prepared,
-                      trafficEnded
+                      trafficEnded,
+                      adminDataSource
                     )
                     .flatMap { fixture =>
                       fiber.joinWithNever.map { case (phase, projection) =>

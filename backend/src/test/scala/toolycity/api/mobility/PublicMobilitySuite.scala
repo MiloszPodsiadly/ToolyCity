@@ -1,12 +1,83 @@
 package toolycity.api.mobility
 
+import java.time.Instant
+
+import cats.effect.{Deferred, IO, Ref}
+import fs2.Stream
 import io.circe.syntax.*
-import munit.FunSuite
+import munit.CatsEffectSuite
+import toolycity.api.ApiProblemKind
 import toolycity.domain.*
 
-final class PublicMobilitySuite extends FunSuite:
+final class PublicMobilitySuite extends CatsEffectSuite:
   private def right[A](value: Either[?, A]): A =
     value.fold(error => fail(error.toString), identity)
+
+  test("frequency departure windows use interval overlap semantics") {
+    val from = Instant.parse("2026-12-30T08:30:00Z")
+    val until = Instant.parse("2026-12-30T09:30:00Z")
+
+    assert(
+      PublicMobilityReader.departureWithinHorizon(
+        Instant.parse("2026-12-30T08:00:00Z"),
+        Some(Instant.parse("2026-12-30T09:00:00Z")),
+        from,
+        until
+      )
+    )
+    assert(
+      !PublicMobilityReader.departureWithinHorizon(
+        Instant.parse("2026-12-30T08:00:00Z"),
+        Some(from),
+        from,
+        until
+      )
+    )
+    assert(
+      PublicMobilityReader.departureWithinHorizon(
+        until,
+        Some(Instant.parse("2026-12-30T10:00:00Z")),
+        from,
+        until
+      )
+    )
+    assert(
+      !PublicMobilityReader.departureWithinHorizon(
+        Instant.parse("2026-12-30T08:00:00Z"),
+        None,
+        from,
+        until
+      )
+    )
+  }
+
+  test(
+    "alert cursor progress keeps untouched sources and uses PostgreSQL order"
+  ) {
+    val previous = Map("source-a" -> "a9", "source-b" -> "b7")
+    val next = PublicMobilityReader.advanceAlertAfter(
+      previous,
+      Vector("source-a" -> "b1", "source-a" -> "b2")
+    )
+    val supplementary = new String(Character.toChars(0x10000))
+
+    assertEquals(next, Map("source-a" -> "b2", "source-b" -> "b7"))
+    assert(
+      PublicMobilityReader.compareDatabaseText(supplementary, "\uE000") > 0
+    )
+    assertEquals(
+      PublicMobilityReader.alertSourceStatus(Vector("complete"), true, 0),
+      "complete"
+    )
+    assertEquals(
+      PublicMobilityReader.alertSourceStatus(Vector("complete"), false, 0),
+      "complete_empty"
+    )
+    assertEquals(
+      PublicMobilityReader.alertSourceStatus(Vector("partial"), false, 0),
+      "partial"
+    )
+  }
 
   test("vehicle identifiers preserve provider and namespace identity") {
     val provider = right(ProviderId.from("provider-one"))
@@ -52,6 +123,70 @@ final class PublicMobilitySuite extends FunSuite:
     assert(PublicStaticId.parse("s1." + "a" * 513).isLeft)
     assert(PublicStaticId.encode(provider, dataset, "x" * 600).isLeft)
     assert(PublicStaticId.encode(otherProvider, dataset, "stop-1").isLeft)
+  }
+
+  test("SSE slot releases on canceled setup and transfers to body finalizer") {
+    for
+      releases <- Ref.of[IO, Int](0)
+      setupEntered <- Deferred[IO, Unit]
+      canceled <- PublicMobilityReader
+        .withStreamSlot(
+          IO.pure(true),
+          releases.update(_ + 1),
+          setupEntered.complete(()) *> IO.never[
+            Either[ApiProblemKind, Stream[IO, Int]]
+          ]
+        )(identity)
+        .start
+      _ <- setupEntered.get
+      _ <- canceled.cancel
+      afterCanceledSetup <- releases.get
+      prepared <- PublicMobilityReader.withStreamSlot(
+        IO.pure(true),
+        releases.update(_ + 1),
+        IO.pure(Right(Stream.emit(1).covary[IO]))
+      )(_.onFinalize(releases.update(_ + 1)))
+      beforeBody <- releases.get
+      emitted <- prepared.toOption.get.compile.toVector
+      afterBody <- releases.get
+      bodyStarted <- Deferred[IO, Unit]
+      active <- PublicMobilityReader.withStreamSlot(
+        IO.pure(true),
+        releases.update(_ + 1),
+        IO.pure(
+          Right(
+            Stream
+              .eval(bodyStarted.complete(()) *> IO.never[Int])
+              .covary[IO]
+          )
+        )
+      )(_.onFinalize(releases.update(_ + 1)))
+      bodyFiber <- active.toOption.get.compile.drain.start
+      _ <- bodyStarted.get
+      _ <- bodyFiber.cancel
+      afterCanceledBody <- releases.get
+      unavailable <- PublicMobilityReader.withStreamSlot(
+        IO.pure(true),
+        releases.update(_ + 1),
+        IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
+      )(identity)
+      afterUnavailable <- releases.get
+      rejected <- PublicMobilityReader.withStreamSlot(
+        IO.pure(false),
+        releases.update(_ + 1),
+        IO.pure(Right(Stream.emit(2).covary[IO]))
+      )(_.onFinalize(releases.update(_ + 1)))
+      afterRejected <- releases.get
+    yield
+      assertEquals(afterCanceledSetup, 1)
+      assertEquals(beforeBody, 1)
+      assertEquals(emitted, Vector(1))
+      assertEquals(afterBody, 2)
+      assertEquals(afterCanceledBody, 3)
+      assertEquals(unavailable, Left(ApiProblemKind.EvidenceUnavailable))
+      assertEquals(afterUnavailable, 4)
+      assertEquals(rejected, Left(ApiProblemKind.RateLimited))
+      assertEquals(afterRejected, 4)
   }
 
   test("viewport decoding enforces finite ordered WGS84 bounds and area caps") {

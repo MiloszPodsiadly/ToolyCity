@@ -220,6 +220,237 @@ final class PublicCatalogSuite extends FunSuite:
   }
 
   test(
+    "polling and backoff retain fresh complete publication evidence independently"
+  ) {
+    val provider =
+      vehicleProvider("polling-provider", "polling-region", "polling-network")
+    val validatedAt = now.minusSeconds(10)
+    val sourceObservedAt = now.minusSeconds(12)
+    val runtime = healthy(provider, validatedAt).copy(
+      state = ProviderRuntimeState.Starting,
+      sourceObservedAt = Some(sourceObservedAt)
+    )
+    val snapshot = project(
+      Vector(provider.entry),
+      policyFor(provider.scope),
+      Vector(runtime),
+      Vector(productRegion(provider.region, provider.network))
+    )
+    val status = snapshot.providers.providers.head
+    val feed = status.feeds.head
+    val capability = snapshot
+      .capabilitiesByRegion("polling-region")
+      .capabilities
+      .find(_.capability == "vehicle_positions")
+      .get
+
+    assertEquals(capability.availability, "available")
+    assertEquals(status.operationalStatus, "starting")
+    assertEquals(feed.operationalStatus, "starting")
+    assertEquals(feed.lastSuccessfulAt, Some(validatedAt.toString))
+    assertEquals(feed.sourceObservedAt, Some(sourceObservedAt.toString))
+  }
+
+  test(
+    "authorized expected coverage retains an unavailable feed beside an available peer"
+  ) {
+    val provider = twoFeedProvider()
+    val firstScope = provider.firstScope
+    val secondScope = right(
+      PublicReadScope.from(
+        provider.metadata.providerId,
+        provider.metadata.datasets(1).id,
+        provider.secondFeed,
+        provider.metadata.feeds(1).scopes.head.namespace,
+        TransitCapability.VehiclePositions,
+        provider.region.id,
+        provider.network.id
+      )
+    )
+    val entry = ProviderCatalogEntry(
+      provider.metadata,
+      registered = true,
+      Vector(provider.network),
+      Map(provider.network.id -> Vector(provider.city))
+    )
+    val snapshot = project(
+      Vector(entry),
+      policyFor(firstScope, secondScope),
+      Vector(
+        ProviderRuntimeEvidence(
+          provider.metadata.providerId,
+          provider.firstFeed,
+          ProviderRuntimeState.Healthy,
+          available = true,
+          None,
+          Some(now.minusSeconds(10)),
+          Some(now.minusSeconds(11)),
+          1.minute
+        ),
+        ProviderRuntimeEvidence(
+          provider.metadata.providerId,
+          provider.secondFeed,
+          ProviderRuntimeState.Unavailable,
+          available = false,
+          None,
+          None,
+          None,
+          1.minute
+        )
+      ),
+      Vector(productRegion(provider.region, provider.network))
+    )
+    val scopes = snapshot
+      .readScopesByRegion(provider.region.id.value)
+      .filter(_.scope.capability == TransitCapability.VehiclePositions)
+
+    assertEquals(
+      scopes.filter(_.availability == "available").map(_.scope.key),
+      Vector(firstScope.key)
+    )
+    assertEquals(
+      scopes.map(_.scope.key).sorted,
+      Vector(firstScope.key, secondScope.key).sorted
+    )
+    assertEquals(
+      snapshot
+        .capabilitiesByRegion(provider.region.id.value)
+        .capabilities
+        .find(_.capability == "vehicle_positions")
+        .map(_.availability),
+      Some("available")
+    )
+  }
+
+  test(
+    "a shared static dataset across regional networks is retained and marked ambiguous"
+  ) {
+    val base = provider(
+      "shared-schedule-provider",
+      "shared-schedule-region-one",
+      "shared-schedule-network-one",
+      "static-feed",
+      "shared-static-dataset",
+      TransitCapability.StaticSchedule,
+      FeedKind.StaticSchedule,
+      SourceFormat.GtfsSchedule,
+      FeedUpdateSemantics.NotApplicable
+    )
+    val secondRegionId = right(RegionId.from("shared-schedule-region-two"))
+    val secondNetworkId = right(NetworkId.from("shared-schedule-network-two"))
+    val secondCityId = right(CityId.from("shared-schedule-city-two"))
+    val secondRegion = right(Region.from(secondRegionId, Some("Region two")))
+    val secondNetwork = right(
+      Network.from(secondNetworkId, Some("Network two"))
+    )
+    val secondCity = right(
+      City.from(secondCityId, secondRegionId, Some("City two"))
+    )
+    val coverage = right(
+      ProviderCoverage.from(
+        right(
+          DeclaredCoverage.subset(Set(base.region.id, secondRegionId))
+        ),
+        right(
+          DeclaredCoverage.subset(Set(base.network.id, secondNetworkId))
+        )
+      )
+    )
+    val capability = right(
+      CapabilityDeclaration.from(
+        TransitCapability.StaticSchedule,
+        CapabilitySupport.Supported,
+        right(
+          DeclaredCoverage.subset(Set(base.region.id, secondRegionId))
+        ),
+        DeclaredCoverage.ProviderWide
+      )
+    )
+    val identityScope = right(
+      FeedIdentityScope.from(
+        base.scope.namespace,
+        Set(base.scope.datasetId)
+      )
+    )
+    val feed = right(
+      FeedDescriptor.from(
+        base.feed,
+        FeedKind.StaticSchedule,
+        SourceFormat.GtfsSchedule,
+        Vector(identityScope),
+        Vector(capability),
+        FeedUpdateSemantics.NotApplicable
+      )
+    )
+    val metadata = right(
+      ProviderMetadata.from(
+        base.metadata.providerId,
+        base.metadata.name,
+        coverage,
+        base.metadata.datasets,
+        Vector(feed),
+        ProviderCertification.Verified,
+        ProviderOperationalState.Healthy
+      )
+    )
+    val entry = base.entry.copy(
+      metadata = metadata,
+      networks = Vector(base.network, secondNetwork),
+      citiesByNetwork = Map(
+        base.network.id -> Vector(base.city),
+        secondNetwork.id -> Vector(secondCity)
+      )
+    )
+    val secondScope = right(
+      PublicReadScope.from(
+        base.scope.providerId,
+        base.scope.datasetId,
+        base.scope.feedId,
+        base.scope.namespace,
+        TransitCapability.StaticSchedule,
+        secondRegionId,
+        secondNetworkId
+      )
+    )
+    val runtime = ProviderRuntimeEvidence(
+      base.metadata.providerId,
+      base.feed,
+      ProviderRuntimeState.Healthy,
+      available = true,
+      None,
+      Some(now.minusSeconds(5)),
+      Some(now.minusSeconds(6)),
+      1.minute
+    )
+    val snapshot = project(
+      Vector(entry),
+      policyFor(base.scope),
+      Vector(runtime),
+      Vector(
+        productRegion(base.region, base.network),
+        productRegion(secondRegion, secondNetwork)
+      )
+    )
+    val scopes = Vector(base.region.id, secondRegionId).flatMap(regionId =>
+      snapshot.readScopesByRegion(regionId.value)
+    )
+
+    assertEquals(
+      scopes.map(_.scope.datasetId).distinct,
+      Vector(base.scope.datasetId)
+    )
+    assertEquals(
+      scopes.map(_.scope.key).toSet,
+      Set(base.scope.key, secondScope.key)
+    )
+    assertEquals(
+      scopes.map(_.availability).toSet,
+      Set("available", "awaiting_authorization")
+    )
+    assert(scopes.forall(scope => !scope.exclusiveDatasetCapabilityScope))
+  }
+
+  test(
     "disabled, degraded and stale states preserve actual source timestamps"
   ) {
     val provider =
@@ -267,6 +498,10 @@ final class PublicCatalogSuite extends FunSuite:
     )
     assertEquals(
       degradedSnapshot.capabilitiesByRegion("status-region").status,
+      "available"
+    )
+    assertEquals(
+      degradedSnapshot.providers.providers.head.operationalStatus,
       "degraded"
     )
 
@@ -290,6 +525,37 @@ final class PublicCatalogSuite extends FunSuite:
     assertEquals(feed.lastSuccessfulAt, Some(now.minusSeconds(120).toString))
     assertEquals(feed.sourceObservedAt, Some(now.minusSeconds(121).toString))
     assertEquals(feed.lastAttemptAt, None)
+
+    val sourceStale = healthy(provider, now.minusSeconds(1)).copy(
+      sourceObservedAt = Some(now.minusSeconds(120))
+    )
+    val sourceStaleSnapshot = project(
+      Vector(entry),
+      policy,
+      Vector(sourceStale),
+      Vector(productRegion(provider.region, provider.network))
+    )
+    assertEquals(
+      sourceStaleSnapshot.capabilitiesByRegion("status-region").status,
+      "stale"
+    )
+
+    val authorizationBlocked = sourceStale.copy(
+      state = ProviderRuntimeState.AuthorizationBlocked,
+      available = true,
+      lastSuccessfulAt = Some(now.minusSeconds(10)),
+      sourceObservedAt = Some(now.minusSeconds(11))
+    )
+    val blockedSnapshot = project(
+      Vector(entry),
+      policy,
+      Vector(authorizationBlocked),
+      Vector(productRegion(provider.region, provider.network))
+    )
+    assertEquals(
+      blockedSnapshot.capabilitiesByRegion("status-region").status,
+      "unavailable"
+    )
   }
 
   private final case class SyntheticProvider(

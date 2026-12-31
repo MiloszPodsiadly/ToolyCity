@@ -6,6 +6,7 @@ import java.sql.Connection
 import java.time.{DayOfWeek, Instant, LocalDate, ZoneOffset}
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
+import javax.sql.DataSource
 import scala.concurrent.duration.*
 import scala.util.Using
 import toolycity.{Database, IntegrationServices, RealtimePersistenceTestSupport}
@@ -302,9 +303,10 @@ private[realtime] object MixedLifecycleRetentionWorkload:
   def activateAndAwaitConcurrentProgress(
       database: Database,
       prepared: Prepared,
-      trafficEnded: cats.effect.Deferred[IO, Unit]
+      trafficEnded: cats.effect.Deferred[IO, Unit],
+      adminDataSource: DataSource
   ): IO[Fixture] =
-    if prepared == null || trafficEnded == null then
+    if prepared == null || trafficEnded == null || adminDataSource == null then
       IO.raiseError(
         new IllegalArgumentException("mixed traffic gate is missing")
       )
@@ -339,6 +341,10 @@ private[realtime] object MixedLifecycleRetentionWorkload:
                         .mkString(",")
                   )
                 ) *>
+                  makeUnmatchedObservationsEligible(
+                    adminDataSource,
+                    prepared.runId
+                  ) *>
                   Vector
                     .tabulate(RegionCount)(index =>
                       markDueLifecyclesTerminal(
@@ -421,12 +427,7 @@ private[realtime] object MixedLifecycleRetentionWorkload:
     val regions =
       Vector.tabulate(RegionCount)(index => regionFixture(runId, index))
     val expectedPerRegion = UnmatchedObservationCount / RegionCount
-    val receivedAt = Instant
-      .now()
-      .minusSeconds(20L * 60L)
-      .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
     val insert = regions.traverse_ { region =>
-      val vehicle = right(VehicleId.from(region.namespace, "vehicle-unmatched"))
       val observations = (0 until expectedPerRegion).toVector.map { index =>
         (
           "orphan-" + runId + "-" + region.index + "-" + index,
@@ -434,8 +435,8 @@ private[realtime] object MixedLifecycleRetentionWorkload:
             region.namespace,
             "orphan-" + runId + "-" + index
           ),
-          vehicle,
-          Some(receivedAt.plusSeconds(index.toLong))
+          None,
+          None
         )
       }
       persistObservations(database, region, observations)
@@ -457,6 +458,34 @@ private[realtime] object MixedLifecycleRetentionWorkload:
             countsAtWindowStart.mkString(",")
         )
       countsAtWindowStart
+    }
+
+  private def makeUnmatchedObservationsEligible(
+      adminDataSource: DataSource,
+      runId: String
+  ): IO[Unit] =
+    IO.blocking {
+      Using.resource(adminDataSource.getConnection()) { connection =>
+        Using.resource(
+          connection.prepareStatement(
+            """UPDATE toolycity.realtime_vehicle_observations
+              |SET received_at = transaction_timestamp() - interval '20 minutes',
+              |    snapshot_received_at = transaction_timestamp() - interval '20 minutes',
+              |    observed_at = transaction_timestamp() - interval '20 minutes'
+              |WHERE provider_id LIKE ? AND trip_instance_id IS NULL
+              |  AND source_trip_id LIKE ?""".stripMargin
+          )
+        ) { statement =>
+          statement.setString(1, runId + "-region-%")
+          statement.setString(2, "%orphan-" + runId + "-%")
+          val updated = statement.executeUpdate()
+          if updated != UnmatchedObservationCount then
+            throw new IllegalStateException(
+              "mixed unmatched fixture could not be made retention eligible: " +
+                updated + "/" + UnmatchedObservationCount
+            )
+        }
+      }
     }
 
   def awaitAndVerify(
@@ -504,7 +533,7 @@ private[realtime] object MixedLifecycleRetentionWorkload:
             region,
             "due-" + index + "-" + row,
             trip.reference,
-            historyVehicle,
+            Some(historyVehicle),
             None
           )
         )
@@ -514,7 +543,7 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       region,
       "protected-current",
       region.protectedCurrent.reference,
-      historyVehicle,
+      Some(historyVehicle),
       None
     )
     val overnightVehicle = right(
@@ -525,7 +554,7 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       region,
       "protected-overnight",
       region.protectedOvernight.reference,
-      overnightVehicle,
+      Some(overnightVehicle),
       None
     )
     val graceVehicle = right(VehicleId.from(region.namespace, "vehicle-grace"))
@@ -534,7 +563,7 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       region,
       "protected-grace",
       region.protectedGrace.reference,
-      graceVehicle,
+      Some(graceVehicle),
       None
     )
     dueHistory *> current *> overnight *> grace
@@ -544,7 +573,7 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       region: RegionFixture,
       suffix: String,
       reference: TripReference,
-      vehicle: VehicleId,
+      vehicle: Option[VehicleId],
       receivedAtOverride: Option[Instant]
   ): IO[Unit] =
     persistObservations(
@@ -556,7 +585,7 @@ private[realtime] object MixedLifecycleRetentionWorkload:
   private def persistObservations(
       database: Database,
       region: RegionFixture,
-      observations: Vector[(String, TripReference, VehicleId, Option[Instant])]
+      observations: Vector[(String, TripReference, Option[VehicleId], Option[Instant])]
   ): IO[Unit] =
     if observations.isEmpty then IO.unit
     else {
@@ -567,9 +596,11 @@ private[realtime] object MixedLifecycleRetentionWorkload:
           region.vehicleFeedId
         )
       )
-      val records = observations.map {
+      val recordsWithReceipt = observations.map {
         case (suffix, reference, vehicle, overrideAt) =>
-          val receivedAt = overrideAt.getOrElse(nextReceivedAt())
+          val receivedAt = overrideAt
+            .getOrElse(nextReceivedAt())
+            .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
           val observationMetadata = right(
             ObservationMetadata.from(
               source,
@@ -585,7 +616,7 @@ private[realtime] object MixedLifecycleRetentionWorkload:
               observationMetadata,
               region.position,
               PositionEvidence.Estimated,
-              Some(vehicle),
+              vehicle,
               Some(reference),
               None,
               None,
@@ -605,8 +636,9 @@ private[realtime] object MixedLifecycleRetentionWorkload:
               Some(right(FeedEntityKey.from(region.scope, entity))),
               observation
             )
-          )
+          ) -> receivedAt
       }
+      val records = recordsWithReceipt.map(_._1)
       val batch = right(
         FeedSnapshotResult.records(
           SnapshotUpdateMode.Full,
@@ -614,16 +646,20 @@ private[realtime] object MixedLifecycleRetentionWorkload:
           records
         )
       )
+      val snapshotReceivedAt = recordsWithReceipt.map(_._2).max
       val snapshot = right(
         FeedSnapshot.vehiclePositions(
           region.scope,
           batch,
           None,
-          observations.map(_._4.getOrElse(Instant.now())).max
+          snapshotReceivedAt
         )
       )
+      val brokerAppendedAt = Instant.now().truncatedTo(
+        java.time.temporal.ChronoUnit.MICROS
+      )
       RealtimePersistenceTestSupport
-        .processVehicleSnapshot(database, snapshot, Some(Instant.now()))
+        .processVehicleSnapshot(database, snapshot, Some(brokerAppendedAt))
         .flatMap { result =>
           if result.storedObservations == observations.size then IO.unit
           else

@@ -15,13 +15,16 @@ class ApiRequestAdmissionSuite extends CatsEffectSuite:
   ) =
     ApiGatewayConfig(
       1.second,
+      2.seconds,
+      1,
       1,
       1,
       1,
       maxConcurrentRequests,
       maxRequestsPerSecond,
       maxRequestsPerPeerPerSecond,
-      maxRateLimitPeers
+      maxRateLimitPeers,
+      320L * 1024L * 1024L
     )
 
   test(
@@ -29,15 +32,41 @@ class ApiRequestAdmissionSuite extends CatsEffectSuite:
   ) {
     ApiRequestAdmission.resource(config()).use { admission =>
       for
-        first <- admission.acquire(Some("127.0.0.1"))
-        saturated <- admission.acquire(Some("127.0.0.1"))
-        _ <- admission.release
-        recovered <- admission.acquire(Some("127.0.0.1"))
-        _ <- admission.release
+        (first, saturated) <- admission.request(Some("127.0.0.1")).use {
+          first =>
+            admission
+              .request(Some("127.0.0.1"))
+              .use(saturated => IO.pure(first -> saturated))
+        }
+        recovered <- admission.request(Some("127.0.0.1")).use(IO.pure)
       yield
         assert(first)
         assert(!saturated)
         assert(recovered)
+    }
+  }
+
+  test("request slot resource releases after cancellation of route work") {
+    ApiRequestAdmission.resource(config()).use { admission =>
+      for
+        entered <- cats.effect.Deferred[IO, Unit]
+        request <- admission
+          .request(Some("127.0.0.1"))
+          .use { admitted =>
+            IO(assert(admitted)) *> entered.complete(()) *> IO.never[Unit]
+          }
+          .start
+        _ <- entered.get
+        whileActive <- admission
+          .request(Some("127.0.0.1"))
+          .use(IO.pure)
+        _ <- request.cancel
+        afterCancellation <- admission
+          .request(Some("127.0.0.1"))
+          .use(IO.pure)
+      yield
+        assert(!whileActive)
+        assert(afterCancellation)
     }
   }
 
@@ -48,11 +77,11 @@ class ApiRequestAdmissionSuite extends CatsEffectSuite:
           config(maxConcurrentRequests = 4, maxRequestsPerSecond = 1)
         )
         .use { admission =>
-          for
-            first <- admission.acquire(Some("peer-a"))
-            second <- admission.acquire(Some("peer-b"))
-            _ <- admission.release
-          yield (first, second)
+          admission.request(Some("peer-a")).use { first =>
+            admission
+              .request(Some("peer-b"))
+              .use(second => IO.pure(first -> second))
+          }
         }
       perPeer <- ApiRequestAdmission
         .resource(
@@ -63,12 +92,14 @@ class ApiRequestAdmissionSuite extends CatsEffectSuite:
           )
         )
         .use { admission =>
-          for
-            first <- admission.acquire(Some("peer-a"))
-            second <- admission.acquire(Some("peer-a"))
-            independentPeer <- admission.acquire(Some("peer-b"))
-            _ <- admission.release *> admission.release
-          yield (first, second, independentPeer)
+          admission.request(Some("peer-a")).use { first =>
+            for
+              second <- admission.request(Some("peer-a")).use(IO.pure)
+              independentPeer <- admission
+                .request(Some("peer-b"))
+                .use(IO.pure)
+            yield (first, second, independentPeer)
+          }
         }
     yield
       assertEquals(global, (true, false))
@@ -88,13 +119,16 @@ class ApiRequestAdmissionSuite extends CatsEffectSuite:
       .use { admission =>
         for
           _ <- (1 to 15).toList.traverse_ { index =>
-            admission.acquire(Some(s"peer-$index")).flatMap { admitted =>
-              IO(assert(admitted)) *> admission.release
-            }
+            admission
+              .request(Some(s"peer-$index"))
+              .use(admitted => IO(assert(admitted)))
           }
-          firstOverflowPeer <- admission.acquire(Some("peer-16"))
-          secondOverflowPeer <- admission.acquire(Some("peer-17"))
-          _ <- admission.release
+          firstOverflowPeer <- admission
+            .request(Some("peer-16"))
+            .use(IO.pure)
+          secondOverflowPeer <- admission
+            .request(Some("peer-17"))
+            .use(IO.pure)
         yield
           assert(firstOverflowPeer)
           assert(!secondOverflowPeer)

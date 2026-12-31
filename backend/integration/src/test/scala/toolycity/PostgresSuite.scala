@@ -2,6 +2,8 @@ package toolycity
 
 import cats.effect.{IO, Resource}
 import java.sql.Connection
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicLong
 import javax.sql.DataSource
 import munit.CatsEffectSuite
 import org.flywaydb.core.Flyway
@@ -9,6 +11,7 @@ import org.flywaydb.core.api.MigrationVersion
 import scala.concurrent.duration.*
 import scala.util.Using
 import toolycity.persistence.{
+  JdbcTransactionRunner,
   PersistenceError,
   PersistenceFailureKind,
   PersistenceTelemetry,
@@ -70,7 +73,9 @@ class PostgresSuite extends CatsEffectSuite:
               .attempt
             _ = assertSqlState(deniedDdl, "42501")
             _ <- database.transaction(checkApplicationRole)
-            _ <- transactionFixture(admin).use(_ => checkTransactions(database))
+            _ <- transactionFixture(admin).use(_ =>
+              checkTransactions(database, admin)
+            )
             _ <- removeRequiredMigration(admin)
             missingRequiredVersion <- database.ready
             _ = assertEquals(missingRequiredVersion, false)
@@ -521,8 +526,41 @@ class PostgresSuite extends CatsEffectSuite:
       }
     }
 
-  private def checkTransactions(database: Database): IO[Unit] =
+  private def checkTransactions(
+      database: Database,
+      admin: DataSource
+  ): IO[Unit] =
     for
+      readState <- database.readTransaction(
+        2.seconds,
+        Connection.TRANSACTION_REPEATABLE_READ
+      ) { connection =>
+        (
+          connection.getAutoCommit,
+          connection.isReadOnly,
+          connection.getTransactionIsolation,
+          scalarString(
+            connection,
+            "SELECT current_setting('transaction_read_only')"
+          ),
+          scalarString(
+            connection,
+            "SELECT current_setting('transaction_isolation')"
+          )
+        )
+      }
+      _ <- IO {
+        assertEquals(
+          readState,
+          (
+            false,
+            true,
+            Connection.TRANSACTION_REPEATABLE_READ,
+            "on",
+            "repeatable read"
+          )
+        )
+      }
       _ <- database.transaction { connection =>
         assert(!connection.getAutoCommit)
         connection.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE)
@@ -564,7 +602,99 @@ class PostgresSuite extends CatsEffectSuite:
         }.get
       }
       _ = assertEquals(ids, List(1))
+      timedOut <- database
+        .readTransaction(200.millis, Connection.TRANSACTION_REPEATABLE_READ) {
+          connection =>
+            executeReadQuery(connection, "SELECT pg_sleep(5)")
+        }
+        .attempt
+      _ <- IO(assert(timedOut.isLeft))
+      started = new CountDownLatch(1)
+      backendPid = new AtomicLong(-1L)
+      queryFiber <- database
+        .readTransaction(30.seconds, Connection.TRANSACTION_REPEATABLE_READ) {
+          connection =>
+            backendPid.set(
+              scalarLong(connection, "SELECT pg_backend_pid()")
+            )
+            started.countDown()
+            executeReadQuery(
+              connection,
+              "SELECT pg_sleep(30) /* tc008_static_read_cancel */"
+            )
+        }
+        .start
+      queryStarted <- IO.blocking(started.await(5L, TimeUnit.SECONDS))
+      _ <- IO(assert(queryStarted))
+      _ <- waitForReadQuery(admin, backendPid.get(), expectedActive = true)
+      _ <- queryFiber.cancel.timeout(5.seconds)
+      _ <- waitForReadQuery(admin, backendPid.get(), expectedActive = false)
+      followUpRead <- database.readTransaction(
+        2.seconds,
+        Connection.TRANSACTION_REPEATABLE_READ
+      )(connection => scalarLong(connection, "SELECT 1"))
+      _ <- IO(assertEquals(followUpRead, 1L))
+      _ <- database.transaction(
+        execute(_, "INSERT INTO tc001_transaction_test.fixture VALUES (3)")
+      )
+      afterCanceledRead <- database.transaction { connection =>
+        scalarLong(
+          connection,
+          "SELECT count(*) FROM tc001_transaction_test.fixture"
+        )
+      }
+      _ <- IO(assertEquals(afterCanceledRead, 2L))
     yield ()
+
+  private def waitForReadQuery(
+      admin: DataSource,
+      backendPid: Long,
+      expectedActive: Boolean
+  ): IO[Unit] =
+    def isActive: IO[Boolean] = IO.blocking {
+      Using.resource(admin.getConnection()) { connection =>
+        Using.resource(
+          connection.prepareStatement(
+            """SELECT EXISTS (
+              |  SELECT 1 FROM pg_stat_activity
+              |  WHERE pid = ? AND state = 'active'
+              |    AND query LIKE '%tc008_static_read_cancel%'
+              |)""".stripMargin
+          )
+        ) { statement =>
+          statement.setLong(1, backendPid)
+          Using.resource(statement.executeQuery()) { result =>
+            result.next() && result.getBoolean(1)
+          }
+        }
+      }
+    }
+
+    def loop: IO[Unit] =
+      isActive.flatMap { active =>
+        if active == expectedActive then IO.unit
+        else IO.sleep(10.millis) *> loop
+      }
+
+    loop.timeout(5.seconds)
+
+  private def executeReadQuery(connection: Connection, sql: String): Unit =
+    val statement = connection.createStatement()
+    JdbcTransactionRunner.registerReadStatement(statement)
+    try
+      Using.resource(statement) { query =>
+        Using.resource(query.executeQuery(sql))(_ => ())
+      }
+    finally JdbcTransactionRunner.clearReadStatement(statement)
+
+  private def scalarString(connection: Connection, sql: String): String =
+    Using.resource(connection.prepareStatement(sql)) { statement =>
+      Using.resource(statement.executeQuery()) { result =>
+        if !result.next() then
+          throw new IllegalStateException("scalar query returned no row")
+        result.getString(1)
+      }
+    }
 
   private def checkPostgis(connection: Connection): Unit =
     Using.Manager { use =>
