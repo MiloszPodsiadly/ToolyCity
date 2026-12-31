@@ -3,6 +3,7 @@ package toolycity.api.catalog
 import java.time.Instant
 import munit.FunSuite
 import scala.concurrent.duration.*
+import toolycity.api.mobility.PublicMobilityReader
 import toolycity.domain.*
 
 final class PublicCatalogSuite extends FunSuite:
@@ -84,6 +85,11 @@ final class PublicCatalogSuite extends FunSuite:
     assert(
       snapshot.providers.providers.forall(
         _.feeds.head.publicationStatus == "authorized"
+      )
+    )
+    assert(
+      PublicMobilityReader.alertScopesAreUnambiguous(
+        snapshot.readScopesByRegion("region-one")
       )
     )
   }
@@ -312,6 +318,115 @@ final class PublicCatalogSuite extends FunSuite:
       scopes.map(_.scope.key).sorted,
       Vector(firstScope.key, secondScope.key).sorted
     )
+    assert(scopes.forall(_.requiredForCompleteness))
+    assertEquals(
+      snapshot
+        .capabilitiesByRegion(provider.region.id.value)
+        .capabilities
+        .find(_.capability == "vehicle_positions")
+        .map(_.availability),
+      Some("degraded")
+    )
+    val capability = snapshot
+      .capabilitiesByRegion(provider.region.id.value)
+      .capabilities
+      .find(_.capability == "vehicle_positions")
+      .get
+    val coverage = PublicCapabilityScopeSnapshot(
+      capability,
+      scopes.filter(_.availability == "available"),
+      scopes.filter(_.requiredForCompleteness),
+      1L
+    )
+    assert(!coverage.hasCompleteCoverage)
+
+    val allHealthy =
+      Vector(provider.firstFeed, provider.secondFeed).map(feedId =>
+        ProviderRuntimeEvidence(
+          provider.metadata.providerId,
+          feedId,
+          ProviderRuntimeState.Healthy,
+          available = true,
+          None,
+          Some(now.minusSeconds(10)),
+          Some(now.minusSeconds(11)),
+          1.minute
+        )
+      )
+    val completeSnapshot = project(
+      Vector(entry),
+      policyFor(firstScope, secondScope),
+      allHealthy,
+      Vector(productRegion(provider.region, provider.network))
+    )
+    val completeScopes = completeSnapshot
+      .readScopesByRegion(provider.region.id.value)
+      .filter(_.scope.capability == TransitCapability.VehiclePositions)
+    val completeCapability = completeSnapshot
+      .capabilitiesByRegion(provider.region.id.value)
+      .capabilities
+      .find(_.capability == "vehicle_positions")
+      .get
+    val completeCoverage = PublicCapabilityScopeSnapshot(
+      completeCapability,
+      completeScopes.filter(_.availability == "available"),
+      completeScopes.filter(_.requiredForCompleteness),
+      2L
+    )
+
+    assertEquals(completeCapability.availability, "available")
+    assert(completeCoverage.hasCompleteCoverage)
+  }
+
+  test("unauthorized candidate scopes do not block authorized coverage") {
+    val provider = twoFeedProvider()
+    val secondScope = right(
+      PublicReadScope.from(
+        provider.metadata.providerId,
+        provider.metadata.datasets(1).id,
+        provider.secondFeed,
+        provider.metadata.feeds(1).scopes.head.namespace,
+        TransitCapability.VehiclePositions,
+        provider.region.id,
+        provider.network.id
+      )
+    )
+    val entry = ProviderCatalogEntry(
+      provider.metadata,
+      registered = true,
+      Vector(provider.network),
+      Map(provider.network.id -> Vector(provider.city))
+    )
+    val runtimes = Vector(provider.firstFeed, provider.secondFeed).map(feedId =>
+      ProviderRuntimeEvidence(
+        provider.metadata.providerId,
+        feedId,
+        ProviderRuntimeState.Healthy,
+        available = true,
+        None,
+        Some(now.minusSeconds(10)),
+        Some(now.minusSeconds(11)),
+        1.minute
+      )
+    )
+    val snapshot = project(
+      Vector(entry),
+      policyFor(provider.firstScope),
+      runtimes,
+      Vector(productRegion(provider.region, provider.network))
+    )
+    val scopes = snapshot
+      .readScopesByRegion(provider.region.id.value)
+      .filter(_.scope.capability == TransitCapability.VehiclePositions)
+
+    assertEquals(
+      scopes.map(_.scope.key).sorted,
+      Vector(provider.firstScope.key, secondScope.key).sorted
+    )
+    assertEquals(
+      scopes.filter(_.requiredForCompleteness).map(_.scope.key),
+      Vector(provider.firstScope.key)
+    )
     assertEquals(
       snapshot
         .capabilitiesByRegion(provider.region.id.value)
@@ -448,6 +563,27 @@ final class PublicCatalogSuite extends FunSuite:
       Set("available", "awaiting_authorization")
     )
     assert(scopes.forall(scope => !scope.exclusiveDatasetCapabilityScope))
+    assert(!PublicMobilityReader.alertScopesAreUnambiguous(scopes))
+
+    val firstRegion = snapshot.regions.regions
+      .find(_.id == base.region.id.value)
+      .get
+    val secondRegionSummary = snapshot.regions.regions
+      .find(_.id == secondRegionId.value)
+      .get
+    assertEquals(
+      firstRegion.networks.map(_.id),
+      Vector(base.network.id.value)
+    )
+    assertEquals(
+      secondRegionSummary.networks.map(_.id),
+      Vector(secondNetworkId.value)
+    )
+    assertEquals(firstRegion.cities.map(_.id), Vector(base.city.id.value))
+    assertEquals(
+      secondRegionSummary.cities.map(_.id),
+      Vector(secondCityId.value)
+    )
   }
 
   test(

@@ -572,7 +572,11 @@ final class PublicMobilityReader private[toolycity] (
                       .flatMap {
                         case Left(_) =>
                           IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
-                        case Right(page) if page.activeVersions.isEmpty =>
+                        case Right(page)
+                            if !PublicMobilityReader.activeVersionsCover(
+                              datasets,
+                              page.activeVersions
+                            ) =>
                           IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
                         case Right(page)
                             if decoded.exists(
@@ -753,18 +757,42 @@ final class PublicMobilityReader private[toolycity] (
                                 )
                               case Some(scheduleZone) =>
                                 val parsedDirection =
-                                  direction.traverse(value =>
-                                    DirectionId
-                                      .from(namespace, value)
+                                  direction.traverse { value =>
+                                    for
+                                      nativeId <- PublicMobilityReader
+                                        .parsePublicScopedNativeId(
+                                          value,
+                                          scopedRoute.providerId,
+                                          scopedRoute.datasetId
+                                        )
+                                        .left
+                                        .map(_ =>
+                                          ApiProblemKind.InvalidParameter
+                                        )
+                                      parsed <- DirectionId
+                                        .from(namespace, nativeId)
+                                        .left
+                                        .map(_ =>
+                                          ApiProblemKind.InvalidParameter
+                                        )
+                                    yield parsed
+                                  }
+                                val parsedShape = shape.traverse { value =>
+                                  for
+                                    nativeId <- PublicMobilityReader
+                                      .parsePublicScopedNativeId(
+                                        value,
+                                        scopedRoute.providerId,
+                                        scopedRoute.datasetId
+                                      )
                                       .left
                                       .map(_ => ApiProblemKind.InvalidParameter)
-                                  )
-                                val parsedShape = shape.traverse(value =>
-                                  ShapeId
-                                    .from(namespace, value)
-                                    .left
-                                    .map(_ => ApiProblemKind.InvalidParameter)
-                                )
+                                    parsed <- ShapeId
+                                      .from(namespace, nativeId)
+                                      .left
+                                      .map(_ => ApiProblemKind.InvalidParameter)
+                                  yield parsed
+                                }
                                 (parsedDirection, parsedShape) match
                                   case (Left(problem), _) =>
                                     IO.pure(Left(problem))
@@ -791,16 +819,16 @@ final class PublicMobilityReader private[toolycity] (
                                               )
                                             )
                                           case Right(result)
-                                              if !result.routeExists =>
-                                            IO.pure(
-                                              Left(ApiProblemKind.NotFound)
-                                            )
-                                          case Right(result)
                                               if result.versionId.isEmpty =>
                                             IO.pure(
                                               Left(
                                                 ApiProblemKind.EvidenceUnavailable
                                               )
+                                            )
+                                          case Right(result)
+                                              if !result.routeExists =>
+                                            IO.pure(
+                                              Left(ApiProblemKind.NotFound)
                                             )
                                           case Right(result)
                                               if result.hasMoreVariants ||
@@ -1037,8 +1065,7 @@ final class PublicMobilityReader private[toolycity] (
                                   java.time.Duration.between(dayStart, from)
                                 val upperDuration =
                                   java.time.Duration.between(dayStart, until)
-                                val lower = lowerDuration.getSeconds +
-                                  (if lowerDuration.getNano > 0 then 1L else 0L)
+                                val lower = lowerDuration.getSeconds
                                 val upper = upperDuration.getSeconds
                                 val clampedLower = math.max(0L, lower)
                                 Option.when(
@@ -1202,7 +1229,10 @@ final class PublicMobilityReader private[toolycity] (
                                           )
                                       }
                                       val ordered = inHorizon.sortBy(value =>
-                                        (value.departureAt, value.id)
+                                        (
+                                          Instant.parse(value.departureAt),
+                                          value.id
+                                        )
                                       )
                                       val pageValues = ordered.take(limit)
                                       if !departureResponseWithinBudget(
@@ -1252,6 +1282,13 @@ final class PublicMobilityReader private[toolycity] (
           case Left(problem) => IO.pure(Left(problem))
           case Right(resolved) if resolved.status.availability != "available" =>
             IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
+          case Right(resolved) if !resolved.hasCompleteCoverage =>
+            IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
+          case Right(resolved)
+              if !PublicMobilityReader.alertScopesAreUnambiguous(
+                resolved.scopes
+              ) =>
+            IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
           case Right(resolved) if resolved.scopes.isEmpty =>
             IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
           case Right(resolved) if resolved.scopes.size > MaximumScopes =>
@@ -1267,7 +1304,12 @@ final class PublicMobilityReader private[toolycity] (
             decodeAlertCursor(rawCursor) match
               case Left(problem) => IO.pure(Left(problem))
               case Right(Some(decoded))
-                  if decoded.regionId != regionId.value || decoded.scopeKeys != scopeKeys =>
+                  if !PublicMobilityReader.alertCursorScopeMatches(
+                    decoded.regionId,
+                    decoded.scopeKeys,
+                    regionId.value,
+                    scopeKeys
+                  ) =>
                 IO.pure(Left(ApiProblemKind.ObsoleteSnapshot))
               case Right(decoded) =>
                 toFeedScopes(evidence) match
@@ -1281,27 +1323,37 @@ final class PublicMobilityReader private[toolycity] (
                         batch.parTraverse { (source, feedScope) =>
                           val after =
                             decoded.flatMap(_.after.get(source.scope.key))
-                          database.realtime
-                            .readTypedCurrentSnapshotPage(
-                              feedScope,
-                              after,
-                              limit + 1
-                            )
-                            .attempt
-                            .map(result => (source, result))
+                          withScheduleRead(
+                            database.realtime
+                              .readTypedCurrentSnapshotPage(
+                                feedScope,
+                                after,
+                                limit + 1
+                              )
+                              .attempt
+                              .map(
+                                _.left
+                                  .map(_ => ApiProblemKind.EvidenceUnavailable)
+                              )
+                          ).map(result => (source, result))
                         }
                       }
                       .map(_.flatten)
                     reads.flatMap { results =>
-                      results.collectFirst { case (_, Left(_)) => () } match
-                        case Some(_) =>
-                          IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
-                        case None =>
+                      results.collectFirst { case (_, Left(problem)) =>
+                        problem
+                      } match
+                        case Some(problem) => IO.pure(Left(problem))
+                        case None          =>
                           val pages = results.collect {
                             case (source, Right(page)) => source -> page
                           }
                           if pages.exists(_._2.feedState.isEmpty) then
                             IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
+                          else if pages.exists(
+                              _._2.feedState.exists(_.scopeAmbiguous)
+                            )
+                          then IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
                           else
                             val generations = pages.map { (source, page) =>
                               source.scope.key -> page.feedState.get.lastGenerationId
@@ -1523,7 +1575,11 @@ final class PublicMobilityReader private[toolycity] (
               query.attempt.flatMap {
                 case Left(_) =>
                   IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
-                case Right(page) if page.activeVersions.isEmpty =>
+                case Right(page)
+                    if !PublicMobilityReader.activeVersionsCover(
+                      datasets,
+                      page.activeVersions
+                    ) =>
                   IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
                 case Right(page)
                     if decoded.exists(_.versions != page.activeVersions) =>
@@ -1612,12 +1668,7 @@ final class PublicMobilityReader private[toolycity] (
   private def withScheduleRead[A](
       operation: IO[Either[ApiProblemKind, A]]
   ): IO[Either[ApiProblemKind, A]] =
-    IO.uncancelable { poll =>
-      scheduleReadSlots.tryAcquire.flatMap {
-        case false => IO.pure(Left(ApiProblemKind.RateLimited))
-        case true  => poll(operation).guarantee(scheduleReadSlots.release)
-      }
-    }
+    PublicMobilityReader.withDatabaseReadSlot(scheduleReadSlots, operation)
 
   private def exactStaticSources(
       snapshot: PublicCapabilityScopeSnapshot
@@ -1810,9 +1861,12 @@ final class PublicMobilityReader private[toolycity] (
           .left
           .map(_ => ApiProblemKind.EvidenceUnavailable)
         references = selectors.toVector.flatten.flatten.flatMap(target =>
-          decodeAlertReference(target, source)
+          PublicMobilityReader.decodeAlertReference(target, source.scope)
         )
-        relevant = selectors.isEmpty || references.exists(_._2)
+        relevant = PublicMobilityReader.alertSelectorsAreRelevant(
+          selectors,
+          references
+        )
         idJson <- json.hcursor
           .get[Option[Json]]("sourceAlertId")
           .left
@@ -1920,60 +1974,6 @@ final class PublicMobilityReader private[toolycity] (
             ApiProblemKind.ResponseTooLarge
           )
         yield s"other:$sourceCode"
-
-  private def decodeAlertReference(
-      target: Json,
-      source: PublicReadScopeEvidence
-  ): Option[(Option[ApiAlertReference], Boolean)] =
-    val kind = target.hcursor.get[String]("kind").toOption
-    kind.flatMap {
-      case "network" =>
-        target.hcursor.get[String]("id").toOption.map { id =>
-          val matchesRegion = id == source.scope.networkId.value
-          (
-            Option.when(matchesRegion)(ApiAlertReference("network", Some(id))),
-            matchesRegion
-          )
-        }
-      case targetKind @ ("agency" | "route" | "stop") =>
-        target.hcursor.get[Json]("id").toOption.flatMap { value =>
-          val namespaceCursor = value.hcursor.downField("namespace")
-          for
-            namespaceKind <- namespaceCursor.get[String]("kind").toOption
-            namespaceValue <- namespaceCursor.get[String]("value").toOption
-            nativeId <- value.hcursor.get[String]("value").toOption
-            dataset <- Option.when(
-              namespaceKind == "dataset" && namespaceValue == source.scope.datasetId.value
-            )(source.scope.datasetId)
-            encoded <- PublicScopedId
-              .encode(
-                source.scope.providerId,
-                dataset,
-                nativeId
-              )
-              .toOption
-          yield (Some(ApiAlertReference(targetKind, Some(encoded))), true)
-        }
-      case "trip" =>
-        target.hcursor.get[Json]("reference").toOption.flatMap { reference =>
-          val namespaceCursor = reference.hcursor.downField("namespace")
-          val tripJson =
-            reference.hcursor.get[Option[Json]]("tripId").toOption.flatten
-          for
-            namespaceKind <- namespaceCursor.get[String]("kind").toOption
-            namespaceValue <- namespaceCursor.get[String]("value").toOption
-            sourceTrip <- tripJson
-            nativeId <- sourceTrip.hcursor.get[String]("value").toOption
-            dataset <- Option.when(
-              namespaceKind == "dataset" && namespaceValue == source.scope.datasetId.value
-            )(source.scope.datasetId)
-            encoded <- PublicScopedId
-              .encode(source.scope.providerId, dataset, nativeId)
-              .toOption
-          yield (Some(ApiAlertReference("trip", Some(encoded))), true)
-        }
-      case _ => None
-    }
 
   private def publicAlertSourceId(
       json: Json,
@@ -2361,46 +2361,30 @@ final class PublicMobilityReader private[toolycity] (
                       lastSent
                     )
               case Some(previous) =>
-                val newById = snapshot.vehicles.iterator
-                  .map(value =>
-                    value.id -> generation.byPublicId(value.id).fingerprint
-                  )
-                  .toMap
-                if previous.fingerprints == newById then IO.pure(Some(None))
-                else
-                  val upserts = snapshot.vehicles.filter(value =>
-                    previous.fingerprints
-                      .get(value.id)
-                      .forall(_ != newById(value.id))
-                  )
-                  val removed = previous.fingerprints.keysIterator
-                    .filterNot(newById.contains)
-                    .toVector
-                  val delta = ApiVehicleDelta(
-                    1,
-                    regionId.value,
-                    snapshot.filter,
-                    previous.cursor,
-                    snapshot.snapshotCursor,
-                    snapshot.asOf,
-                    upserts,
-                    removed
-                  )
-                  encodedVehicleEvent(
-                    delta.toCursor,
-                    "delta",
-                    delta.asJson.noSpaces
-                  ) match
-                    case None        => IO.pure(None)
-                    case Some(frame) =>
-                      confirmedVehicleFrame(
-                        regionId,
-                        generation,
-                        snapshot,
-                        frame,
-                        "delta",
-                        lastSent
-                      )
+                PublicMobilityReader.vehicleDelta(
+                  regionId.value,
+                  previous.cursor,
+                  previous.fingerprints,
+                  snapshot,
+                  generation
+                ) match
+                  case None        => IO.pure(Some(None))
+                  case Some(delta) =>
+                    encodedVehicleEvent(
+                      delta.toCursor,
+                      "delta",
+                      delta.asJson.noSpaces
+                    ) match
+                      case None        => IO.pure(None)
+                      case Some(frame) =>
+                        confirmedVehicleFrame(
+                          regionId,
+                          generation,
+                          snapshot,
+                          frame,
+                          "delta",
+                          lastSent
+                        )
             }
     }
 
@@ -3111,7 +3095,147 @@ object PublicSpatialRequest:
           )
         )
 
-private[mobility] object PublicMobilityReader:
+private[api] object PublicMobilityReader:
+  private[api] def withDatabaseReadSlot[A](
+      slots: Semaphore[IO],
+      operation: IO[Either[ApiProblemKind, A]]
+  ): IO[Either[ApiProblemKind, A]] =
+    IO.uncancelable { poll =>
+      slots.tryAcquire.flatMap {
+        case false => IO.pure(Left(ApiProblemKind.RateLimited))
+        case true  => poll(operation).guarantee(slots.release)
+      }
+    }
+
+  def parsePublicScopedNativeId(
+      raw: String,
+      providerId: ProviderId,
+      datasetId: DatasetId
+  ): Either[String, String] =
+    PublicScopedId.parse(raw).flatMap { value =>
+      Either.cond(
+        value.providerId == providerId && value.datasetId == datasetId,
+        value.nativeId,
+        "public identity belongs to a different provider or dataset"
+      )
+    }
+
+  def alertCursorScopeMatches(
+      cursorRegionId: String,
+      cursorScopeKeys: Vector[String],
+      regionId: String,
+      scopeKeys: Vector[String]
+  ): Boolean =
+    cursorRegionId == regionId && cursorScopeKeys == scopeKeys
+
+  def alertSelectorsAreRelevant(
+      selectors: Option[Vector[Vector[Json]]],
+      references: Vector[(Option[ApiAlertReference], Boolean)]
+  ): Boolean =
+    selectors.isEmpty || references.exists(_._2)
+
+  def decodeAlertReference(
+      target: Json,
+      scope: toolycity.api.catalog.PublicReadScope
+  ): Option[(Option[ApiAlertReference], Boolean)] =
+    val kind = target.hcursor.get[String]("kind").toOption
+    kind.flatMap {
+      case "network" =>
+        target.hcursor.get[String]("id").toOption.map { id =>
+          val matchesRegion = id == scope.networkId.value
+          (
+            Option.when(matchesRegion)(ApiAlertReference("network", Some(id))),
+            matchesRegion
+          )
+        }
+      case targetKind @ ("agency" | "route" | "stop") =>
+        target.hcursor.get[Json]("id").toOption.flatMap { value =>
+          val namespaceCursor = value.hcursor.downField("namespace")
+          for
+            namespaceKind <- namespaceCursor.get[String]("kind").toOption
+            namespaceValue <- namespaceCursor.get[String]("value").toOption
+            nativeId <- value.hcursor.get[String]("value").toOption
+            dataset <- Option.when(
+              namespaceKind == "dataset" && namespaceValue == scope.datasetId.value
+            )(scope.datasetId)
+            encoded <- PublicScopedId
+              .encode(
+                scope.providerId,
+                dataset,
+                nativeId
+              )
+              .toOption
+          yield (Some(ApiAlertReference(targetKind, Some(encoded))), true)
+        }
+      case "trip" =>
+        target.hcursor.get[Json]("reference").toOption.flatMap { reference =>
+          val namespaceCursor = reference.hcursor.downField("namespace")
+          val tripJson =
+            reference.hcursor.get[Option[Json]]("tripId").toOption.flatten
+          for
+            namespaceKind <- namespaceCursor.get[String]("kind").toOption
+            namespaceValue <- namespaceCursor.get[String]("value").toOption
+            sourceTrip <- tripJson
+            nativeId <- sourceTrip.hcursor.get[String]("value").toOption
+            dataset <- Option.when(
+              namespaceKind == "dataset" && namespaceValue == scope.datasetId.value
+            )(scope.datasetId)
+            encoded <- PublicScopedId
+              .encode(scope.providerId, dataset, nativeId)
+              .toOption
+          yield (Some(ApiAlertReference("trip", Some(encoded))), true)
+        }
+      case _ => None
+    }
+
+  def alertScopesAreUnambiguous(
+      scopes: Vector[PublicReadScopeEvidence]
+  ): Boolean =
+    scopes.nonEmpty && scopes.map(_.scope.key).distinct.size == scopes.size &&
+      scopes.forall(_.exclusiveDatasetCapabilityScope)
+
+  def vehicleDelta(
+      regionId: String,
+      previousCursor: String,
+      previousFingerprints: Map[String, String],
+      snapshot: ApiVehicleSnapshot,
+      generation: PublicVehicleRegionGeneration
+  ): Option[ApiVehicleDelta] =
+    val currentFingerprints = snapshot.vehicles.iterator
+      .map(value => value.id -> generation.byPublicId(value.id).fingerprint)
+      .toMap
+    Option.when(previousFingerprints != currentFingerprints) {
+      val upserts = snapshot.vehicles.filter(value =>
+        previousFingerprints
+          .get(value.id)
+          .forall(_ != currentFingerprints(value.id))
+      )
+      val removed = previousFingerprints.keysIterator
+        .filterNot(currentFingerprints.contains)
+        .toVector
+      ApiVehicleDelta(
+        1,
+        regionId,
+        snapshot.filter,
+        previousCursor,
+        snapshot.snapshotCursor,
+        snapshot.asOf,
+        upserts,
+        removed
+      )
+    }
+
+  def activeVersionsCover(
+      expectedDatasets: Vector[DatasetId],
+      activeVersions: Vector[ScheduleVersionId]
+  ): Boolean =
+    val actualDatasets = activeVersions.map(_.datasetId)
+    expectedDatasets.nonEmpty &&
+    expectedDatasets.distinct.size == expectedDatasets.size &&
+    actualDatasets.size == expectedDatasets.size &&
+    actualDatasets.distinct.size == actualDatasets.size &&
+    actualDatasets.toSet == expectedDatasets.toSet
+
   def compareDatabaseText(left: String, right: String): Int =
     val leftBytes = left.getBytes(StandardCharsets.UTF_8)
     val rightBytes = right.getBytes(StandardCharsets.UTF_8)

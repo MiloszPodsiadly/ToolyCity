@@ -392,7 +392,42 @@ object RealtimePublisherFixtures:
       entityValue: String = "alert-entity-001",
       updateMode: SnapshotUpdateMode = SnapshotUpdateMode.Full
   ): FeedSnapshot[ServiceAlert] =
-    val currentScope = scope(TransitCapability.ServiceAlerts)
+    alertSnapshotForScopeAt(
+      scope(TransitCapability.ServiceAlerts),
+      snapshotPublishedAt,
+      snapshotReceivedAt,
+      entityValue,
+      "Stop disruption",
+      updateMode
+    )
+
+  def alertScope(
+      region: RegionId,
+      network: NetworkId,
+      mode: Option[TransportMode]
+  ): FeedSnapshotScope =
+    val admitted = right(
+      metadata.admitSourceScope(
+        alertFeed,
+        datasetId,
+        namespace,
+        TransitCapability.ServiceAlerts,
+        region = Some(region),
+        network = Some(network),
+        mode = mode,
+        purpose = AdmissionPurpose.Production
+      )
+    )
+    right(FeedSnapshotScope.from(admitted))
+
+  def alertSnapshotForScopeAt(
+      currentScope: FeedSnapshotScope,
+      snapshotPublishedAt: Instant,
+      snapshotReceivedAt: Instant,
+      entityValue: String = "alert-entity-001",
+      text: String = "Stop disruption",
+      updateMode: SnapshotUpdateMode = SnapshotUpdateMode.Full
+  ): FeedSnapshot[ServiceAlert] =
     val alert = right(
       ServiceAlert.from(
         observationMetadata(
@@ -410,7 +445,7 @@ object RealtimePublisherFixtures:
             )
           )
         ),
-        Vector(right(LocalizedText.from(Some("en"), "Stop disruption"))),
+        Vector(right(LocalizedText.from(Some("en"), text))),
         Some(AlertCause.Other("fixture")),
         Some(AlertEffect.StopMoved),
         None,

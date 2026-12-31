@@ -57,7 +57,8 @@ final case class RealtimeTypedFeedState(
     lastGenerationId: String,
     updateMode: String,
     completeness: String,
-    retainedRows: Int
+    retainedRows: Int,
+    scopeAmbiguous: Boolean = false
 )
 
 final case class RealtimeTypedCurrentSnapshotPage(

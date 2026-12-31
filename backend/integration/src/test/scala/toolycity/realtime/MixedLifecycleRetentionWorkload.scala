@@ -585,7 +585,9 @@ private[realtime] object MixedLifecycleRetentionWorkload:
   private def persistObservations(
       database: Database,
       region: RegionFixture,
-      observations: Vector[(String, TripReference, Option[VehicleId], Option[Instant])]
+      observations: Vector[
+        (String, TripReference, Option[VehicleId], Option[Instant])
+      ]
   ): IO[Unit] =
     if observations.isEmpty then IO.unit
     else {
@@ -655,9 +657,11 @@ private[realtime] object MixedLifecycleRetentionWorkload:
           snapshotReceivedAt
         )
       )
-      val brokerAppendedAt = Instant.now().truncatedTo(
-        java.time.temporal.ChronoUnit.MICROS
-      )
+      val brokerAppendedAt = Instant
+        .now()
+        .truncatedTo(
+          java.time.temporal.ChronoUnit.MICROS
+        )
       RealtimePersistenceTestSupport
         .processVehicleSnapshot(database, snapshot, Some(brokerAppendedAt))
         .flatMap { result =>

@@ -1326,7 +1326,7 @@ final class ScheduleRepository private (
           }
           MultiVersionDeparturePage(
             activeVersions,
-            rows.take(limit),
+            rows,
             rows.size > limit
           )
       }

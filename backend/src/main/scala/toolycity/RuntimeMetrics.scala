@@ -150,6 +150,12 @@ final class RuntimeMetrics private (
   private val apiViewRegionPreparedRows = Map.from(
     RuntimeMetrics.ApiViewRegions.map(_ -> new LongAdder)
   )
+  private val apiViewRegionReusedRows = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new LongAdder)
+  )
+  private val apiViewRegionRemovedRows = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new LongAdder)
+  )
   private val apiViewEstimatedBytesHighWater = new AtomicLong(0L)
   private val apiCatalogRefreshes = Map.from(
     RuntimeMetrics.ApiCatalogRefreshOutcomes.map(_ -> new LongAdder)
@@ -425,6 +431,8 @@ final class RuntimeMetrics private (
       totalEstimatedBytes: Long,
       validationAgeNanos: Long,
       preparedRows: Int,
+      reusedRows: Int,
+      removedRows: Int,
       generationChanged: Boolean
   ): Unit =
     val safeRegion = RuntimeMetrics.ApiViewRegions.find(_ == region)
@@ -438,6 +446,8 @@ final class RuntimeMetrics private (
       apiViewRegionEstimatedBytes(value).set(nonNegative(regionEstimatedBytes))
       apiViewRegionValidationAgeNanos(value).set(validationAgeNanos)
       apiViewRegionPreparedRows(value).add(nonNegative(preparedRows).toLong)
+      apiViewRegionReusedRows(value).add(nonNegative(reusedRows).toLong)
+      apiViewRegionRemovedRows(value).add(nonNegative(removedRows).toLong)
       if generationChanged then
         apiViewRegionGenerationChanges(value).increment()
       else if safeOutcome == "unchanged" then
@@ -841,7 +851,9 @@ final class RuntimeMetrics private (
         s"toolycity_api_view_region_validation_age_seconds{region=\"$region\"} ${renderAgeSeconds(apiViewRegionValidationAgeNanos(region).get())}",
         s"toolycity_api_view_region_generation_changes_total{region=\"$region\"} ${apiViewRegionGenerationChanges(region).sum()}",
         s"toolycity_api_view_region_generation_reuses_total{region=\"$region\"} ${apiViewRegionGenerationReuses(region).sum()}",
-        s"toolycity_api_view_region_prepared_rows_total{region=\"$region\"} ${apiViewRegionPreparedRows(region).sum()}"
+        s"toolycity_api_view_region_prepared_rows_total{region=\"$region\"} ${apiViewRegionPreparedRows(region).sum()}",
+        s"toolycity_api_view_region_reused_rows_total{region=\"$region\"} ${apiViewRegionReusedRows(region).sum()}",
+        s"toolycity_api_view_region_removed_rows_total{region=\"$region\"} ${apiViewRegionRemovedRows(region).sum()}"
       )
     } ++ List(
       s"toolycity_api_view_estimated_bytes_high_water ${apiViewEstimatedBytesHighWater.get()}"

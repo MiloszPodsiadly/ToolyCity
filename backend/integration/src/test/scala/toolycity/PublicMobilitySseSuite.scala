@@ -280,13 +280,18 @@ final class PublicMobilitySseSuite extends CatsEffectSuite:
                                 .build
                                 .use { client =>
                                   for
+                                    abandonedStatus <- client
+                                      .run(Request[IO](Method.GET, uri))
+                                      .use(response => IO.pure(response.status))
+                                    _ = assertEquals(abandonedStatus, Status.Ok)
                                     firstSnapshot <- Deferred[IO, String]
                                     firstResponse <- Deferred[IO, Status]
                                     firstStream <- consumeSnapshot(
                                       client,
                                       uri,
                                       firstSnapshot,
-                                      firstResponse
+                                      firstResponse,
+                                      remainingRateLimitRetries = 5
                                     ).start
                                     firstStatus <- firstResponse.get.timeout(
                                       5.seconds

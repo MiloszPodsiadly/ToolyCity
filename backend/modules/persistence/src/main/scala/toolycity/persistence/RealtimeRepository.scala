@@ -106,7 +106,12 @@ private final case class TypedFeedState(
     lastPublishedAt: Option[Instant],
     retainedRows: Int,
     retainedBytes: Long,
-    lastProjectionRevision: Long
+    lastProjectionRevision: Long,
+    scopeRegionId: Option[String],
+    scopeNetworkId: Option[String],
+    scopeMode: Option[String],
+    scopeModeSourceCode: Option[String],
+    scopeAmbiguous: Boolean
 )
 
 private final case class VehicleEventDecision(
@@ -2237,7 +2242,9 @@ final class RealtimeRepository private (
         query(
           connection,
           """SELECT last_snapshot_received_at, last_snapshot_published_at,
-            |       last_generation_id, last_update_mode, last_completeness, retained_rows
+            |       last_generation_id, last_update_mode, last_completeness, retained_rows,
+            |       scope_region_id, scope_network_id, scope_mode,
+            |       scope_mode_source_code, scope_ambiguous
             |FROM toolycity.realtime_typed_feed_state
             |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
             |  AND feed_scope_id = ? AND capability = ?""".stripMargin
@@ -2254,7 +2261,8 @@ final class RealtimeRepository private (
             result.getString(3),
             result.getString(4),
             result.getString(5),
-            result.getInt(6)
+            result.getInt(6),
+            typedScopeIsAmbiguous(result, 7, scope)
           )
         }.headOption
       }
@@ -2343,7 +2351,9 @@ final class RealtimeRepository private (
         val feedState = query(
           connection,
           """SELECT last_snapshot_received_at, last_snapshot_published_at,
-            |       last_generation_id, last_update_mode, last_completeness, retained_rows
+            |       last_generation_id, last_update_mode, last_completeness, retained_rows,
+            |       scope_region_id, scope_network_id, scope_mode,
+            |       scope_mode_source_code, scope_ambiguous
             |FROM toolycity.realtime_typed_feed_state
             |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
             |  AND feed_scope_id = ? AND capability = ?""".stripMargin
@@ -2360,7 +2370,8 @@ final class RealtimeRepository private (
             result.getString(3),
             result.getString(4),
             result.getString(5),
-            result.getInt(6)
+            result.getInt(6),
+            typedScopeIsAmbiguous(result, 7, scope)
           )
         }.headOption
         val afterKeyCondition = afterEntityKey.fold("")(_ =>
@@ -4511,13 +4522,35 @@ final class RealtimeRepository private (
           case None => ()
       }
 
+      val (incomingMode, incomingModeSourceCode) = snapshot.scope.mode
+        .map(modeCode)
+        .fold((None, None)) { case (mode, sourceCode) =>
+          (Some(mode), sourceCode)
+        }
+      val scopeMatches =
+        feedState.scopeRegionId == snapshot.scope.region.map(_.value) &&
+          feedState.scopeNetworkId == snapshot.scope.network.map(_.value) &&
+          feedState.scopeMode == incomingMode &&
+          feedState.scopeModeSourceCode == incomingModeSourceCode
+      val canReconcileScope =
+        write.mode == SnapshotUpdateMode.Full &&
+          write.mayReplaceFeedMembership &&
+          snapshot.scope.region.nonEmpty &&
+          snapshot.scope.network.nonEmpty &&
+          protectedEntityKeys.isEmpty
+      val scopeAmbiguous =
+        if canReconcileScope then false
+        else feedState.scopeAmbiguous || !scopeMatches
+
       execute(
         connection,
         """UPDATE toolycity.realtime_typed_feed_state
           |SET last_snapshot_received_at = ?, last_snapshot_published_at = ?,
           |    last_generation_id = ?, last_update_mode = ?,
           |    last_completeness = ?, retained_rows = ?, retained_bytes = ?,
-          |    last_projection_revision = ?
+          |    last_projection_revision = ?, scope_region_id = ?,
+          |    scope_network_id = ?, scope_mode = ?,
+          |    scope_mode_source_code = ?, scope_ambiguous = ?
           |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
           |  AND feed_scope_id = ? AND capability = ?""".stripMargin
       ) { statement =>
@@ -4529,11 +4562,16 @@ final class RealtimeRepository private (
         statement.setInt(6, retainedRows)
         statement.setLong(7, retainedBytes)
         statement.setLong(8, lastProjectionRevision)
-        statement.setString(9, snapshot.scope.datasetId.providerId.value)
-        statement.setString(10, snapshot.scope.datasetId.value)
-        statement.setString(11, snapshot.scope.feedId.value)
-        statement.setLong(12, scopeId)
-        statement.setString(13, capabilityCode(snapshot.scope.capability))
+        setOptionalString(statement, 9, snapshot.scope.region.map(_.value))
+        setOptionalString(statement, 10, snapshot.scope.network.map(_.value))
+        setOptionalString(statement, 11, incomingMode)
+        setOptionalString(statement, 12, incomingModeSourceCode)
+        statement.setBoolean(13, scopeAmbiguous)
+        statement.setString(14, snapshot.scope.datasetId.providerId.value)
+        statement.setString(15, snapshot.scope.datasetId.value)
+        statement.setString(16, snapshot.scope.feedId.value)
+        statement.setLong(17, scopeId)
+        statement.setString(18, capabilityCode(snapshot.scope.capability))
       }
       RealtimeSnapshotWriteResult(
         write.entities.size,
@@ -4553,9 +4591,12 @@ final class RealtimeRepository private (
       """INSERT INTO toolycity.realtime_typed_feed_state
         |  (provider_id, dataset_id, feed_id, feed_scope_id,
         |   scope_namespace_kind, scope_namespace_value, capability,
+        |   scope_region_id, scope_network_id, scope_mode,
+        |   scope_mode_source_code, scope_ambiguous,
         |   last_snapshot_received_at, last_generation_id, last_update_mode,
         |   last_completeness)
-        |VALUES (?, ?, ?, ?, ?, ?, ?, TIMESTAMPTZ 'epoch', ?, 'delta', 'partial')
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE,
+        |        TIMESTAMPTZ 'epoch', ?, 'delta', 'partial')
         |ON CONFLICT DO NOTHING""".stripMargin
     ) { statement =>
       statement.setString(1, snapshot.scope.datasetId.providerId.value)
@@ -4565,12 +4606,26 @@ final class RealtimeRepository private (
       statement.setString(5, kind)
       statement.setString(6, namespaceValue)
       statement.setString(7, capabilityCode(snapshot.scope.capability))
-      statement.setString(8, "0" * 64)
+      setOptionalString(statement, 8, snapshot.scope.region.map(_.value))
+      setOptionalString(statement, 9, snapshot.scope.network.map(_.value))
+      setOptionalString(
+        statement,
+        10,
+        snapshot.scope.mode.map(modeCode(_)._1)
+      )
+      setOptionalString(
+        statement,
+        11,
+        snapshot.scope.mode.flatMap(modeCode(_)._2)
+      )
+      statement.setString(12, "0" * 64)
     }
     query(
       connection,
       """SELECT last_snapshot_received_at, last_snapshot_published_at,
-        |       retained_rows, retained_bytes, last_projection_revision
+        |       retained_rows, retained_bytes, last_projection_revision,
+        |       scope_region_id, scope_network_id, scope_mode,
+        |       scope_mode_source_code, scope_ambiguous
         |FROM toolycity.realtime_typed_feed_state
         |WHERE provider_id = ? AND dataset_id = ? AND feed_id = ?
         |  AND feed_scope_id = ? AND capability = ? FOR UPDATE""".stripMargin
@@ -4586,7 +4641,12 @@ final class RealtimeRepository private (
         Option(result.getTimestamp(2)).map(_.toInstant),
         result.getInt(3),
         result.getLong(4),
-        result.getLong(5)
+        result.getLong(5),
+        Option(result.getString(6)),
+        Option(result.getString(7)),
+        Option(result.getString(8)),
+        Option(result.getString(9)),
+        result.getBoolean(10)
       )
     }.headOption.getOrElse(
       throw new IllegalStateException(
@@ -7657,6 +7717,21 @@ final class RealtimeRepository private (
       case TransitCapability.TripUpdates | TransitCapability.ServiceAlerts =>
         RealtimeReceiptLimits.snapshotRetentionSeconds
       case _ => throw new RealtimePersistenceRejected(UnsupportedCapability)
+
+  private def typedScopeIsAmbiguous(
+      result: ResultSet,
+      firstColumn: Int,
+      scope: FeedSnapshotScope
+  ): Boolean =
+    val storedMode = Option(result.getString(firstColumn + 2))
+    val storedModeSourceCode = Option(result.getString(firstColumn + 3))
+    val requestedMode = scope.mode.map(modeCode(_)._1)
+    val requestedModeSourceCode = scope.mode.flatMap(modeCode(_)._2)
+    result.getBoolean(firstColumn + 4) ||
+    Option(result.getString(firstColumn)) != scope.region.map(_.value) ||
+    Option(result.getString(firstColumn + 1)) != scope.network.map(_.value) ||
+    storedMode != requestedMode ||
+    storedModeSourceCode != requestedModeSourceCode
 
   private def modeCode(value: TransportMode): (String, Option[String]) =
     value match

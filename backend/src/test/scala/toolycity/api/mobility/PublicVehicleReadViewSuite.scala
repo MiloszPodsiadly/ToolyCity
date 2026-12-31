@@ -157,7 +157,8 @@ final class PublicVehicleReadViewSuite extends CatsEffectSuite:
     )
     val changedSource = source.copy(observedAt = observedAt.plusSeconds(1))
 
-    assert(reused.exists(values => values.head eq prepared))
+    val publicId = right(PublicVehicleId.encode(vehicleId))
+    assert(reused.get(publicId).exists(_ eq prepared))
     assertEquals(
       PublicVehicleReadView.reusableEntries(
         Some(generation),
@@ -165,7 +166,7 @@ final class PublicVehicleReadViewSuite extends CatsEffectSuite:
         Vector.empty,
         Vector(source)
       ),
-      None
+      Map.empty
     )
     assertEquals(
       PublicVehicleReadView.reusableEntries(
@@ -174,7 +175,7 @@ final class PublicVehicleReadViewSuite extends CatsEffectSuite:
         Vector.empty,
         Vector(changedSource)
       ),
-      None
+      Map.empty
     )
   }
 
@@ -188,7 +189,130 @@ final class PublicVehicleReadViewSuite extends CatsEffectSuite:
     )
   }
 
+  test(
+    "generation refresh reuses unchanged entries and rebuilds only changed IDs"
+  ) {
+    val provider = right(ProviderId.from("provider-incremental"))
+    val dataset = right(DatasetId.from(provider, "positions"))
+    val feed = right(FeedId.from(provider, "vehicle-feed"))
+    val region = right(RegionId.from("warsaw"))
+    val network = right(NetworkId.from("network-warsaw"))
+    val point = right(GeoPosition.from(52.0, 21.0).toEither.left.map(_.head))
+    val observedAt = Instant.parse("2026-12-30T10:00:00Z")
+    val receivedAt = observedAt.plusSeconds(1L)
+    val source = LatestVehiclePosition(
+      right(VehicleId.from(dataset, "unchanged")),
+      point,
+      observedAt,
+      receivedAt,
+      None,
+      PositionEvidence.Observed,
+      dataset,
+      feed,
+      Some(region),
+      Some(network)
+    )
+    val changed = source.copy(
+      vehicleId = right(VehicleId.from(dataset, "changed"))
+    )
+    val added = source.copy(
+      vehicleId = right(VehicleId.from(dataset, "added"))
+    )
+    val unchangedEntry = entry("provider-incremental", "unchanged", 21.0, 52.0)
+    val changedEntry = entry("provider-incremental", "changed", 21.0, 52.0)
+    val previous = makeGeneration(Vector(unchangedEntry, changedEntry)).copy(
+      scopeGeneration = 9L,
+      sourcePositions = Vector(source, changed)
+    )
+    val changedNow = changed.copy(observedAt = observedAt.plusSeconds(2L))
+    val reusable = PublicVehicleReadView.reusableEntries(
+      Some(previous),
+      9L,
+      Vector.empty,
+      Vector(source, changedNow, added)
+    )
+
+    assertEquals(reusable.keySet, Set(unchangedEntry.vehicle.id))
+    assert(reusable(unchangedEntry.vehicle.id) eq unchangedEntry)
+    assert(!reusable.contains(changedEntry.vehicle.id))
+    assert(!reusable.contains(right(PublicVehicleId.encode(added.vehicleId))))
+  }
+
+  test("expired vehicle entries are removed individually at the exact TTL") {
+    val expired = entry("provider-expiry", "expired", 21.0, 52.0).copy(
+      receivedAt = Instant.parse("2026-12-30T10:00:00Z")
+    )
+    val current = entry("provider-expiry", "current", 21.1, 52.1).copy(
+      receivedAt = Instant.parse("2026-12-30T10:00:01Z")
+    )
+    val initial = makeGeneration(Vector(expired, current))
+    val atBoundary = Instant.parse("2026-12-30T10:05:00Z")
+
+    val afterExpiry = PublicVehicleReadView
+      .withoutExpiredEntries(initial, atBoundary)
+      .getOrElse(fail("expired vehicle was not removed at the TTL boundary"))
+
+    assertEquals(afterExpiry.revision, initial.revision + 1L)
+    assertEquals(
+      afterExpiry.entries.map(_.vehicle.id),
+      Vector(current.vehicle.id)
+    )
+    assertEquals(afterExpiry.byPublicId.keySet, Set(current.vehicle.id))
+    assertEquals(
+      afterExpiry.byCell.valuesIterator.flatten.toVector,
+      Vector(current)
+    )
+    val initialSnapshot = ApiVehicleSnapshot(
+      1,
+      "warsaw",
+      "bbox=20,50,22,54;limit=10",
+      "cursor-before",
+      initial.capturedAt.toString,
+      complete = true,
+      status = "available",
+      Vector(expired.vehicle, current.vehicle)
+    )
+    val currentSnapshot = initialSnapshot.copy(
+      snapshotCursor = "cursor-after",
+      asOf = afterExpiry.capturedAt.toString,
+      vehicles = Vector(current.vehicle)
+    )
+    val expiredDelta = PublicMobilityReader
+      .vehicleDelta(
+        "warsaw",
+        initialSnapshot.snapshotCursor,
+        initial.entries
+          .map(entry => entry.vehicle.id -> entry.fingerprint)
+          .toMap,
+        currentSnapshot,
+        afterExpiry
+      )
+      .getOrElse(fail("expiry did not produce an SSE membership delta"))
+
+    assertEquals(expiredDelta.fromCursor, "cursor-before")
+    assertEquals(expiredDelta.toCursor, "cursor-after")
+    assertEquals(expiredDelta.upserts, Vector.empty)
+    assertEquals(expiredDelta.removedVehicleIds, Vector(expired.vehicle.id))
+    assertEquals(
+      PublicMobilityReader.vehicleDelta(
+        "warsaw",
+        currentSnapshot.snapshotCursor,
+        currentSnapshot.vehicles
+          .map(vehicle =>
+            vehicle.id -> afterExpiry.byPublicId(vehicle.id).fingerprint
+          )
+          .toMap,
+        currentSnapshot,
+        afterExpiry
+      ),
+      None
+    )
+  }
+
   test("region changes do not emit updates from unrelated regions") {
+    val generation = makeGeneration(
+      Vector(entry("provider-atomic", "vehicle", 21.0, 52.0))
+    ).copy(epoch = "published-epoch", revision = 1L)
     for
       warsaw <- SignallingRef[IO, PublicVehicleRegionState](
         PublicVehicleRegionState(PublicVehicleRegionStatus.Starting, 0L, None)
@@ -210,7 +334,12 @@ final class PublicVehicleReadViewSuite extends CatsEffectSuite:
         PublicVehicleRegionState(PublicVehicleRegionStatus.Available, 1L, None)
       )
       _ <- warsaw.set(
-        PublicVehicleRegionState(PublicVehicleRegionStatus.Available, 1L, None)
+        PublicVehicleRegionState(
+          PublicVehicleRegionStatus.Available,
+          1L,
+          Some(generation),
+          Some(20.seconds)
+        )
       )
       observed <- fiber.joinWithNever
     yield
@@ -222,6 +351,8 @@ final class PublicVehicleReadViewSuite extends CatsEffectSuite:
         )
       )
       assertEquals(observed.map(_.revision), Vector(0L, 1L))
+      assertEquals(observed(1).generation.map(_.epoch), Some("published-epoch"))
+      assertEquals(observed(1).validatedAt, Some(20.seconds))
   }
 
   private def entry(

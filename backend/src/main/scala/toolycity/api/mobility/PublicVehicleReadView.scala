@@ -1,6 +1,6 @@
 package toolycity.api.mobility
 
-import cats.effect.{IO, Ref, Resource}
+import cats.effect.{IO, Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import fs2.Stream
@@ -44,10 +44,9 @@ private[mobility] final case class PublicVehicleRegionGeneration(
     entries: Vector[PublicVehicleReadEntry],
     byPublicId: Map[String, PublicVehicleReadEntry],
     byCell: Map[PublicVehicleCell, Vector[PublicVehicleReadEntry]],
-    sourcePositions: Vector[LatestVehiclePosition] = Vector.empty
+    sourcePositions: Vector[LatestVehiclePosition] = Vector.empty,
+    earliestExpiryAt: Option[Instant] = None
 ):
-  def expiredAt(now: Instant): Boolean =
-    entries.exists(entry => !now.isBefore(entry.receivedAt.plusSeconds(300L)))
 
   def inViewport(
       west: Double,
@@ -94,13 +93,8 @@ private[mobility] final case class PublicVehicleRegionGeneration(
 private[mobility] final case class PublicVehicleRegionState(
     status: PublicVehicleRegionStatus,
     revision: Long,
-    generation: Option[PublicVehicleRegionGeneration]
-)
-
-private final case class PublicVehicleRegionFreshness(
-    capturedAt: Instant,
-    validatedAt: FiniteDuration,
-    scopeGeneration: Long
+    generation: Option[PublicVehicleRegionGeneration],
+    validatedAt: Option[FiniteDuration] = None
 )
 
 private final case class PublicVehicleReadResult(
@@ -120,7 +114,9 @@ private final case class PublicVehicleRefreshResult(
     rows: Int,
     estimatedBytes: Long,
     validationAgeNanos: Long,
-    preparedRows: Int = 0
+    preparedRows: Int = 0,
+    reusedRows: Int = 0,
+    removedRows: Int = 0
 )
 
 /** A bounded PostgreSQL-backed public vehicle view shared by all readers. Redis
@@ -129,7 +125,7 @@ private final case class PublicVehicleRefreshResult(
   */
 private[toolycity] final class PublicVehicleReadView private (
     regionStates: Map[String, SignallingRef[IO, PublicVehicleRegionState]],
-    freshness: Ref[IO, Map[String, PublicVehicleRegionFreshness]],
+    refreshLocks: Map[String, Semaphore[IO]],
     database: Database,
     catalog: PublicCatalogService,
     config: ApiGatewayConfig,
@@ -149,56 +145,51 @@ private[toolycity] final class PublicVehicleReadView private (
         case Right(Some(evidence))
             if evidence.status.availability == "unsupported" && evidence.scopes.isEmpty =>
           IO.pure(Left(ApiProblemKind.UnsupportedRequest))
+        case Right(Some(evidence)) if !evidence.hasCompleteCoverage =>
+          IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
         case Right(Some(evidence))
             if evidence.status.availability != "available" =>
           IO.pure(Left(ApiProblemKind.EvidenceUnavailable))
         case Right(Some(evidence)) =>
-          (
-            regionStates
-              .get(regionId.value)
-              .fold(
-                IO.pure(
-                  PublicVehicleRegionState(
-                    PublicVehicleRegionStatus.Starting,
-                    0L,
-                    None
-                  )
-                )
-              )(_.get),
-            freshness.get,
-            IO.monotonic,
-            IO.realTimeInstant
-          ).mapN { (current, validations, now, wallNow) =>
-            current match
-              case current
-                  if current.status == PublicVehicleRegionStatus.Unsupported =>
-                Left(ApiProblemKind.UnsupportedRequest)
-              case current
-                  if current.status == PublicVehicleRegionStatus.CapacityExceeded =>
-                Left(ApiProblemKind.CapacityExceeded)
-              case current =>
-                current.generation match
-                  case Some(generation)
-                      if generation.scopeGeneration == evidence.scopeGeneration &&
-                        generation.scopes
-                          .map(PublicVehicleReadView.scopeKey)
-                          .sorted ==
-                        evidence.scopes
-                          .map(PublicVehicleReadView.scopeKey)
-                          .sorted =>
-                    validations.get(regionId.value) match
-                      case Some(validated)
-                          if validated.scopeGeneration == evidence.scopeGeneration &&
-                            PublicVehicleReadView.validationIsFresh(
-                              validated.validatedAt,
-                              now
-                            ) &&
-                            !generation.expiredAt(wallNow) =>
-                        Right(
-                          generation.copy(capturedAt = validated.capturedAt)
-                        )
-                      case _ => Left(ApiProblemKind.EvidenceUnavailable)
-                  case _ => Left(ApiProblemKind.EvidenceUnavailable)
+          (IO.monotonic, IO.realTimeInstant).tupled.flatMap { (now, wallNow) =>
+            regionState(regionId).modify { current =>
+              current.validatedAt match
+                case Some(validatedAt)
+                    if PublicVehicleReadView.validationIsFresh(
+                      validatedAt,
+                      now
+                    ) =>
+                  current.status match
+                    case PublicVehicleRegionStatus.Unsupported =>
+                      current -> Left(ApiProblemKind.UnsupportedRequest)
+                    case PublicVehicleRegionStatus.CapacityExceeded =>
+                      current -> Left(ApiProblemKind.CapacityExceeded)
+                    case PublicVehicleRegionStatus.Available =>
+                      current.generation match
+                        case Some(generation)
+                            if generation.scopeGeneration == evidence.scopeGeneration &&
+                              generation.scopes
+                                .map(PublicVehicleReadView.scopeKey)
+                                .sorted ==
+                              evidence.scopes
+                                .map(PublicVehicleReadView.scopeKey)
+                                .sorted =>
+                          val expired = PublicVehicleReadView
+                            .withoutExpiredEntries(generation, wallNow)
+                          val currentGeneration = expired.getOrElse(generation)
+                          val updated = expired.fold(current) { value =>
+                            current.copy(
+                              revision = value.revision,
+                              generation = Some(value)
+                            )
+                          }
+                          updated -> Right(currentGeneration)
+                        case _ =>
+                          current -> Left(ApiProblemKind.EvidenceUnavailable)
+                    case _ =>
+                      current -> Left(ApiProblemKind.EvidenceUnavailable)
+                case _ => current -> Left(ApiProblemKind.EvidenceUnavailable)
+            }
           }
       }
 
@@ -222,6 +213,17 @@ private[toolycity] final class PublicVehicleReadView private (
     metrics.foreach(_.apiStreamEvent(event, bytes))
 
   private[toolycity] def refreshRegion(regionId: RegionId): IO[Boolean] =
+    refreshLocks
+      .getOrElse(
+        regionId.value,
+        throw new IllegalArgumentException(
+          "public vehicle region is not configured"
+        )
+      )
+      .permit
+      .use(_ => refreshRegionUnlocked(regionId))
+
+  private def refreshRegionUnlocked(regionId: RegionId): IO[Boolean] =
     for
       started <- IO.monotonic
       previous <- regionState(regionId).get.map(_.generation)
@@ -284,6 +286,8 @@ private[toolycity] final class PublicVehicleReadView private (
           totalEstimatedBytes,
           refreshed.validationAgeNanos,
           refreshed.preparedRows,
+          refreshed.reusedRows,
+          refreshed.removedRows,
           refreshed.generationChanged
         )
       }
@@ -297,7 +301,7 @@ private[toolycity] final class PublicVehicleReadView private (
     result.status match
       case PublicVehicleRegionStatus.Available =>
         val capturedAt = result.capturedAt.getOrElse(Instant.EPOCH)
-        regionState(regionId).get.flatMap { prior =>
+        regionState(regionId).modify { prior =>
           val samePopulation = prior.generation.exists(generation =>
             generation.scopeGeneration == result.scopeGeneration &&
               generation.scopes.map(PublicVehicleReadView.scopeKey).sorted ==
@@ -305,39 +309,31 @@ private[toolycity] final class PublicVehicleReadView private (
               generation.entries == result.entries
           )
           if samePopulation then
-            freshness.update(
-              _.updated(
-                regionId.value,
-                PublicVehicleRegionFreshness(
-                  capturedAt,
-                  now,
-                  result.scopeGeneration
-                )
-              )
-            ) *> IO.pure(
-              PublicVehicleRefreshResult(
-                "unchanged",
-                successful = true,
-                generationChanged = false,
-                result.entries.size,
-                PublicVehicleReadView.estimatedBytes(result.entries.size),
-                0L,
-                0
-              )
+            prior.copy(validatedAt = Some(now)) -> PublicVehicleRefreshResult(
+              "unchanged",
+              successful = true,
+              generationChanged = false,
+              result.entries.size,
+              PublicVehicleReadView.estimatedBytes(result.entries.size),
+              0L,
+              0,
+              result.entries.size,
+              0
             )
           else if prior.revision == Long.MaxValue then
-            invalidate(regionId, PublicVehicleRegionStatus.Unavailable) *>
-              IO.pure(
-                PublicVehicleRefreshResult(
-                  "unavailable",
-                  successful = false,
-                  generationChanged = false,
-                  0,
-                  0L,
-                  -1L,
-                  0
-                )
-              )
+            PublicVehicleRegionState(
+              PublicVehicleRegionStatus.Unavailable,
+              prior.revision,
+              None
+            ) -> PublicVehicleRefreshResult(
+              "unavailable",
+              successful = false,
+              generationChanged = false,
+              0,
+              0L,
+              -1L,
+              0
+            )
           else
             val revision = prior.revision + 1L
             val generation = PublicVehicleReadView.generation(
@@ -349,31 +345,29 @@ private[toolycity] final class PublicVehicleReadView private (
               result.entries,
               result.sourcePositions
             )
-            regionState(regionId).set(
-              PublicVehicleRegionState(
-                PublicVehicleRegionStatus.Available,
-                revision,
-                Some(generation)
+            val currentIds = result.entries.iterator
+              .map(_.vehicle.id)
+              .toSet
+            val removedRows = prior.generation.fold(0)(previous =>
+              previous.entries.count(entry =>
+                !currentIds.contains(entry.vehicle.id)
               )
-            ) *> freshness.update(
-              _.updated(
-                regionId.value,
-                PublicVehicleRegionFreshness(
-                  capturedAt,
-                  now,
-                  result.scopeGeneration
-                )
-              )
-            ) *> IO.pure(
-              PublicVehicleRefreshResult(
-                "available",
-                successful = true,
-                generationChanged = true,
-                result.entries.size,
-                PublicVehicleReadView.estimatedBytes(result.entries.size),
-                0L,
-                result.preparedRows
-              )
+            )
+            PublicVehicleRegionState(
+              PublicVehicleRegionStatus.Available,
+              revision,
+              Some(generation),
+              Some(now)
+            ) -> PublicVehicleRefreshResult(
+              "available",
+              successful = true,
+              generationChanged = true,
+              result.entries.size,
+              PublicVehicleReadView.estimatedBytes(result.entries.size),
+              0L,
+              result.preparedRows,
+              result.entries.size - result.preparedRows,
+              removedRows
             )
         }
       case PublicVehicleRegionStatus.Unsupported =>
@@ -417,12 +411,10 @@ private[toolycity] final class PublicVehicleReadView private (
       regionId: RegionId,
       now: FiniteDuration
   ): IO[Boolean] =
-    freshness.get.flatMap { validations =>
-      val stale = validations
-        .get(regionId.value)
-        .forall(value =>
-          !PublicVehicleReadView.validationIsFresh(value.validatedAt, now)
-        )
+    regionState(regionId).get.flatMap { current =>
+      val stale = current.validatedAt.forall(validatedAt =>
+        !PublicVehicleReadView.validationIsFresh(validatedAt, now)
+      )
       if stale then
         invalidate(regionId, PublicVehicleRegionStatus.Unavailable).as(true)
       else IO.pure(false)
@@ -435,7 +427,7 @@ private[toolycity] final class PublicVehicleReadView private (
     regionState(regionId).update { prior =>
       if prior.status == status && prior.generation.isEmpty then prior
       else PublicVehicleRegionState(status, prior.revision, None)
-    } *> freshness.update(_ - regionId.value)
+    }
 
   private def regionState(
       regionId: RegionId
@@ -461,21 +453,70 @@ private[toolycity] object PublicVehicleReadView:
       scopeGeneration: Long,
       scopes: Vector[PublicReadScopeEvidence],
       sourcePositions: Vector[LatestVehiclePosition]
-  ): Option[Vector[PublicVehicleReadEntry]] =
+  ): Map[String, PublicVehicleReadEntry] =
     previous
       .filter(generation =>
         generation.scopeGeneration == scopeGeneration &&
           generation.scopes
             .map(scopeKey)
             .sorted == scopes.map(scopeKey).sorted &&
-          generation.sourcePositions == sourcePositions
+          generation.sourcePositions.nonEmpty
       )
-      .map(_.entries)
+      .toVector
+      .flatMap { generation =>
+        val priorPositions = generation.sourcePositions.iterator
+          .map(position => position.vehicleId -> position)
+          .toMap
+        val priorEntries = generation.entries.iterator
+          .map(entry => entry.vehicle.id -> entry)
+          .toMap
+        sourcePositions.flatMap { position =>
+          Option
+            .when(
+              priorPositions.get(position.vehicleId).contains(position)
+            ) {
+              PublicVehicleId
+                .encode(position.vehicleId)
+                .toOption
+                .flatMap(id => priorEntries.get(id).map(id -> _))
+            }
+            .flatten
+        }
+      }
+      .toMap
 
   private[mobility] def validationIsFresh(
       validatedAt: FiniteDuration,
       now: FiniteDuration
   ): Boolean = now - validatedAt <= MaximumValidationAge
+
+  private[mobility] def withoutExpiredEntries(
+      current: PublicVehicleRegionGeneration,
+      now: Instant
+  ): Option[PublicVehicleRegionGeneration] =
+    if current.earliestExpiryAt.exists(now.isBefore) then None
+    else
+      val activeEntries = current.entries.filter(entry =>
+        now.isBefore(entry.receivedAt.plusSeconds(300L))
+      )
+      Option.when(activeEntries.size != current.entries.size) {
+        val activeVehicleIds = activeEntries.iterator.map(_.vehicle.id).toSet
+        val activePositions = current.sourcePositions.filter(position =>
+          PublicVehicleId
+            .encode(position.vehicleId)
+            .toOption
+            .exists(activeVehicleIds.contains)
+        )
+        generation(
+          current.epoch,
+          current.revision + 1L,
+          current.scopeGeneration,
+          current.capturedAt,
+          current.scopes,
+          activeEntries,
+          activePositions
+        )
+      }
 
   private[mobility] def regionChanges(
       regionStates: Map[String, SignallingRef[IO, PublicVehicleRegionState]],
@@ -528,7 +569,8 @@ private[toolycity] object PublicVehicleReadView:
       entries,
       entries.map(entry => entry.vehicle.id -> entry).toMap,
       byCell,
-      sourcePositions
+      sourcePositions,
+      entries.map(_.receivedAt.plusSeconds(300L)).minOption
     )
 
   def resource(
@@ -576,8 +618,10 @@ private[toolycity] object PublicVehicleReadView:
             }
             .map(_.toMap)
         )
-        freshness <- Resource.eval(
-          Ref.of[IO, Map[String, PublicVehicleRegionFreshness]](Map.empty)
+        refreshLocks <- Resource.eval(
+          ProductRegionCatalog.all
+            .traverse(region => Semaphore[IO](1L).map(region.id.value -> _))
+            .map(_.toMap)
         )
         streamSlots <- Resource.eval(
           Semaphore[IO](config.maxActiveStreams.toLong)
@@ -587,7 +631,7 @@ private[toolycity] object PublicVehicleReadView:
         )
         service = new PublicVehicleReadView(
           regionStates,
-          freshness,
+          refreshLocks,
           database,
           catalog,
           config,
@@ -634,6 +678,8 @@ private[toolycity] object PublicVehicleReadView:
         case Right(Some(value))
             if value.status.availability == "unsupported" && value.scopes.isEmpty =>
           IO.pure(unsupported(value.scopeGeneration))
+        case Right(Some(value)) if !value.hasCompleteCoverage =>
+          IO.pure(unavailable)
         case Right(Some(value)) if value.status.availability != "available" =>
           IO.pure(unavailable)
         case Right(Some(value))
@@ -657,8 +703,13 @@ private[toolycity] object PublicVehicleReadView:
                       value.scopes,
                       positions
                     )
-                    reused match
-                      case Some(entries) =>
+                    prepareEntries(
+                      positions,
+                      value.scopes,
+                      regionId,
+                      reused
+                    ) match
+                      case Right(entries) =>
                         PublicVehicleReadResult(
                           PublicVehicleRegionStatus.Available,
                           Some(snapshot.capturedAt),
@@ -666,21 +717,9 @@ private[toolycity] object PublicVehicleReadView:
                           value.scopes,
                           entries,
                           positions,
-                          0
+                          positions.size - reused.size
                         )
-                      case None =>
-                        prepareEntries(positions, value.scopes, regionId) match
-                          case Right(entries) =>
-                            PublicVehicleReadResult(
-                              PublicVehicleRegionStatus.Available,
-                              Some(snapshot.capturedAt),
-                              value.scopeGeneration,
-                              value.scopes,
-                              entries,
-                              positions,
-                              entries.size
-                            )
-                          case Left(_) => unavailable
+                      case Left(_) => unavailable
                   case Left(_) => unavailable
                 }
       }
@@ -688,10 +727,21 @@ private[toolycity] object PublicVehicleReadView:
   private def prepareEntries(
       positions: Vector[LatestVehiclePosition],
       evidence: Vector[PublicReadScopeEvidence],
-      regionId: RegionId
+      regionId: RegionId,
+      reusable: Map[String, PublicVehicleReadEntry]
   ): Either[String, Vector[PublicVehicleReadEntry]] =
     positions
-      .traverse(position => toApiVehicle(position, evidence, regionId))
+      .traverse { position =>
+        PublicVehicleId
+          .encode(position.vehicleId)
+          .left
+          .map(_ => "vehicle identity cannot be represented publicly")
+          .flatMap { publicId =>
+            reusable.get(publicId) match
+              case Some(entry) => Right(entry)
+              case None        => toApiVehicle(position, evidence, regionId)
+          }
+      }
       .flatMap { entries =>
         val ordered = entries.sortBy(_.vehicle.id)
         Either.cond(

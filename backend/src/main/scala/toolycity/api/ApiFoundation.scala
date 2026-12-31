@@ -575,6 +575,10 @@ object ApiFoundation:
       .min((publicPoolBudget - 1).max(1))
     val boundedScheduleConcurrency = config.maxConcurrentScheduleReads
       .min((publicPoolBudget - boundedViewConcurrency).max(0))
+    require(
+      boundedViewConcurrency > 0 && boundedScheduleConcurrency > 0,
+      "database pool is too small to reserve public read capacity for both vehicle views and scheduled data"
+    )
     boundedViewConcurrency -> boundedScheduleConcurrency
 
   private[api] def routes(

@@ -21,10 +21,9 @@ final class ApiFoundationSuite extends CatsEffectSuite:
       ApiFoundation.publicPoolConcurrency(16, ApiGatewayConfig.defaults),
       (2, 4)
     )
-    assertEquals(
-      ApiFoundation.publicPoolConcurrency(2, ApiGatewayConfig.defaults),
-      (1, 0)
-    )
+    intercept[IllegalArgumentException] {
+      ApiFoundation.publicPoolConcurrency(2, ApiGatewayConfig.defaults)
+    }
   }
 
   test("interpreted v1 index returns a typed envelope and safe request ID") {

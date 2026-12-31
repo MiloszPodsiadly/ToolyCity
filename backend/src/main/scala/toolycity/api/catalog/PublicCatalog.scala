@@ -289,7 +289,8 @@ final case class PublicReadScopeEvidence(
     scope: PublicReadScope,
     attribution: Option[String],
     availability: String,
-    exclusiveDatasetCapabilityScope: Boolean = false
+    exclusiveDatasetCapabilityScope: Boolean = false,
+    requiredForCompleteness: Boolean = false
 )
 
 final case class PublicCapabilityScopeSnapshot(
@@ -297,7 +298,12 @@ final case class PublicCapabilityScopeSnapshot(
     scopes: Vector[PublicReadScopeEvidence],
     expectedScopes: Vector[PublicReadScopeEvidence],
     scopeGeneration: Long
-)
+):
+  def hasCompleteCoverage: Boolean =
+    val expectedKeys = expectedScopes.map(_.scope.key).sorted
+    val availableKeys = scopes.map(_.scope.key).sorted
+    expectedKeys.nonEmpty && expectedKeys.size == availableKeys.size &&
+    expectedKeys == availableKeys
 
 object ProductRegionCatalog:
   private val gzmCities =
@@ -451,9 +457,21 @@ object PublicCatalogProjector:
       }
     }.toMap
     val allCandidates = candidatesByRegion.valuesIterator.flatten.toVector
+    def datasetCapabilityKey(
+        datasetId: DatasetId,
+        capability: TransitCapability
+    ): (String, String, String) =
+      (
+        datasetId.providerId.value,
+        datasetId.value,
+        PublicReadScope.capabilityCode(capability)
+      )
     val exclusiveDatasetCapabilityScopes = allCandidates
       .groupBy { case (_, evidence) =>
-        evidence.scope.datasetId -> evidence.scope.capability
+        datasetCapabilityKey(
+          evidence.scope.datasetId,
+          evidence.scope.capability
+        )
       }
       .collect {
         case (key, values) if values.map(_._2.scope.key).distinct.size == 1 =>
@@ -488,18 +506,27 @@ object PublicCatalogProjector:
             entry.attribution,
             scopeAvailability(entry, evidence, policy, runtimeByFeed, now),
             exclusiveDatasetCapabilityScopes.contains(
-              evidence.scope.datasetId -> evidence.scope.capability
-            )
+              datasetCapabilityKey(
+                evidence.scope.datasetId,
+                evidence.scope.capability
+              )
+            ),
+            publicationAuthorized(entry, evidence, policy)
           )
         }
         .distinctBy(_.scope.key)
         .sortBy(_.scope.key)
+      val candidateNetworksByProvider = candidates
+        .groupBy(_._1.metadata.providerId)
+        .view
+        .mapValues(_.map(_._2.scope.networkId).toSet)
+        .toMap
       val providerNetworks = providerEntries.flatMap { entry =>
-        if coverageIncludes(entry.metadata.coverage.regions, Some(region.id))
-            .contains(false)
-        then Vector.empty
-        else
-          entry.networks.map(network =>
+        val evidencedNetworkIds = candidateNetworksByProvider
+          .getOrElse(entry.metadata.providerId, Set.empty)
+        entry.networks
+          .filter(network => evidencedNetworkIds.contains(network.id))
+          .map(network =>
             network.id.value -> network.name.getOrElse(network.id.value)
           )
       }
@@ -511,13 +538,15 @@ object PublicCatalogProjector:
       ) ++ providerEntries.flatMap { entry =>
         entry.citiesByNetwork.toVector.flatMap { (networkId, cities) =>
           if networkNames.contains(networkId.value) then
-            cities.map(city =>
-              (
-                city.id.value,
-                city.name.getOrElse(city.id.value),
-                networkId.value
+            cities
+              .filter(_.regionId == region.id)
+              .map(city =>
+                (
+                  city.id.value,
+                  city.name.getOrElse(city.id.value),
+                  networkId.value
+                )
               )
-            )
           else Vector.empty
         }
       }
@@ -747,7 +776,13 @@ object PublicCatalogProjector:
   ): String =
     if relevant.isEmpty then "unsupported"
     else
+      val required = relevant.filter { case (entry, evidence) =>
+        publicationAuthorized(entry, evidence, policy)
+      }
       val states = relevant.map { (entry, evidence) =>
+        scopeAvailability(entry, evidence, policy, runtimeByFeed, now)
+      }
+      val requiredStates = required.map { (entry, evidence) =>
         scopeAvailability(entry, evidence, policy, runtimeByFeed, now)
       }
       val priority = Vector(
@@ -761,7 +796,11 @@ object PublicCatalogProjector:
         "unknown",
         "unsupported"
       )
-      priority.find(states.contains).getOrElse("unsupported")
+      if required.nonEmpty then
+        if requiredStates.forall(_ == "available") then "available"
+        else if requiredStates.contains("available") then "degraded"
+        else priority.find(requiredStates.contains).getOrElse("unavailable")
+      else priority.find(states.contains).getOrElse("unsupported")
 
   private def scopeAvailability(
       entry: ProviderCatalogEntry,
@@ -960,9 +999,10 @@ final class PublicCatalogService private (
             val capabilityCode = PublicReadScope.capabilityCode(capability)
             val status =
               region.capabilities.find(_.capability == capabilityCode)
-            val expectedScopes = current.readScopesByRegion
+            val candidates = current.readScopesByRegion
               .getOrElse(regionId.value, Vector.empty)
               .filter(_.scope.capability == capability)
+            val expectedScopes = candidates.filter(_.requiredForCompleteness)
             val scopes = expectedScopes.filter(_.availability == "available")
             status
               .map(value =>
@@ -1044,14 +1084,17 @@ object PublicCatalogService:
             finished <- IO.monotonic
             _ <- sampled match
               case Right((snapshot, queryCount)) =>
-                val expected = snapshot.readScopesByRegion.valuesIterator
-                  .map(_.size)
-                  .sum
+                val expected =
+                  snapshot.readScopesByRegion.valuesIterator.flatten
+                    .count(_.requiredForCompleteness)
                 val available =
                   snapshot.readScopesByRegion.valuesIterator.flatten
-                    .count(_.availability == "available")
+                    .count(scope =>
+                      scope.requiredForCompleteness &&
+                        scope.availability == "available"
+                    )
                 val outcome =
-                  if available == expected then "complete"
+                  if expected > 0 && available == expected then "complete"
                   else if available == 0 then "unavailable"
                   else "partial"
                 state.get.flatMap { previous =>

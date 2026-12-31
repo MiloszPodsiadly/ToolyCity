@@ -18,6 +18,7 @@ import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import toolycity.{Cache, Database, IntegrationServices}
+import toolycity.domain.*
 import toolycity.persistence.*
 
 final class RealtimeEventProcessingSuite extends CatsEffectSuite:

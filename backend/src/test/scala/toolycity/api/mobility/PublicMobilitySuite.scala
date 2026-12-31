@@ -3,7 +3,9 @@ package toolycity.api.mobility
 import java.time.Instant
 
 import cats.effect.{Deferred, IO, Ref}
+import cats.effect.std.Semaphore
 import fs2.Stream
+import io.circe.Json
 import io.circe.syntax.*
 import munit.CatsEffectSuite
 import toolycity.api.ApiProblemKind
@@ -16,6 +18,7 @@ final class PublicMobilitySuite extends CatsEffectSuite:
   test("frequency departure windows use interval overlap semantics") {
     val from = Instant.parse("2026-12-30T08:30:00Z")
     val until = Instant.parse("2026-12-30T09:30:00Z")
+    val fractionalFrom = Instant.parse("2026-12-30T08:30:00.500Z")
 
     assert(
       PublicMobilityReader.departureWithinHorizon(
@@ -47,6 +50,77 @@ final class PublicMobilitySuite extends CatsEffectSuite:
         None,
         from,
         until
+      )
+    )
+    assert(
+      PublicMobilityReader.departureWithinHorizon(
+        Instant.parse("2026-12-30T08:30:00Z"),
+        Some(Instant.parse("2026-12-30T08:30:01Z")),
+        fractionalFrom,
+        until
+      )
+    )
+    assert(
+      !PublicMobilityReader.departureWithinHorizon(
+        Instant.parse("2026-12-30T08:30:00Z"),
+        Some(fractionalFrom),
+        fractionalFrom,
+        until
+      )
+    )
+  }
+
+  test(
+    "shared public database slots bound checkout work and release on cancellation"
+  ) {
+    for
+      slots <- Semaphore[IO](1L)
+      entered <- Deferred[IO, Unit]
+      active <- PublicMobilityReader
+        .withDatabaseReadSlot(
+          slots,
+          entered.complete(()) *> IO.never[Either[ApiProblemKind, Unit]]
+        )
+        .start
+      _ <- entered.get
+      rejected <- PublicMobilityReader.withDatabaseReadSlot(
+        slots,
+        IO.pure(Right(()))
+      )
+      _ <- active.cancel
+      recovered <- PublicMobilityReader.withDatabaseReadSlot(
+        slots,
+        IO.pure(Right(()))
+      )
+    yield
+      assertEquals(rejected, Left(ApiProblemKind.RateLimited))
+      assertEquals(recovered, Right(()))
+  }
+
+  test("static pages require one active version for every expected dataset") {
+    val firstProvider = right(ProviderId.from("static-provider-one"))
+    val secondProvider = right(ProviderId.from("static-provider-two"))
+    val firstDataset = right(DatasetId.from(firstProvider, "schedule"))
+    val secondDataset = right(DatasetId.from(secondProvider, "schedule"))
+    val firstVersion = right(ScheduleVersionId.from(firstDataset, "v1"))
+    val secondVersion = right(ScheduleVersionId.from(secondDataset, "v1"))
+
+    assert(
+      PublicMobilityReader.activeVersionsCover(
+        Vector(firstDataset, secondDataset),
+        Vector(firstVersion, secondVersion)
+      )
+    )
+    assert(
+      !PublicMobilityReader.activeVersionsCover(
+        Vector(firstDataset, secondDataset),
+        Vector(firstVersion)
+      )
+    )
+    assert(
+      !PublicMobilityReader.activeVersionsCover(
+        Vector(firstDataset, secondDataset),
+        Vector(firstVersion, firstVersion)
       )
     )
   }
@@ -100,6 +174,183 @@ final class PublicMobilitySuite extends CatsEffectSuite:
     assert(PublicVehicleId.parse("v1." + "a" * 513).isLeft)
     val oversizedVehicle = right(VehicleId.from(ids.head.namespace, "x" * 600))
     assert(PublicVehicleId.encode(oversizedVehicle).isLeft)
+  }
+
+  test("local alert IDs remain distinct across providers") {
+    val firstProvider = right(ProviderId.from("alerts-provider-one"))
+    val secondProvider = right(ProviderId.from("alerts-provider-two"))
+    val firstDataset = right(DatasetId.from(firstProvider, "alerts"))
+    val secondDataset = right(DatasetId.from(secondProvider, "alerts"))
+    val first =
+      right(PublicScopedId.encode(firstProvider, firstDataset, "alert-1"))
+    val second =
+      right(PublicScopedId.encode(secondProvider, secondDataset, "alert-1"))
+
+    assertNotEquals(first, second)
+    assertEquals(
+      PublicScopedId.parse(first).map(_.providerId),
+      Right(firstProvider)
+    )
+    assertEquals(
+      PublicScopedId.parse(second).map(_.providerId),
+      Right(secondProvider)
+    )
+  }
+
+  test("alert selectors preserve regional and dataset scope") {
+    val provider = right(ProviderId.from("selector-provider"))
+    val dataset = right(DatasetId.from(provider, "alerts"))
+    val feed = right(FeedId.from(provider, "service-alerts"))
+    val region = right(RegionId.from("selector-region"))
+    val network = right(NetworkId.from("selector-network"))
+    val otherNetwork = right(NetworkId.from("other-network"))
+    val scope = right(
+      toolycity.api.catalog.PublicReadScope.from(
+        provider,
+        dataset,
+        feed,
+        SourceNamespace.forDataset(dataset),
+        TransitCapability.ServiceAlerts,
+        region,
+        network
+      )
+    )
+    val sourceReference = Json.obj(
+      "namespace" -> Json.obj(
+        "kind" -> Json.fromString("dataset"),
+        "value" -> Json.fromString(dataset.value)
+      ),
+      "value" -> Json.fromString("native-id")
+    )
+    val scopedReferences = Vector("agency", "route", "stop").map(kind =>
+      Json.obj("kind" -> Json.fromString(kind), "id" -> sourceReference)
+    ) :+ Json.obj(
+      "kind" -> Json.fromString("trip"),
+      "reference" -> Json.obj(
+        "namespace" -> sourceReference.hcursor.downField("namespace").focus.get,
+        "tripId" -> Json.obj("value" -> Json.fromString("trip-1"))
+      )
+    )
+    val decoded = scopedReferences.map(target =>
+      PublicMobilityReader.decodeAlertReference(target, scope)
+    )
+    val wrongDataset = Json.obj(
+      "kind" -> Json.fromString("route"),
+      "id" -> Json.obj(
+        "namespace" -> Json.obj(
+          "kind" -> Json.fromString("dataset"),
+          "value" -> Json.fromString("other-dataset")
+        ),
+        "value" -> Json.fromString("route-1")
+      )
+    )
+    val wrongNetwork = Json.obj(
+      "kind" -> Json.fromString("network"),
+      "id" -> Json.fromString(otherNetwork.value)
+    )
+    val matchingNetwork = Json.obj(
+      "kind" -> Json.fromString("network"),
+      "id" -> Json.fromString(network.value)
+    )
+    val matchingNetworkDecoded = PublicMobilityReader.decodeAlertReference(
+      matchingNetwork,
+      scope
+    )
+
+    assert(decoded.forall(_.exists(_._2)))
+    assertEquals(
+      decoded.flatten.flatMap(_._1).map(_.kind),
+      Vector("agency", "route", "stop", "trip")
+    )
+    assert(matchingNetworkDecoded.exists(_._2))
+    assert(
+      PublicMobilityReader.decodeAlertReference(wrongDataset, scope).isEmpty
+    )
+    val wrongNetworkDecoded = PublicMobilityReader.decodeAlertReference(
+      wrongNetwork,
+      scope
+    )
+    assert(wrongNetworkDecoded.exists(!_._2))
+    assert(
+      !PublicMobilityReader.alertSelectorsAreRelevant(
+        Some(Vector(Vector(wrongNetwork))),
+        wrongNetworkDecoded.toVector
+      )
+    )
+    assert(
+      PublicMobilityReader.alertSelectorsAreRelevant(None, Vector.empty)
+    )
+    assert(
+      !PublicMobilityReader.alertSelectorsAreRelevant(
+        Some(Vector.empty),
+        Vector.empty
+      )
+    )
+  }
+
+  test("alert cursors cannot change the authorized regional scopes") {
+    val currentScopes = Vector("provider|dataset|feed|scope-a")
+    assert(
+      PublicMobilityReader.alertCursorScopeMatches(
+        "region-a",
+        currentScopes,
+        "region-a",
+        currentScopes
+      )
+    )
+    assert(
+      !PublicMobilityReader.alertCursorScopeMatches(
+        "region-b",
+        currentScopes,
+        "region-a",
+        currentScopes
+      )
+    )
+    assert(
+      !PublicMobilityReader.alertCursorScopeMatches(
+        "region-a",
+        currentScopes,
+        "region-a",
+        Vector("provider|dataset|feed|scope-b")
+      )
+    )
+  }
+
+  test("public geometry selectors round trip only in their dataset") {
+    val provider = right(ProviderId.from("geometry-provider"))
+    val otherProvider = right(ProviderId.from("other-geometry-provider"))
+    val dataset = right(DatasetId.from(provider, "schedule"))
+    val otherDataset = right(DatasetId.from(otherProvider, "schedule"))
+    val shape = right(PublicScopedId.encode(provider, dataset, "shape-1"))
+    val direction = right(
+      PublicScopedId.encode(provider, dataset, "direction-1")
+    )
+    val foreignShape = right(
+      PublicScopedId.encode(otherProvider, otherDataset, "shape-1")
+    )
+
+    assertEquals(
+      PublicMobilityReader.parsePublicScopedNativeId(shape, provider, dataset),
+      Right("shape-1")
+    )
+    assertEquals(
+      PublicMobilityReader.parsePublicScopedNativeId(
+        direction,
+        provider,
+        dataset
+      ),
+      Right("direction-1")
+    )
+    assert(
+      PublicMobilityReader
+        .parsePublicScopedNativeId(foreignShape, provider, dataset)
+        .isLeft
+    )
+    assert(
+      PublicMobilityReader
+        .parsePublicScopedNativeId("shape-1", provider, dataset)
+        .isLeft
+    )
   }
 
   test("static identifiers are canonical and stable across schedule versions") {

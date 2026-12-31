@@ -56,7 +56,7 @@ class PostgresSuite extends CatsEffectSuite:
             _ <- executeAsAdmin(admin, "CREATE EXTENSION postgis")
             first <- IntegrationServices.migrate(fixture)
             second <- IntegrationServices.migrate(fixture)
-            _ = assertEquals((first, second), (40, 0))
+            _ = assertEquals((first, second), (41, 0))
             after <- database.ready
             _ = assertEquals(after, true)
             _ <- Database
@@ -73,9 +73,8 @@ class PostgresSuite extends CatsEffectSuite:
               .attempt
             _ = assertSqlState(deniedDdl, "42501")
             _ <- database.transaction(checkApplicationRole)
-            _ <- transactionFixture(admin).use(_ =>
-              checkTransactions(database, admin)
-            )
+            _ <- transactionFixture(admin)
+              .use(_ => checkTransactions(database, admin))
             _ <- removeRequiredMigration(admin)
             missingRequiredVersion <- database.ready
             _ = assertEquals(missingRequiredVersion, false)
@@ -101,7 +100,7 @@ class PostgresSuite extends CatsEffectSuite:
         )
         _ = assertEquals(throughV13, 13)
         afterV13 <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(afterV13, 27)
+        _ = assertEquals(afterV13, 28)
         ready <- Database.resource(fixture.database).use(_.ready)
         _ = assert(ready)
       yield ()
@@ -116,7 +115,7 @@ class PostgresSuite extends CatsEffectSuite:
         )
         _ = assertEquals(throughV25, 25)
         afterV25 <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(afterV25, 15)
+        _ = assertEquals(afterV25, 16)
         ready <- Database.resource(fixture.database).use(_.ready)
         budget <- Database
           .resource(fixture.database)
@@ -202,7 +201,7 @@ class PostgresSuite extends CatsEffectSuite:
         )
         _ = assertEquals(ownerLockMigration, 1)
         throughCurrent <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(throughCurrent, 10)
+        _ = assertEquals(throughCurrent, 11)
         _ <- IntegrationServices.restoreStorageMeasurementIdentity(fixture)
         _ <- Database.resource(fixture.database).use { database =>
           for
