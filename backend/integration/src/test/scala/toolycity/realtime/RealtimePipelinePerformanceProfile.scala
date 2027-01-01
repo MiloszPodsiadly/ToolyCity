@@ -7,7 +7,9 @@ import fs2.Stream
 import io.circe.Json
 import io.circe.jawn.parse
 import java.lang.management.ManagementFactory
+import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
+import java.nio.file.StandardOpenOption
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.Properties
@@ -402,6 +404,9 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       gcMillisBefore: Long,
       gcMillisAfter: Long,
       peakHeapBytes: Long,
+      benchmarkJvmCpuMillis: Long,
+      databaseWaitSamples: Vector[String],
+      databaseStatementSummary: String,
       dockerMemoryBytes: Long,
       dockerProcessors: Int,
       dockerContainerLimits: String,
@@ -499,10 +504,14 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       result.finalProjection.invalidVehicleIds.isEmpty &&
       result.projection.latencyNanos.size == accepted &&
       result.mixedLifecycleRetentionCheck.forall(_.passed)
-    IO.println(render(result, passed))
-      .as(
-        if passed then ExitCode.Success else ExitCode.Error
-      )
+    writeRawSamples(result).flatMap { rawPath =>
+      IO.println(
+        s"raw_samples_file=${rawPath.getOrElse("not_configured")}"
+      ) *> IO.println(render(result, passed))
+        .as(
+          if passed then ExitCode.Success else ExitCode.Error
+        )
+    }
 
   private[realtime] def passes(facts: PassFacts): Boolean =
     facts.acceptedOffers == facts.expectedOffers && facts.failedOffers == 0 &&
@@ -634,6 +643,7 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       mixedLifecycleRetention: Boolean
   ): IO[Result] =
     val adminDataSource = postgres.database.target.dataSource(postgres.admin)
+    val processCpuBefore = processCpuTimeNanos
     RealtimeEventConsumer
       .resource(
         bootstrap,
@@ -668,7 +678,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                     startSampler(
                       metrics,
                       lagSamples,
-                      heapPeak
+                      heapPeak,
+                      adminDataSource
                     )
                   )(_._1.cancel)
                   .use { sampler =>
@@ -891,6 +902,16 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                       availableAfter <- hostAvailableBytes
                       gcAfter <- gcCollectionMillis
                       peak <- heapPeak.get
+                      benchmarkJvmCpuMillis <- IO.delay {
+                        val processCpuAfter = processCpuTimeNanos
+                        if processCpuBefore < 0L || processCpuAfter < 0L then
+                          -1L
+                        else (processCpuAfter - processCpuBefore) / 1000000L
+                      }
+                      databaseWaitSamples <-
+                        sampler._1.cancel *> sampler._3.get
+                      databaseStatementSummary <-
+                        readDatabaseStatementSummary(adminDataSource)
                       dockerEnvironment <-
                         dockerEnvironment(
                           Vector(
@@ -930,6 +951,9 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                       gcBefore,
                       gcAfter,
                       peak,
+                      benchmarkJvmCpuMillis,
+                      databaseWaitSamples,
+                      databaseStatementSummary,
                       dockerEnvironment._1,
                       dockerEnvironment._2,
                       dockerEnvironment._3,
@@ -1417,25 +1441,165 @@ object RealtimePipelinePerformanceProfile extends IOApp:
   private def startSampler(
       metrics: RuntimeMetrics,
       lagSamples: Ref[IO, Vector[Long]],
-      heapPeak: Ref[IO, Long]
-  ): IO[(cats.effect.FiberIO[Unit], Ref[IO, Vector[Long]])] =
-    Stream
-      .awakeEvery[IO](1.second)
-      .evalMap { _ =>
-        metrics.renderedMetrics.flatMap { rendered =>
-          val lag =
-            metricValue(rendered, "toolycity_kafka_consumer_lag_records")
-          lagSamples.update { previous =>
-            if previous.size < 360 then previous :+ lag else previous
+      heapPeak: Ref[IO, Long],
+      dataSource: javax.sql.DataSource
+  ): IO[
+    (
+      cats.effect.FiberIO[Unit],
+      Ref[IO, Vector[Long]],
+      Ref[IO, Vector[String]]
+    )
+  ] =
+    for
+      databaseWaitSamples <- Ref.of[IO, Vector[String]](Vector.empty)
+      started <- IO.monotonic
+      fiber <-
+        Stream
+          .awakeEvery[IO](1.second)
+          .evalMap { _ =>
+            for
+              rendered <- metrics.renderedMetrics
+              lag = metricValue(
+                rendered,
+                "toolycity_kafka_consumer_lag_records"
+              )
+              _ <- lagSamples.update { previous =>
+                if previous.size < 360 then previous :+ lag else previous
+              }
+              used <- IO(heapUsedBytes)
+              _ <- heapPeak.update(math.max(_, used))
+              elapsed <- IO.monotonic.map(now => now - started)
+              waitSample <- databaseWaitSnapshot(
+                dataSource,
+                elapsed.toNanos
+              ).attempt
+              _ <- databaseWaitSamples.update { previous =>
+                val value = waitSample.fold(
+                  error =>
+                    s"database_wait_sample_error elapsed_ms=${elapsed.toMillis} error=${error.getClass.getSimpleName}",
+                  identity
+                )
+                if previous.size < 360 then previous :+ value else previous
+              }
+            yield ()
           }
-        } *> IO(heapUsedBytes).flatMap { used =>
-          heapPeak.update(math.max(_, used))
+          .compile
+          .drain
+          .start
+    yield (fiber, lagSamples, databaseWaitSamples)
+
+  private def databaseWaitSnapshot(
+      dataSource: javax.sql.DataSource,
+      elapsedNanos: Long
+  ): IO[String] = IO.blocking {
+    val query =
+      """WITH activity AS (
+        |  SELECT pid, COALESCE(application_name, '') AS application_name,
+        |         state, wait_event_type, wait_event,
+        |         left(replace(replace(COALESCE(query, ''), chr(10), ' '), chr(13), ' '), 180) AS query_text,
+        |         pg_blocking_pids(pid) AS blockers
+        |  FROM pg_stat_activity
+        |  WHERE datname = current_database() AND pid <> pg_backend_pid()
+        |), blocked_activity AS (
+        |  SELECT waiter.pid, waiter.application_name, waiter.wait_event_type,
+        |         waiter.wait_event, waiter.query_text,
+        |         COALESCE(
+        |           (
+        |             SELECT string_agg(
+        |               blocker.pid::text || ':' || blocker.query_text,
+        |               ',' ORDER BY blocker.pid
+        |             )
+        |             FROM activity blocker
+        |             WHERE blocker.pid = ANY(waiter.blockers)
+        |           ),
+        |           'none'
+        |         ) AS blocker_queries
+        |  FROM activity waiter
+        |  WHERE cardinality(waiter.blockers) > 0
+        |), activity_summary AS (
+        |  SELECT count(*) FILTER (WHERE state = 'active') AS active,
+        |         count(*) FILTER (WHERE wait_event_type = 'Lock') AS lock_waiters,
+        |         count(*) FILTER (WHERE wait_event_type = 'IO') AS io_waiters,
+        |         COALESCE(string_agg(DISTINCT wait_event_type || ':' || wait_event, ','), 'none') AS wait_events
+        |  FROM activity
+        |), blocked_summary AS (
+        |  SELECT COALESCE(
+        |           string_agg(
+        |             pid::text || ':' || application_name || ':' ||
+        |             COALESCE(wait_event_type, 'none') || ':' ||
+        |             COALESCE(wait_event, 'none') || ':query=' || query_text ||
+        |             ':blockers=' || blocker_queries, ';' ORDER BY pid
+        |           ),
+        |           'none'
+        |         ) AS blocked
+        |  FROM blocked_activity
+        |), lock_summary AS (
+        |  SELECT count(*) AS pending_locks,
+        |         COALESCE(string_agg(DISTINCT locktype || ':' || mode, ','), 'none') AS lock_modes
+        |  FROM pg_locks WHERE NOT granted
+        |)
+        |SELECT active, lock_waiters, io_waiters, wait_events, blocked,
+        |       pending_locks, lock_modes
+        |FROM activity_summary CROSS JOIN blocked_summary CROSS JOIN lock_summary""".stripMargin
+    Using.resource(dataSource.getConnection) { connection =>
+      Using.resource(connection.createStatement()) { statement =>
+        Using.resource(statement.executeQuery(query)) { result =>
+          if !result.next() then
+            s"database_wait_sample elapsed_ms=${elapsedNanos / 1000000L} missing_row=true"
+          else
+            def value(name: String): String =
+              Option(result.getString(name)).getOrElse("none")
+            s"database_wait_sample elapsed_ms=${elapsedNanos / 1000000L} active=${result.getLong("active")} lock_waiters=${result.getLong("lock_waiters")} io_waiters=${result.getLong("io_waiters")} pending_locks=${result.getLong("pending_locks")} wait_events=${value("wait_events")} lock_modes=${value("lock_modes")} blocked=${value("blocked")}"
         }
       }
-      .compile
-      .drain
-      .start
-      .map(_ -> lagSamples)
+    }
+  }
+
+  private def readDatabaseStatementSummary(
+      dataSource: javax.sql.DataSource
+  ): IO[String] =
+    IO.blocking {
+      Using.resource(dataSource.getConnection) { connection =>
+        val available = Using.resource(connection.createStatement()) { statement =>
+          Using.resource(
+            statement.executeQuery(
+              "SELECT to_regclass('pg_stat_statements') IS NOT NULL"
+            )
+          ) { result => result.next() && result.getBoolean(1) }
+        }
+        if !available then "pg_stat_statements=unavailable"
+        else
+          val query =
+            """SELECT queryid, calls, round(total_exec_time::numeric, 3),
+              |       round(mean_exec_time::numeric, 3), rows,
+              |       left(regexp_replace(query, E'\\s+', ' ', 'g'), 180)
+              |FROM pg_stat_statements
+              |WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+              |ORDER BY total_exec_time DESC
+              |LIMIT 8""".stripMargin
+          Using.resource(connection.createStatement()) { statement =>
+            Using.resource(statement.executeQuery(query)) { result =>
+              val rows = Vector.newBuilder[String]
+              while result.next() do
+                val queryText =
+                  Option(result.getString(6)).getOrElse("").replace('\n', ' ')
+                rows +=
+                  s"pg_stat_statement queryid=${result.getLong(1)} calls=${result.getLong(2)} total_ms=${result.getBigDecimal(3)} mean_ms=${result.getBigDecimal(4)} rows=${result.getLong(5)} query=$queryText"
+              val values = rows.result()
+              (Vector(s"pg_stat_statements=available top_queries=${values.size}") ++ values)
+                .mkString("\n")
+            }
+          }
+      }
+    }.handleError(error =>
+      s"pg_stat_statements=error type=${error.getClass.getSimpleName}"
+    )
+
+  private def processCpuTimeNanos: Long =
+    ManagementFactory.getOperatingSystemMXBean match
+      case bean: com.sun.management.OperatingSystemMXBean =>
+        scala.util.Try(bean.getProcessCpuTime).getOrElse(-1L)
+      case _ => -1L
 
   private def awaitMetricCount(
       metrics: RuntimeMetrics,
@@ -2442,6 +2606,57 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       s"redis_used_memory_bytes=${result.redisUsedMemoryBytes} redis_keys=${result.redisKeys} host_available_bytes_before=${result.availableBytesBefore} after=${result.availableBytesAfter}",
       s"bounded_settings max_message_bytes=${RealtimeEventV1.MaxSerializedMessageBytes} producer_buffer_bytes=4194304 producer_batch_bytes=16384 producer_linger_ms=5 publisher_max_in_flight=$PublisherWorkers consumer_partitions=$targetPartitions consumer_max_commit_batch=128 consumer_offset_commit_interval_ms=500 consumer_max_poll_records=32 consumer_prefetch_batches=2 consumer_fetch_max_bytes=6291456 consumer_max_partition_fetch_bytes=2097152 database_max_pool_size=$DatabasePoolSize",
       "metrics:",
+      s"benchmark_jvm_cpu_ms=${result.benchmarkJvmCpuMillis}",
+      s"database_wait_samples_count=${result.databaseWaitSamples.size}",
+      result.databaseWaitSamples.mkString("\n"),
+      result.databaseStatementSummary,
       metricLines,
       "scale_profile=available_only_when_explicitly_selected_and_space_check_passes"
     ).mkString("\n")
+
+  private def writeRawSamples(result: Result): IO[Option[String]] =
+    Option(System.getenv("TOOLYCITY_PROFILE_RAW_OUTPUT"))
+      .filter(_.nonEmpty)
+      .traverse { rawPath =>
+        val queueWait = result.measured.flatMap { attempt =>
+          attempt.admittedAt.zip(attempt.startedAt).map {
+            case (admittedAt, startedAt) =>
+              (startedAt - admittedAt).toNanos
+          }
+        }
+        val schedulerJitter = result.measured.map(attempt =>
+          (attempt.checkedAt - attempt.scheduledAt).toNanos
+        )
+        val producerAcknowledgements = result.measured
+          .filter(_.eventId.nonEmpty)
+          .flatMap(_.acknowledgeNanos)
+        val metrics = Vector(
+          "admission_to_first_qualified_readable_state" -> result.projection.latencyNanos,
+          "publisher_start_to_first_qualified_readable_state" -> result.projection.publisherStartLatencyNanos,
+          "scheduled_to_first_qualified_readable_state" -> result.projection.scheduledLatencyNanos,
+          "broker_ack_to_first_qualified_readable_state" -> result.projection.ackToReadableNanos,
+          "producer_ack_latency" -> producerAcknowledgements,
+          "offer_scheduler_jitter" -> schedulerJitter,
+          "offer_queue_wait" -> queueWait,
+          "redis_observer_poll_duration" -> result.projection.observerPollNanos,
+          "redis_observer_actual_start_interval" -> result.projection.observerIntervalNanos,
+          "synthetic_source_age_at_projection" -> result.projection.sourceAgeNanos
+        )
+        val rows = metrics.flatMap { case (metric, values) =>
+          values.zipWithIndex.map { case (value, index) =>
+            s"$metric,$index,$value"
+          }
+        }
+        val content =
+          (Vector("metric,sample_index,value_ns") ++ rows).mkString("\n") + "\n"
+        IO.blocking {
+          val path = Paths.get(rawPath)
+          Files.write(
+            path,
+            content.getBytes(StandardCharsets.UTF_8),
+            StandardOpenOption.CREATE_NEW,
+            StandardOpenOption.WRITE
+          )
+          path.toString
+        }
+      }

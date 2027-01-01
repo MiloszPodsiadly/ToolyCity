@@ -274,7 +274,15 @@ final class JdbcTransactionRunner private (
                 IO.delay(recordPoolSnapshot())
               )
           )
-          .use(connection => IO.blocking(runTransaction(connection, work)))
+          .use(connection =>
+            IO.blocking(
+              runTransactionWithRetry(
+                connection,
+                work,
+                JdbcTransactionRunner.TransactionConflictRetries
+              )
+            )
+          )
       }
       operation.guaranteeCase { outcome =>
         IO.monotonic.flatMap { finished =>
@@ -294,6 +302,18 @@ final class JdbcTransactionRunner private (
         }
       }
     }
+
+  private def runTransactionWithRetry[A](
+      connection: Connection,
+      work: Connection => A,
+      retriesRemaining: Int
+  ): A =
+    try runTransaction(connection, work)
+    catch
+      case error: PersistenceError
+          if error.kind == PersistenceFailureKind.TransactionConflict &&
+            retriesRemaining > 0 =>
+        runTransactionWithRetry(connection, work, retriesRemaining - 1)
 
   /** Runs bounded, read-only evidence work without changing write transactions.
     */
@@ -578,6 +598,7 @@ private final case class ReadConnectionState(
 object JdbcTransactionRunner:
   private val AdvisoryLockConnections = 2
   private val AdvisoryLockWait = 5.seconds
+  private[persistence] val TransactionConflictRetries = 2
   private val activeReadDeadline = new ThreadLocal[java.lang.Long]
   private val activeReadContext = new ThreadLocal[ReadOperationContext]
 

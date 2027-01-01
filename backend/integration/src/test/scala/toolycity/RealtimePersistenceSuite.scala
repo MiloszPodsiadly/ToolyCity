@@ -3986,45 +3986,51 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
 
       def awaitAdvisoryLockWait(
           database: toolycity.DatabaseConfig,
+          expectedWaiters: Int,
           remaining: Int
-      ): IO[Unit] =
+      ): IO[(Int, Int)] =
         IO.blocking {
           val dataSource = database.target.dataSource(database.credentials)
           Using.resource(dataSource.getConnection()) { connection =>
             Using.resource(
               connection.prepareStatement(
-                """SELECT EXISTS (
-                  |  SELECT 1 FROM pg_stat_activity
-                  |  WHERE usename = current_user
-                  |    AND wait_event_type = 'Lock'
-                  |    AND query LIKE '%ensure_realtime_vehicle_observation_partition%'
-                  |)""".stripMargin
+                """SELECT
+                  |  count(*) FILTER (WHERE locks.mode = 'ShareLock' AND NOT locks.granted)::integer,
+                  |  count(*) FILTER (WHERE locks.mode = 'ExclusiveLock' AND NOT locks.granted)::integer
+                  |FROM pg_catalog.pg_locks AS locks
+                  |JOIN pg_catalog.pg_stat_activity AS activity ON activity.pid = locks.pid
+                  |WHERE locks.locktype = 'advisory'
+                  |  AND activity.usename = current_user
+                  |  AND activity.query LIKE '%ensure_realtime_vehicle_observation_partition%'""".stripMargin
               )
             ) { statement =>
               Using.resource(statement.executeQuery()) { result =>
                 assert(result.next())
-                result.getBoolean(1)
+                (result.getInt(1), result.getInt(2))
               }
             }
           }
-        }.flatMap { waiting =>
-          if waiting then IO.unit
+        }.flatMap { case (sharedWaiters, exclusiveWaiters) =>
+          if sharedWaiters + exclusiveWaiters >= expectedWaiters then
+            IO.pure((sharedWaiters, exclusiveWaiters))
           else if remaining <= 0 then
             IO.raiseError(
               new AssertionError(
-                "second writer did not wait for the missing partition lock"
+                s"expected $expectedWaiters partition lock waiters; found " +
+                  s"$sharedWaiters shared and $exclusiveWaiters exclusive"
               )
             )
           else
             IO.sleep(10.millis) *> awaitAdvisoryLockWait(
               database,
+              expectedWaiters,
               remaining - 1
             )
         }
 
       for
         _ <- IntegrationServices.migrate(fixture)
-        _ <- Database.resource(fixture.database.copy(maxPoolSize = 4)).use {
+        _ <- Database.resource(fixture.database.copy(maxPoolSize = 8)).use {
           db =>
             val holdingConnection = Resource.make(
               IO.blocking {
@@ -4032,6 +4038,7 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                   .dataSource(fixture.database.credentials)
                   .getConnection()
                 connection.setAutoCommit(false)
+                assert(ensurePartition(connection))
                 assert(ensurePartition(connection))
                 connection
               }
@@ -4044,14 +4051,83 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
             )
 
             holdingConnection.use { connection =>
-              db.transaction(ensurePartition).start.flatMap { secondWriter =>
-                awaitAdvisoryLockWait(fixture.database, remaining = 300) *>
+              val writerCount = 6
+              Vector.fill(writerCount)(()).traverse(_ =>
+                db.transaction(ensurePartition).start
+              ).flatMap { writers =>
+                awaitAdvisoryLockWait(
+                  fixture.database,
+                  expectedWaiters = writerCount,
+                  remaining = 300
+                ).flatMap { case (sharedWaiters, exclusiveWaiters) =>
+                  assertEquals(sharedWaiters, writerCount)
+                  assertEquals(exclusiveWaiters, 0)
                   IO.blocking(connection.commit()) *>
-                  secondWriter.joinWithNever.timeout(5.seconds).flatMap {
-                    admitted => IO(assert(admitted))
-                  }
+                    writers.traverse(_.joinWithNever.timeout(5.seconds)).flatMap {
+                      admitted => IO(assert(admitted.forall(identity)))
+                    }
+                }
               }
             }
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "realtime partition admission rejects occupied names and incorrect UTC bounds"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val occupiedDay = LocalDate.now(ZoneOffset.UTC).plusDays(20)
+      val invalidBoundsDay = occupiedDay.plusDays(1)
+      def partitionName(day: LocalDate): String =
+        s"realtime_vehicle_observations_${day.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)}"
+      def instant(day: LocalDate, hour: Int): Instant =
+        day.atTime(hour, 0).toInstant(ZoneOffset.UTC)
+      def ensurePartition(connection: Connection, receivedAt: Instant): Boolean =
+        Using.resource(
+          connection.prepareStatement(
+            "SELECT toolycity.ensure_realtime_vehicle_observation_partition(?)"
+          )
+        ) { statement =>
+          statement.setObject(1, receivedAt.atOffset(ZoneOffset.UTC))
+          Using.resource(statement.executeQuery()) { result =>
+            assert(result.next())
+            result.getBoolean(1)
+          }
+        }
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- IO.blocking {
+          val dataSource = fixture.database.target.dataSource(fixture.migrator)
+          Using.resource(dataSource.getConnection()) { connection =>
+            Using.resource(connection.createStatement()) { statement =>
+              statement.execute(
+                s"CREATE TABLE toolycity.\"${partitionName(occupiedDay)}\" (id bigint)"
+              )
+              statement.execute(
+                s"""CREATE TABLE toolycity."${partitionName(invalidBoundsDay)}"
+                  |PARTITION OF toolycity.realtime_vehicle_observations
+                  |FOR VALUES FROM ('${instant(invalidBoundsDay, 1)}')
+                  |TO ('${instant(invalidBoundsDay.plusDays(1), 1)}')""".stripMargin
+              )
+            }
+          }
+        }
+        _ <- Database.resource(fixture.database).use { db =>
+          Vector(occupiedDay, invalidBoundsDay).traverse_ { day =>
+            db.transaction(connection =>
+              ensurePartition(connection, instant(day, 12))
+            ).attempt.map {
+              case Left(error: PersistenceError) =>
+                assertEquals(error.kind, PersistenceFailureKind.DatabaseFailure)
+              case Left(error) =>
+                fail(s"unexpected partition validation error: ${error.getClass.getName}")
+              case Right(admitted) =>
+                fail(s"invalid partition was admitted: $admitted")
+            }
+          }
         }
       yield ()
     }

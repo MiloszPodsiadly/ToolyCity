@@ -2,7 +2,14 @@ package toolycity.persistence
 
 import cats.effect.IO
 import cats.syntax.all.*
-import java.sql.{Connection, PreparedStatement, ResultSet, Timestamp, Types}
+import java.sql.{
+  Connection,
+  PreparedStatement,
+  ResultSet,
+  SQLException,
+  Timestamp,
+  Types
+}
 import java.time.{Instant, LocalDate, LocalDateTime, ZoneOffset}
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -1289,7 +1296,7 @@ final class RealtimeRepository private (
       updateMode: SnapshotUpdateMode,
       records: Vector[AdmittedFeedRecord[VehicleObservation]],
       authorizedScopeId: Option[Long] = None
-  ): RealtimeWriteResult =
+  ): (RealtimeWriteResult, Vector[(String, String, String, Long)]) =
     val scopeId = authorizedScopeId.getOrElse {
       val requirements =
         requiredIdentityRoles(records).toVector.sortBy { requirement =>
@@ -1316,6 +1323,11 @@ final class RealtimeRepository private (
     var orderingUnavailable = 0
     var anonymous = 0
     var newVehicleIdentities = 0
+    val newIdentityScopeCounts =
+      scala.collection.mutable.LinkedHashMap.empty[
+        (String, String, String),
+        Long
+      ]
     val changedVehicles =
       scala.collection.mutable.LinkedHashSet.empty[VehicleId]
 
@@ -1336,6 +1348,12 @@ final class RealtimeRepository private (
         case Some(vehicleId) =>
           if putVehicleIdentity(connection, vehicleId, metadata.receivedAt) then
             newVehicleIdentities += 1
+            val (kind, value) = namespace(vehicleId.namespace)
+            val scope = (vehicleId.namespace.providerId.value, kind, value)
+            newIdentityScopeCounts.update(
+              scope,
+              Math.addExact(newIdentityScopeCounts.getOrElse(scope, 0L), 1L)
+            )
         case None => anonymous += 1
 
       val tripInstanceId = observation.tripReference.flatMap { reference =>
@@ -1408,15 +1426,21 @@ final class RealtimeRepository private (
       persistProjectionIntent(connection, vehicle)
     )
 
-    RealtimeWriteResult(
-      records.size,
-      positionsApplied,
-      statusesApplied,
-      staleWrites,
-      orderingUnavailable,
-      anonymous,
-      changedVehicles.toVector,
-      newVehicleIdentities
+    (
+      RealtimeWriteResult(
+        records.size,
+        positionsApplied,
+        statusesApplied,
+        staleWrites,
+        orderingUnavailable,
+        anonymous,
+        changedVehicles.toVector,
+        newVehicleIdentities
+      ),
+      newIdentityScopeCounts.toVector.map {
+        case ((providerId, kind, value), count) =>
+          (providerId, kind, value, count)
+      }
     )
 
   def processVehicleEvent(
@@ -1635,15 +1659,16 @@ final class RealtimeRepository private (
       measuredDatabaseStage("realtime_logical_identity_insert") {
         insertLogicalMeasurement(connection, snapshot, identity)
       }
-      val write = measuredDatabaseStage("realtime_vehicle_snapshot_write") {
-        writeAdmittedSnapshot(
-          connection,
-          snapshot,
-          updateMode,
-          records,
-          Some(scopeId)
-        )
-      }
+      val (write, identityCapacityIncrements) =
+        measuredDatabaseStage("realtime_vehicle_snapshot_write") {
+          writeAdmittedSnapshot(
+            connection,
+            snapshot,
+            updateMode,
+            records,
+            Some(scopeId)
+          )
+        }
       if write.newVehicleIdentities > 0 then
         StorageReservationGate.consume(
           connection,
@@ -1670,6 +1695,13 @@ final class RealtimeRepository private (
           write.olderOrConflictingLatestWrites > 0
         then "stale"
         else "applied"
+      if identityCapacityIncrements.nonEmpty then
+        measuredDatabaseStage("realtime_vehicle_identity_capacity") {
+          reserveVehicleIdentityCapacity(
+            connection,
+            identityCapacityIncrements
+          )
+        }
       measuredDatabaseStage("realtime_receipt_insert") {
         insertEventReceipt(
           connection,
@@ -6094,45 +6126,61 @@ final class RealtimeRepository private (
     val (kind, value) = namespace(snapshot.scope.identityNamespace)
     val mode = snapshot.scope.mode.map(modeCode)
     val capacityLane = RealtimeReceiptLimits.lane(snapshot.scope.capability)
-    addReceiptCapacity(
+    val laneColumn = RealtimeReceiptLimits.laneColumn(capacityLane)
+    val laneLimit = RealtimeReceiptLimits.laneLimit(capacityLane)
+    val changed = executeUpdate(
       connection,
-      identity.capacityShard,
-      capacityRows,
-      capacityBytes,
-      capacityLane
-    )
-    execute(
-      connection,
-      """INSERT INTO toolycity.realtime_event_receipt
+      s"""WITH capacity AS (
+        |  UPDATE toolycity.realtime_receipt_budget
+        |  SET retained_rows = retained_rows + ?,
+        |      retained_bytes = retained_bytes + ?,
+        |      $laneColumn = $laneColumn + ?
+        |  WHERE shard_id = ? AND retained_rows <= ? - ?
+        |    AND retained_bytes <= ? - ? AND $laneColumn <= ? - ?
+        |  RETURNING shard_id
+        |)
+        |INSERT INTO toolycity.realtime_event_receipt
         |  (provider_id, dataset_id, feed_id, namespace_kind, namespace_value,
         |   scope_region_id, scope_network_id, scope_mode, scope_mode_source_code,
         |   admission_purpose, capability, family, event_id,
         |   logical_measurement_id, canonical_fingerprint, topic, partition_id,
         |   offset_value, broker_timestamp, outcome, expires_at, capacity_shard)
-        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'production', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
+        |SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'production', ?, ?, ?, ?, ?, ?, ?, ?,
+        |       ?, ?, ?, capacity.shard_id
+        |FROM capacity""".stripMargin
     ) { statement =>
-      statement.setString(1, snapshot.scope.datasetId.providerId.value)
-      statement.setString(2, snapshot.scope.datasetId.value)
-      statement.setString(3, snapshot.scope.feedId.value)
-      statement.setString(4, kind)
-      statement.setString(5, value)
-      statement.setString(6, snapshot.scope.region.map(_.value).orNull)
-      statement.setString(7, snapshot.scope.network.map(_.value).orNull)
-      statement.setString(8, mode.map(_._1).orNull)
-      statement.setString(9, mode.flatMap(_._2).orNull)
-      statement.setString(10, capabilityCode(snapshot.scope.capability))
-      statement.setString(11, eventFamilyCode(snapshot.scope.capability))
-      statement.setString(12, identity.eventId)
-      statement.setString(13, identity.logicalMeasurementId)
-      statement.setString(14, identity.canonicalFingerprint)
-      statement.setString(15, identity.topic)
-      statement.setInt(16, identity.partition)
-      statement.setLong(17, identity.offset)
-      statement.setTimestamp(18, Timestamp.from(identity.appendedAt))
-      statement.setString(19, outcome)
-      statement.setTimestamp(20, Timestamp.from(expiresAt))
-      statement.setInt(21, identity.capacityShard)
+      statement.setInt(1, capacityRows)
+      statement.setLong(2, capacityBytes)
+      statement.setInt(3, capacityRows)
+      statement.setInt(4, identity.capacityShard)
+      statement.setInt(5, RealtimeReceiptLimits.RowsPerShard)
+      statement.setInt(6, capacityRows)
+      statement.setLong(7, RealtimeReceiptLimits.BytesPerShard)
+      statement.setLong(8, capacityBytes)
+      statement.setInt(9, laneLimit)
+      statement.setInt(10, capacityRows)
+      statement.setString(11, snapshot.scope.datasetId.providerId.value)
+      statement.setString(12, snapshot.scope.datasetId.value)
+      statement.setString(13, snapshot.scope.feedId.value)
+      statement.setString(14, kind)
+      statement.setString(15, value)
+      statement.setString(16, snapshot.scope.region.map(_.value).orNull)
+      statement.setString(17, snapshot.scope.network.map(_.value).orNull)
+      statement.setString(18, mode.map(_._1).orNull)
+      statement.setString(19, mode.flatMap(_._2).orNull)
+      statement.setString(20, capabilityCode(snapshot.scope.capability))
+      statement.setString(21, eventFamilyCode(snapshot.scope.capability))
+      statement.setString(22, identity.eventId)
+      statement.setString(23, identity.logicalMeasurementId)
+      statement.setString(24, identity.canonicalFingerprint)
+      statement.setString(25, identity.topic)
+      statement.setInt(26, identity.partition)
+      statement.setLong(27, identity.offset)
+      statement.setTimestamp(28, Timestamp.from(identity.appendedAt))
+      statement.setString(29, outcome)
+      statement.setTimestamp(30, Timestamp.from(expiresAt))
     }
+    if changed != 1 then throw new RealtimeReceiptCapacityExceeded
 
   private def processingOutcome(value: String): RealtimeProcessingOutcome =
     value match
@@ -7049,8 +7097,7 @@ final class RealtimeRepository private (
       statement.setObject(8, receivedAt.atOffset(ZoneOffset.UTC))
     }(_.getInt(1)).nonEmpty
 
-    if inserted then reserveVehicleIdentityCapacity(connection, id, kind, value)
-    else
+    if !inserted then
       execute(
         connection,
         """UPDATE toolycity.realtime_vehicle_identity
@@ -7070,85 +7117,142 @@ final class RealtimeRepository private (
 
   private def reserveVehicleIdentityCapacity(
       connection: Connection,
-      id: VehicleId,
-      namespaceKind: String,
-      namespaceValue: String
+      increments: Vector[(String, String, String, Long)]
   ): Unit =
-    execute(
-      connection,
-      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
-        |  (capacity_scope, provider_id, retained_identities)
-        |VALUES ('provider', ?, 0)
-        |ON CONFLICT ON CONSTRAINT realtime_vehicle_identity_capacity_scope_unique
-        |DO NOTHING""".stripMargin
-    )(_.setString(1, id.namespace.providerId.value))
-    execute(
-      connection,
-      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
-        |  (capacity_scope, provider_id, namespace_kind, namespace_value,
-        |   retained_identities)
-        |VALUES ('namespace', ?, ?, ?, 0)
-        |ON CONFLICT ON CONSTRAINT realtime_vehicle_identity_capacity_scope_unique
-        |DO NOTHING""".stripMargin
-    ) { statement =>
-      statement.setString(1, id.namespace.providerId.value)
-      statement.setString(2, namespaceKind)
-      statement.setString(3, namespaceValue)
+    if increments.isEmpty then return
+    val providerIncrements = increments.groupMapReduce(_._1)(_._4) {
+      (left, right) => Math.addExact(left, right)
     }
-    val capacityScopes = Vector(
-      (
-        "global",
-        Option.empty[String],
-        Option.empty[String],
-        Option.empty[String]
-      ),
-      ("provider", Some(id.namespace.providerId.value), None, None),
-      (
-        "namespace",
-        Some(id.namespace.providerId.value),
-        Some(namespaceKind),
-        Some(namespaceValue)
+    val globalIncrement =
+      providerIncrements.values.foldLeft(0L)(Math.addExact)
+    val capacityScopes: Vector[
+      (String, Option[String], Option[String], Option[String], Long)
+    ] =
+      Vector(
+        (
+          "global",
+          None,
+          None,
+          None,
+          globalIncrement
+        )
+      ) ++ providerIncrements.toVector.sortBy(_._1).map {
+        case (providerId, count) =>
+          ("provider", Some(providerId), None, None, count)
+      } ++ increments.sortBy(entry => (entry._1, entry._2, entry._3)).map {
+        case (providerId, namespaceKind, namespaceValue, count) =>
+          (
+            "namespace",
+            Some(providerId),
+            Some(namespaceKind),
+            Some(namespaceValue),
+            count
+          )
+      }
+    val missingScopeRows = capacityScopes.filterNot(_._1 == "global")
+    val insertValues =
+      missingScopeRows
+        .map(_ => "(?::text, ?::text, ?::text, ?::text)")
+        .mkString(", ")
+    execute(
+      connection,
+      s"""WITH requested_scope(
+         |  capacity_scope, provider_id, namespace_kind, namespace_value
+         |) AS MATERIALIZED (
+         |  VALUES $insertValues
+         |)
+         |INSERT INTO toolycity.realtime_vehicle_identity_capacity
+         |  (capacity_scope, provider_id, namespace_kind, namespace_value,
+         |   retained_identities)
+         |SELECT requested.capacity_scope, requested.provider_id,
+         |       requested.namespace_kind, requested.namespace_value, 0
+         |FROM requested_scope AS requested
+         |WHERE NOT EXISTS (
+         |  SELECT 1
+         |  FROM toolycity.realtime_vehicle_identity_capacity AS capacity
+         |  WHERE capacity.capacity_scope = requested.capacity_scope
+         |    AND capacity.provider_id IS NOT DISTINCT FROM requested.provider_id
+         |    AND capacity.namespace_kind IS NOT DISTINCT FROM requested.namespace_kind
+         |    AND capacity.namespace_value IS NOT DISTINCT FROM requested.namespace_value
+         |)
+         |ON CONFLICT ON CONSTRAINT realtime_vehicle_identity_capacity_scope_unique
+         |DO NOTHING""".stripMargin
+    ) { statement =>
+      missingScopeRows.zipWithIndex.foreach {
+        case ((scope, providerId, kind, value, _), index) =>
+          val first = index * 4 + 1
+          statement.setString(first, scope)
+          setOptionalString(statement, first + 1, providerId)
+          setOptionalString(statement, first + 2, kind)
+          setOptionalString(statement, first + 3, value)
+      }
+    }
+
+    val requestedValues = capacityScopes
+      .map(_ => "(?::text, ?::text, ?::text, ?::text, ?::bigint)")
+      .mkString(", ")
+    val lockAndUpdateSql =
+      s"""WITH requested(capacity_scope, provider_id, namespace_kind,
+         |                 namespace_value, increment) AS MATERIALIZED (
+         |  VALUES $requestedValues
+         |), locked AS MATERIALIZED (
+         |  SELECT capacity.capacity_scope, capacity.provider_id,
+         |         capacity.namespace_kind, capacity.namespace_value
+         |  FROM toolycity.realtime_vehicle_identity_capacity AS capacity
+         |  JOIN requested
+         |    ON capacity.capacity_scope = requested.capacity_scope
+         |   AND capacity.provider_id IS NOT DISTINCT FROM requested.provider_id
+         |   AND capacity.namespace_kind IS NOT DISTINCT FROM requested.namespace_kind
+         |   AND capacity.namespace_value IS NOT DISTINCT FROM requested.namespace_value
+         |  ORDER BY CASE capacity.capacity_scope
+         |      WHEN 'global' THEN 0 WHEN 'provider' THEN 1 ELSE 2 END,
+         |    capacity.provider_id, capacity.namespace_kind, capacity.namespace_value
+         |  FOR UPDATE OF capacity
+         |), updated AS (
+         |  UPDATE toolycity.realtime_vehicle_identity_capacity AS capacity
+         |  SET retained_identities = capacity.retained_identities + requested.increment
+         |  FROM requested
+         |  JOIN locked
+         |    ON locked.capacity_scope = requested.capacity_scope
+         |   AND locked.provider_id IS NOT DISTINCT FROM requested.provider_id
+         |   AND locked.namespace_kind IS NOT DISTINCT FROM requested.namespace_kind
+         |   AND locked.namespace_value IS NOT DISTINCT FROM requested.namespace_value
+         |  WHERE capacity.capacity_scope = requested.capacity_scope
+         |    AND capacity.provider_id IS NOT DISTINCT FROM requested.provider_id
+         |    AND capacity.namespace_kind IS NOT DISTINCT FROM requested.namespace_kind
+         |    AND capacity.namespace_value IS NOT DISTINCT FROM requested.namespace_value
+         |    AND capacity.retained_identities <= capacity.capacity_limit - requested.increment
+         |  RETURNING capacity.capacity_scope
+         |)
+         |SELECT (SELECT count(*) FROM requested)::integer,
+         |       (SELECT count(*) FROM locked)::integer,
+         |       (SELECT count(*) FROM updated)::integer""".stripMargin
+    val (requestedCount, lockedCount, updatedCount) = query(
+      connection,
+      lockAndUpdateSql
+    ) { statement =>
+      capacityScopes.zipWithIndex.foreach {
+        case ((scope, providerId, kind, value, count), index) =>
+          val first = index * 5 + 1
+          statement.setString(first, scope)
+          setOptionalString(statement, first + 1, providerId)
+          setOptionalString(statement, first + 2, kind)
+          setOptionalString(statement, first + 3, value)
+          statement.setLong(first + 4, count)
+      }
+    } { result =>
+      (result.getInt(1), result.getInt(2), result.getInt(3))
+    }.headOption.getOrElse(
+      throw new IllegalStateException(
+        "realtime vehicle identity capacity result is unavailable"
       )
     )
-    capacityScopes.foreach { (scope, providerId, kind, value) =>
-      val changed = query(
-        connection,
-        """UPDATE toolycity.realtime_vehicle_identity_capacity
-          |SET retained_identities = retained_identities + 1
-          |WHERE capacity_scope = ?
-          |  AND provider_id IS NOT DISTINCT FROM ?
-          |  AND namespace_kind IS NOT DISTINCT FROM ?
-          |  AND namespace_value IS NOT DISTINCT FROM ?
-          |  AND retained_identities < capacity_limit
-          |RETURNING 1""".stripMargin
-      ) { statement =>
-        statement.setString(1, scope)
-        setOptionalString(statement, 2, providerId)
-        setOptionalString(statement, 3, kind)
-        setOptionalString(statement, 4, value)
-      }(_.getInt(1)).nonEmpty
-
-      if !changed then
-        val exists = query(
-          connection,
-          """SELECT 1
-            |FROM toolycity.realtime_vehicle_identity_capacity
-            |WHERE capacity_scope = ?
-            |  AND provider_id IS NOT DISTINCT FROM ?
-            |  AND namespace_kind IS NOT DISTINCT FROM ?
-            |  AND namespace_value IS NOT DISTINCT FROM ?""".stripMargin
-        ) { statement =>
-          statement.setString(1, scope)
-          setOptionalString(statement, 2, providerId)
-          setOptionalString(statement, 3, kind)
-          setOptionalString(statement, 4, value)
-        }(_.getInt(1)).nonEmpty
-        if !exists then
-          throw new IllegalStateException(
-            "realtime vehicle identity capacity row is unavailable"
-          )
-        throw new RealtimePersistenceRejected(VehicleIdentityCapacityExceeded)
-    }
+    if lockedCount != requestedCount then
+      throw new IllegalStateException(
+        "realtime vehicle identity capacity row is unavailable"
+      )
+    if updatedCount != requestedCount then
+      throw new RealtimePersistenceRejected(VehicleIdentityCapacityExceeded)
 
   private def putTripInstance(
       connection: Connection,
@@ -7332,83 +7436,95 @@ final class RealtimeRepository private (
       .mkString(", ")
     val sql =
       s"INSERT INTO toolycity.realtime_vehicle_observations ($columns) VALUES ($valueExpressions) RETURNING observation_id"
-    query(connection, sql) { statement =>
-      val bind = new SqlBinder(statement)
-      bind.instant(metadata.receivedAt)
-      bind.string(source.providerId.value)
-      bind.string(source.datasetId.value)
-      bind.string(source.feedId.value)
-      bind.long(scopeId)
-      bind.string(identityNamespace._1)
-      bind.string(identityNamespace._2)
-      bind.string(capabilityCode(scope.capability))
-      bind.optionalString(scope.region.map(_.value))
-      bind.optionalString(scope.network.map(_.value))
-      val mode = scope.mode.map(modeCode)
-      bind.optionalString(mode.map(_._1))
-      bind.optionalString(mode.flatMap(_._2))
-      bind.string("production")
-      bind.string(snapshotRecords.mode match
-        case SnapshotUpdateMode.Full  => "full"
-        case SnapshotUpdateMode.Delta => "delta")
-      bind.string(snapshotRecords.completeness match
-        case SnapshotCompleteness.Complete => "complete"
-        case SnapshotCompleteness.Partial  => "partial")
-      bind.optionalLong(diagnostic.flatMap(_.rejectedRecordCount))
-      bind.optionalLong(diagnostic.flatMap(_.omittedRecordCount))
-      bind.textArray(diagnosticCategories)
-      bind.optionalInstant(snapshot.publishedAt)
-      bind.instant(snapshot.receivedAt)
-      bind.optionalString(snapshot.sourceScheduleVersionHint.map(_.value))
-      bind.optionalString(entityId)
-      bind.optionalString(identityEvidence._2)
-      bind.string(identityEvidence._1)
-      bind.optionalInstant(metadata.observedAt)
-      bind.optionalLocalDateTime(
-        metadata.unresolvedObservedAt.map(_.localDateTime)
-      )
-      bind.optionalString(metadata.unresolvedObservedAt.map(_.zone.getId))
-      bind.optionalInstant(metadata.publishedAt)
-      bind.string(freshness._1)
-      bind.optionalLong(freshness._2)
-      bind.string(payload.kind)
-      bind.optionalDouble(payload.position.map(_.longitude.value))
-      bind.optionalDouble(payload.position.map(_.latitude.value))
-      bind.optionalString(payload.positionEvidence)
-      bind.optionalString(payload.vehicleNamespace.map(_._1))
-      bind.optionalString(payload.vehicleNamespace.map(_._2))
-      bind.optionalString(payload.vehicleId)
-      bind.optionalString(payload.label)
-      bind.optionalString(payload.fleetNumber)
-      bind.optionalDouble(payload.speed)
-      bind.optionalDouble(payload.bearing)
-      bind.optionalString(trip.flatMap(_.namespace.map(_._1)))
-      bind.optionalString(trip.flatMap(_.namespace.map(_._2)))
-      bind.optionalString(trip.flatMap(_.tripId))
-      bind.optionalString(trip.flatMap(_.routeId))
-      bind.optionalString(trip.flatMap(_.routeLabel))
-      bind.optionalDate(trip.flatMap(_.serviceDate))
-      bind.optionalLong(trip.flatMap(_.startTime))
-      bind.optionalString(trip.flatMap(_.directionId))
-      bind.optionalString(trip.flatMap(_.blockOrBrigade))
-      bind.optionalString(trip.flatMap(_.relationship.map(_._1)))
-      bind.optionalString(trip.flatMap(_.relationship.flatMap(_._2)))
-      bind.optionalString(trip.flatMap(_.newTripId))
-      bind.optionalDate(trip.flatMap(_.newServiceDate))
-      bind.optionalLong(trip.flatMap(_.newStartTime))
-      bind.optionalString(trip.flatMap(_.resolution))
-      bind.optionalString(trip.flatMap(_.reason))
-      bind.optionalInt(trip.flatMap(_.candidates))
-      bind.optionalLong(tripInstanceId)
-      bind.optionalString(stop.flatMap(_.namespace.map(_._1)))
-      bind.optionalString(stop.flatMap(_.namespace.map(_._2)))
-      bind.optionalString(stop.flatMap(_.id))
-      bind.optionalLong(stop.flatMap(_.sequence))
-      bind.optionalString(stop.flatMap(_.occupancy.map(_._1)))
-      bind.optionalString(stop.flatMap(_.occupancy.flatMap(_._2)))
-      bind.optionalString(stop.flatMap(_.status.map(_._1)))
-      bind.optionalString(stop.flatMap(_.status.flatMap(_._2)))
-    }(result => result.getObject(1, classOf[java.util.UUID])).head
+    try
+      query(connection, sql) { statement =>
+        val bind = new SqlBinder(statement)
+        bind.instant(metadata.receivedAt)
+        bind.string(source.providerId.value)
+        bind.string(source.datasetId.value)
+        bind.string(source.feedId.value)
+        bind.long(scopeId)
+        bind.string(identityNamespace._1)
+        bind.string(identityNamespace._2)
+        bind.string(capabilityCode(scope.capability))
+        bind.optionalString(scope.region.map(_.value))
+        bind.optionalString(scope.network.map(_.value))
+        val mode = scope.mode.map(modeCode)
+        bind.optionalString(mode.map(_._1))
+        bind.optionalString(mode.flatMap(_._2))
+        bind.string("production")
+        bind.string(snapshotRecords.mode match
+          case SnapshotUpdateMode.Full  => "full"
+          case SnapshotUpdateMode.Delta => "delta")
+        bind.string(snapshotRecords.completeness match
+          case SnapshotCompleteness.Complete => "complete"
+          case SnapshotCompleteness.Partial  => "partial")
+        bind.optionalLong(diagnostic.flatMap(_.rejectedRecordCount))
+        bind.optionalLong(diagnostic.flatMap(_.omittedRecordCount))
+        bind.textArray(diagnosticCategories)
+        bind.optionalInstant(snapshot.publishedAt)
+        bind.instant(snapshot.receivedAt)
+        bind.optionalString(snapshot.sourceScheduleVersionHint.map(_.value))
+        bind.optionalString(entityId)
+        bind.optionalString(identityEvidence._2)
+        bind.string(identityEvidence._1)
+        bind.optionalInstant(metadata.observedAt)
+        bind.optionalLocalDateTime(
+          metadata.unresolvedObservedAt.map(_.localDateTime)
+        )
+        bind.optionalString(metadata.unresolvedObservedAt.map(_.zone.getId))
+        bind.optionalInstant(metadata.publishedAt)
+        bind.string(freshness._1)
+        bind.optionalLong(freshness._2)
+        bind.string(payload.kind)
+        bind.optionalDouble(payload.position.map(_.longitude.value))
+        bind.optionalDouble(payload.position.map(_.latitude.value))
+        bind.optionalString(payload.positionEvidence)
+        bind.optionalString(payload.vehicleNamespace.map(_._1))
+        bind.optionalString(payload.vehicleNamespace.map(_._2))
+        bind.optionalString(payload.vehicleId)
+        bind.optionalString(payload.label)
+        bind.optionalString(payload.fleetNumber)
+        bind.optionalDouble(payload.speed)
+        bind.optionalDouble(payload.bearing)
+        bind.optionalString(trip.flatMap(_.namespace.map(_._1)))
+        bind.optionalString(trip.flatMap(_.namespace.map(_._2)))
+        bind.optionalString(trip.flatMap(_.tripId))
+        bind.optionalString(trip.flatMap(_.routeId))
+        bind.optionalString(trip.flatMap(_.routeLabel))
+        bind.optionalDate(trip.flatMap(_.serviceDate))
+        bind.optionalLong(trip.flatMap(_.startTime))
+        bind.optionalString(trip.flatMap(_.directionId))
+        bind.optionalString(trip.flatMap(_.blockOrBrigade))
+        bind.optionalString(trip.flatMap(_.relationship.map(_._1)))
+        bind.optionalString(trip.flatMap(_.relationship.flatMap(_._2)))
+        bind.optionalString(trip.flatMap(_.newTripId))
+        bind.optionalDate(trip.flatMap(_.newServiceDate))
+        bind.optionalLong(trip.flatMap(_.newStartTime))
+        bind.optionalString(trip.flatMap(_.resolution))
+        bind.optionalString(trip.flatMap(_.reason))
+        bind.optionalInt(trip.flatMap(_.candidates))
+        bind.optionalLong(tripInstanceId)
+        bind.optionalString(stop.flatMap(_.namespace.map(_._1)))
+        bind.optionalString(stop.flatMap(_.namespace.map(_._2)))
+        bind.optionalString(stop.flatMap(_.id))
+        bind.optionalLong(stop.flatMap(_.sequence))
+        bind.optionalString(stop.flatMap(_.occupancy.map(_._1)))
+        bind.optionalString(stop.flatMap(_.occupancy.flatMap(_._2)))
+        bind.optionalString(stop.flatMap(_.status.map(_._1)))
+        bind.optionalString(stop.flatMap(_.status.flatMap(_._2)))
+      }(result => result.getObject(1, classOf[java.util.UUID])).head
+    catch
+      case error: SQLException
+          if error.getSQLState == "23514" &&
+            Option(error.getMessage).exists(
+              _.startsWith("no partition of relation")
+            ) =>
+        throw new SQLException(
+          "realtime observation partition changed during write",
+          "40001",
+          error
+        )
 
   private def putLatestPosition(
       connection: Connection,

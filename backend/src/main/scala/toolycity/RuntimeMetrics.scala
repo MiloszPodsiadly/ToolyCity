@@ -1137,6 +1137,7 @@ object RuntimeMetrics:
     "realtime_receipt_identity_lock",
     "realtime_vehicle_receipt_decision",
     "realtime_storage_receipt_consumption",
+    "realtime_vehicle_identity_capacity",
     "realtime_logical_identity_insert",
     "realtime_vehicle_snapshot_write",
     "realtime_receipt_insert",
