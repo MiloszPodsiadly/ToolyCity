@@ -2979,6 +2979,105 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
     }
   }
 
+  test(
+    "skips no-op vehicle identity updates while preserving received-time bounds"
+  ) {
+    val base = Instant
+      .now()
+      .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+      .minusSeconds(60L)
+    val snapshots = Vector(
+      RealtimePublisherFixtures.vehicleSnapshotAt(
+        base.minusSeconds(30L),
+        base
+      ),
+      RealtimePublisherFixtures.vehicleSnapshotAt(
+        base.minusSeconds(31L),
+        base
+      ),
+      RealtimePublisherFixtures.vehicleSnapshotAt(
+        base.minusSeconds(32L),
+        base.minusSeconds(10L)
+      ),
+      RealtimePublisherFixtures.vehicleSnapshotAt(
+        base.minusSeconds(33L),
+        base.plusSeconds(10L)
+      )
+    )
+    val events = snapshots.map(eventFor)
+    assertEquals(events.map(_.logicalMeasurementId).distinct.size, 4)
+
+    withDatabaseFixture { (database, fixture) =>
+      for
+        initial <- database.realtime.processVehicleEvent(
+          snapshots(0),
+          identity(events(0), base, 0L)
+        )
+        _ <- adminStatements(
+          fixture,
+          """CREATE FUNCTION toolycity.test_reject_vehicle_identity_update()
+            |RETURNS trigger LANGUAGE plpgsql AS $$
+            |BEGIN
+            |  RAISE EXCEPTION 'unexpected vehicle identity update';
+            |END
+            |$$""".stripMargin,
+          """CREATE TRIGGER test_reject_vehicle_identity_update
+            |BEFORE UPDATE ON toolycity.realtime_vehicle_identity
+            |FOR EACH ROW EXECUTE FUNCTION
+            |  toolycity.test_reject_vehicle_identity_update()""".stripMargin
+        )
+        withinBounds <- database.realtime.processVehicleEvent(
+          snapshots(1),
+          identity(events(1), base, 1L)
+        )
+        _ <- adminStatements(
+          fixture,
+          "DROP TRIGGER test_reject_vehicle_identity_update ON toolycity.realtime_vehicle_identity",
+          "DROP FUNCTION toolycity.test_reject_vehicle_identity_update()"
+        )
+        earlier <- database.realtime.processVehicleEvent(
+          snapshots(2),
+          identity(events(2), base.minusSeconds(10L), 2L)
+        )
+        later <- database.realtime.processVehicleEvent(
+          snapshots(3),
+          identity(events(3), base.plusSeconds(10L), 3L)
+        )
+        bounds <- database.transaction { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              """SELECT first_received_at, last_received_at
+                |FROM toolycity.realtime_vehicle_identity
+                |WHERE provider_id = 'publisher-fixture'
+                |  AND namespace_kind = 'dataset'
+                |  AND namespace_value = 'publisher-dataset'
+                |  AND vehicle_id = 'vehicle-001'""".stripMargin
+            )
+          ) { statement =>
+            Using.resource(statement.executeQuery()) { result =>
+              if !result.next() then
+                throw new IllegalStateException(
+                  "vehicle identity row is missing"
+                )
+              result.getTimestamp(1).toInstant -> result
+                .getTimestamp(2)
+                .toInstant
+            }
+          }
+        }
+        capacity <- identityCapacityCounts(database)
+        _ <- IO {
+          assert(initial.isInstanceOf[RealtimeProcessingOutcome.Applied])
+          assertEquals(withinBounds, RealtimeProcessingOutcome.Stale)
+          assertEquals(earlier, RealtimeProcessingOutcome.Stale)
+          assertEquals(later, RealtimeProcessingOutcome.Stale)
+          assertEquals(bounds, base.minusSeconds(10L) -> base.plusSeconds(10L))
+          assertEquals(capacity, (1L, 1L, 1L))
+        }
+      yield ()
+    }
+  }
+
   test("retains stale history without changing the current projection") {
     val (currentSnapshot, brokerTime) = freshSnapshot()
     val (olderSnapshot, _) = freshSnapshot(observedAtOffsetSeconds = -120L)

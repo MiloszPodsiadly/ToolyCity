@@ -276,53 +276,6 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
       }
     }
 
-  private def prepareCapacityRows(
-      fixture: IntegrationServices.Postgres,
-      independentProvider: ProviderId,
-      secondaryNamespace: DatasetId
-  ): IO[Unit] =
-    adminStatements(
-      fixture,
-      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
-            |  (capacity_scope, provider_id, retained_identities)
-            |VALUES ('provider', 'publisher-fixture', 0)
-            |ON CONFLICT ON CONSTRAINT
-            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
-      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
-            |  (capacity_scope, provider_id, retained_identities)
-            |VALUES ('provider', 'publisher-fixture-secondary', 0)
-            |ON CONFLICT ON CONSTRAINT
-            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
-      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
-            |  (capacity_scope, provider_id, namespace_kind, namespace_value,
-            |   retained_identities)
-            |VALUES ('namespace', 'publisher-fixture', 'dataset',
-            |        'publisher-dataset', 0)
-            |ON CONFLICT ON CONSTRAINT
-            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
-      s"""INSERT INTO toolycity.realtime_vehicle_identity_capacity
-            |  (capacity_scope, provider_id, namespace_kind, namespace_value,
-            |   retained_identities)
-            |VALUES ('namespace', 'publisher-fixture', 'dataset',
-            |        '${secondaryNamespace.value}', 0)
-            |ON CONFLICT ON CONSTRAINT
-            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
-      s"""INSERT INTO toolycity.realtime_vehicle_identity_capacity
-            |  (capacity_scope, provider_id, namespace_kind, namespace_value,
-            |   retained_identities)
-            |VALUES ('namespace', '${independentProvider.value}', 'dataset',
-            |        'publisher-dataset', 0)
-            |ON CONFLICT ON CONSTRAINT
-            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
-      """UPDATE toolycity.realtime_vehicle_identity_capacity
-            |SET capacity_limit = 10""".stripMargin,
-      """UPDATE toolycity.realtime_vehicle_identity_capacity
-            |SET capacity_limit = 1
-            |WHERE capacity_scope = 'namespace'
-            |  AND provider_id = 'publisher-fixture'
-            |  AND namespace_value = 'publisher-dataset'""".stripMargin
-    )
-
   private def scalar(connection: Connection, sql: String): Long =
     Using.resource(connection.prepareStatement(sql)) { statement =>
       Using.resource(statement.executeQuery()) { result =>
@@ -696,10 +649,16 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
             _ <- database.catalog.registerProviderMetadata(
               otherProvider.metadata
             )
-            _ <- prepareCapacityRows(
+            _ <- adminStatements(
               fixture,
-              otherProvider.metadata.providerId,
-              otherNamespace.datasetId
+              """UPDATE toolycity.realtime_vehicle_identity_capacity
+                |SET capacity_limit = 10""".stripMargin,
+              """UPDATE toolycity.realtime_vehicle_identity_capacity
+                |SET capacity_limit = 1
+                |WHERE capacity_scope = 'namespace'
+                |  AND provider_id = 'publisher-fixture'
+                |  AND namespace_kind = 'dataset'
+                |  AND namespace_value = 'publisher-dataset'""".stripMargin
             )
             mainFirst <- process(
               database,
@@ -919,18 +878,6 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
             )
             _ <- adminStatements(
               fixture,
-              """INSERT INTO toolycity.realtime_vehicle_identity_capacity
-                |  (capacity_scope, provider_id, retained_identities)
-                |VALUES ('provider', 'publisher-fixture', 0)
-                |ON CONFLICT ON CONSTRAINT
-                |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
-              """INSERT INTO toolycity.realtime_vehicle_identity_capacity
-                |  (capacity_scope, provider_id, namespace_kind, namespace_value,
-                |   retained_identities)
-                |VALUES ('namespace', 'publisher-fixture', 'dataset',
-                |        'publisher-dataset', 0)
-                |ON CONFLICT ON CONSTRAINT
-                |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
               """UPDATE toolycity.realtime_vehicle_identity_capacity
                 |SET capacity_limit = 4""".stripMargin
             )

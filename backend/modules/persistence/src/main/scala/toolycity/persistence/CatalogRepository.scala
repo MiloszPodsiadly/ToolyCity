@@ -798,6 +798,10 @@ final class CatalogRepository private (
       connection: Connection,
       metadata: ProviderMetadata
   ): Unit =
+    val identityCapacityAvailable = query(
+      connection,
+      "SELECT to_regclass('toolycity.realtime_vehicle_identity_capacity') IS NOT NULL"
+    )(_ => ())(_.getBoolean(1)).headOption.getOrElse(false)
     val provider = metadata.providerId.value
     val regionCoverage = coverageParts(metadata.coverage.regions)(_.value)
     val networkCoverage = coverageParts(metadata.coverage.networks)(_.value)
@@ -814,6 +818,15 @@ final class CatalogRepository private (
       statement.setString(5, regionCoverage.kind)
       statement.setString(6, networkCoverage.kind)
     }
+    if identityCapacityAvailable then
+      execute(
+        connection,
+        """INSERT INTO toolycity.realtime_vehicle_identity_capacity
+          |  (capacity_scope, provider_id, retained_identities)
+          |VALUES ('provider', ?, 0)
+          |ON CONFLICT ON CONSTRAINT realtime_vehicle_identity_capacity_scope_unique
+          |DO NOTHING""".stripMargin
+      )(_.setString(1, provider))
 
     insertStrings(
       connection,
@@ -883,7 +896,13 @@ final class CatalogRepository private (
         setOptionalString(statement, 8, removalSupport)
       }
       feed.scopes.foreach(scope =>
-        insertScope(connection, provider, feed.id.value, scope)
+        insertScope(
+          connection,
+          provider,
+          feed.id.value,
+          scope,
+          identityCapacityAvailable
+        )
       )
       feed.capabilities.foreach(declaration =>
         insertCapability(connection, provider, feed.id.value, declaration)
@@ -894,7 +913,8 @@ final class CatalogRepository private (
       connection: Connection,
       provider: String,
       feedId: String,
-      scope: FeedIdentityScope
+      scope: FeedIdentityScope,
+      identityCapacityAvailable: Boolean
   ): Unit =
     val namespace = scope.namespace
     val (namespaceKind, datasetNamespaceId, authorityNamespaceId) =
@@ -920,6 +940,20 @@ final class CatalogRepository private (
       datasetNamespaceId,
       authorityNamespaceId
     )
+    if identityCapacityAvailable then
+      execute(
+        connection,
+        """INSERT INTO toolycity.realtime_vehicle_identity_capacity
+          |  (capacity_scope, provider_id, namespace_kind, namespace_value,
+          |   retained_identities)
+          |VALUES ('namespace', ?, ?, ?, 0)
+          |ON CONFLICT ON CONSTRAINT realtime_vehicle_identity_capacity_scope_unique
+          |DO NOTHING""".stripMargin
+      ) { statement =>
+        statement.setString(1, provider)
+        statement.setString(2, namespaceKind)
+        statement.setString(3, namespace.value)
+      }
     insertStrings(
       connection,
       """INSERT INTO toolycity.catalog_feed_identity_scope_dataset

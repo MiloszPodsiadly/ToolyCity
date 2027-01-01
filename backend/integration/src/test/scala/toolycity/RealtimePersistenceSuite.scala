@@ -4052,22 +4052,25 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
 
             holdingConnection.use { connection =>
               val writerCount = 6
-              Vector.fill(writerCount)(()).traverse(_ =>
-                db.transaction(ensurePartition).start
-              ).flatMap { writers =>
-                awaitAdvisoryLockWait(
-                  fixture.database,
-                  expectedWaiters = writerCount,
-                  remaining = 300
-                ).flatMap { case (sharedWaiters, exclusiveWaiters) =>
-                  assertEquals(sharedWaiters, writerCount)
-                  assertEquals(exclusiveWaiters, 0)
-                  IO.blocking(connection.commit()) *>
-                    writers.traverse(_.joinWithNever.timeout(5.seconds)).flatMap {
-                      admitted => IO(assert(admitted.forall(identity)))
-                    }
+              Vector
+                .fill(writerCount)(())
+                .traverse(_ => db.transaction(ensurePartition).start)
+                .flatMap { writers =>
+                  awaitAdvisoryLockWait(
+                    fixture.database,
+                    expectedWaiters = writerCount,
+                    remaining = 300
+                  ).flatMap { case (sharedWaiters, exclusiveWaiters) =>
+                    assertEquals(sharedWaiters, writerCount)
+                    assertEquals(exclusiveWaiters, 0)
+                    IO.blocking(connection.commit()) *>
+                      writers
+                        .traverse(_.joinWithNever.timeout(5.seconds))
+                        .flatMap { admitted =>
+                          IO(assert(admitted.forall(identity)))
+                        }
+                  }
                 }
-              }
             }
         }
       yield ()
@@ -4084,7 +4087,10 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
         s"realtime_vehicle_observations_${day.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)}"
       def instant(day: LocalDate, hour: Int): Instant =
         day.atTime(hour, 0).toInstant(ZoneOffset.UTC)
-      def ensurePartition(connection: Connection, receivedAt: Instant): Boolean =
+      def ensurePartition(
+          connection: Connection,
+          receivedAt: Instant
+      ): Boolean =
         Using.resource(
           connection.prepareStatement(
             "SELECT toolycity.ensure_realtime_vehicle_observation_partition(?)"
@@ -4110,7 +4116,10 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
                 s"""CREATE TABLE toolycity."${partitionName(invalidBoundsDay)}"
                   |PARTITION OF toolycity.realtime_vehicle_observations
                   |FOR VALUES FROM ('${instant(invalidBoundsDay, 1)}')
-                  |TO ('${instant(invalidBoundsDay.plusDays(1), 1)}')""".stripMargin
+                  |TO ('${instant(
+                    invalidBoundsDay.plusDays(1),
+                    1
+                  )}')""".stripMargin
               )
             }
           }
@@ -4119,14 +4128,20 @@ class RealtimePersistenceSuite extends CatsEffectSuite:
           Vector(occupiedDay, invalidBoundsDay).traverse_ { day =>
             db.transaction(connection =>
               ensurePartition(connection, instant(day, 12))
-            ).attempt.map {
-              case Left(error: PersistenceError) =>
-                assertEquals(error.kind, PersistenceFailureKind.DatabaseFailure)
-              case Left(error) =>
-                fail(s"unexpected partition validation error: ${error.getClass.getName}")
-              case Right(admitted) =>
-                fail(s"invalid partition was admitted: $admitted")
-            }
+            ).attempt
+              .map {
+                case Left(error: PersistenceError) =>
+                  assertEquals(
+                    error.kind,
+                    PersistenceFailureKind.DatabaseFailure
+                  )
+                case Left(error) =>
+                  fail(
+                    s"unexpected partition validation error: ${error.getClass.getName}"
+                  )
+                case Right(admitted) =>
+                  fail(s"invalid partition was admitted: $admitted")
+              }
           }
         }
       yield ()

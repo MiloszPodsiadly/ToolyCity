@@ -7104,7 +7104,8 @@ final class RealtimeRepository private (
           |SET first_received_at = LEAST(first_received_at, ?),
           |    last_received_at = GREATEST(last_received_at, ?)
           |WHERE provider_id = ? AND namespace_kind = ?
-          |  AND namespace_value = ? AND vehicle_id = ?""".stripMargin
+          |  AND namespace_value = ? AND vehicle_id = ?
+          |  AND (first_received_at > ? OR last_received_at < ?)""".stripMargin
       ) { statement =>
         statement.setObject(1, receivedAt.atOffset(ZoneOffset.UTC))
         statement.setObject(2, receivedAt.atOffset(ZoneOffset.UTC))
@@ -7112,6 +7113,8 @@ final class RealtimeRepository private (
         statement.setString(4, kind)
         statement.setString(5, value)
         statement.setString(6, id.value)
+        statement.setObject(7, receivedAt.atOffset(ZoneOffset.UTC))
+        statement.setObject(8, receivedAt.atOffset(ZoneOffset.UTC))
       }
     inserted
 
@@ -7149,45 +7152,6 @@ final class RealtimeRepository private (
             count
           )
       }
-    val missingScopeRows = capacityScopes.filterNot(_._1 == "global")
-    val insertValues =
-      missingScopeRows
-        .map(_ => "(?::text, ?::text, ?::text, ?::text)")
-        .mkString(", ")
-    execute(
-      connection,
-      s"""WITH requested_scope(
-         |  capacity_scope, provider_id, namespace_kind, namespace_value
-         |) AS MATERIALIZED (
-         |  VALUES $insertValues
-         |)
-         |INSERT INTO toolycity.realtime_vehicle_identity_capacity
-         |  (capacity_scope, provider_id, namespace_kind, namespace_value,
-         |   retained_identities)
-         |SELECT requested.capacity_scope, requested.provider_id,
-         |       requested.namespace_kind, requested.namespace_value, 0
-         |FROM requested_scope AS requested
-         |WHERE NOT EXISTS (
-         |  SELECT 1
-         |  FROM toolycity.realtime_vehicle_identity_capacity AS capacity
-         |  WHERE capacity.capacity_scope = requested.capacity_scope
-         |    AND capacity.provider_id IS NOT DISTINCT FROM requested.provider_id
-         |    AND capacity.namespace_kind IS NOT DISTINCT FROM requested.namespace_kind
-         |    AND capacity.namespace_value IS NOT DISTINCT FROM requested.namespace_value
-         |)
-         |ON CONFLICT ON CONSTRAINT realtime_vehicle_identity_capacity_scope_unique
-         |DO NOTHING""".stripMargin
-    ) { statement =>
-      missingScopeRows.zipWithIndex.foreach {
-        case ((scope, providerId, kind, value, _), index) =>
-          val first = index * 4 + 1
-          statement.setString(first, scope)
-          setOptionalString(statement, first + 1, providerId)
-          setOptionalString(statement, first + 2, kind)
-          setOptionalString(statement, first + 3, value)
-      }
-    }
-
     val requestedValues = capacityScopes
       .map(_ => "(?::text, ?::text, ?::text, ?::text, ?::bigint)")
       .mkString(", ")

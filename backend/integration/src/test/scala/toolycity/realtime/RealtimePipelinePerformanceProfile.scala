@@ -425,10 +425,24 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       case List("normal") => runProfile(normal).flatMap(finish)
       case List("mixed")  =>
         runProfile(normal, mixedLifecycleRetention = true).flatMap(finish)
-      case List("scale") => runProfile(scale).flatMap(finish)
-      case _             =>
+      case List("scale")           => runProfile(scale).flatMap(finish)
+      case List("cold-diagnostic") =>
+        runProfile(coldDiagnostic).flatMap(finish)
+      case List("known-population-diagnostic") =>
+        runProfile(
+          knownPopulationDiagnostic,
+          warmupInterval = Some(25.millis)
+        ).flatMap(finish)
+      case List("mixed-population-diagnostic") =>
+        runProfile(
+          mixedPopulationDiagnostic,
+          warmupInterval = Some(25.millis)
+        ).flatMap(finish)
+      case _ =>
         IO.println(
-          "Choose exactly one explicit profile: normal, mixed or scale"
+          "Choose exactly one explicit profile: normal, mixed, scale, " +
+            "cold-diagnostic, known-population-diagnostic or " +
+            "mixed-population-diagnostic"
         ).as(ExitCode.Error)
 
   private def normal: Profile =
@@ -451,6 +465,39 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       interval = 1.millis,
       timeout = 5.minutes,
       minimumFreeBytes = 2L * GiB
+    )
+
+  private def coldDiagnostic: Profile =
+    Profile(
+      "cold-diagnostic",
+      warmupEvents = 0,
+      measuredEvents = 512,
+      vehicles = 256,
+      interval = 5.millis,
+      timeout = 3.minutes,
+      minimumFreeBytes = 512L * MiB
+    )
+
+  private def knownPopulationDiagnostic: Profile =
+    Profile(
+      "known-population-diagnostic",
+      warmupEvents = 256,
+      measuredEvents = 512,
+      vehicles = 256,
+      interval = 5.millis,
+      timeout = 3.minutes,
+      minimumFreeBytes = 512L * MiB
+    )
+
+  private def mixedPopulationDiagnostic: Profile =
+    Profile(
+      "mixed-population-diagnostic",
+      warmupEvents = 128,
+      measuredEvents = 512,
+      vehicles = 256,
+      interval = 5.millis,
+      timeout = 3.minutes,
+      minimumFreeBytes = 512L * MiB
     )
 
   private def finish(result: Result): IO[ExitCode] =
@@ -507,7 +554,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
     writeRawSamples(result).flatMap { rawPath =>
       IO.println(
         s"raw_samples_file=${rawPath.getOrElse("not_configured")}"
-      ) *> IO.println(render(result, passed))
+      ) *> IO
+        .println(render(result, passed))
         .as(
           if passed then ExitCode.Success else ExitCode.Error
         )
@@ -527,7 +575,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
 
   private def runProfile(
       profile: Profile,
-      mixedLifecycleRetention: Boolean = false
+      mixedLifecycleRetention: Boolean = false,
+      warmupInterval: Option[FiniteDuration] = None
   ): IO[Result] =
     IntegrationServices.postgres
       .use { postgres =>
@@ -601,7 +650,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                             lagSamples,
                             lifecycleWorker,
                             retentionWorker,
-                            mixedLifecycleRetention
+                            mixedLifecycleRetention,
+                            warmupInterval
                           )
                       }
                     yield result
@@ -640,8 +690,12 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       lagSamples: Ref[IO, Vector[Long]],
       lifecycleWorker: TripLifecycleWorker,
       retentionWorker: RetentionWorker,
-      mixedLifecycleRetention: Boolean
+      mixedLifecycleRetention: Boolean,
+      warmupInterval: Option[FiniteDuration]
   ): IO[Result] =
+    val warmupProfile = profile.copy(
+      interval = warmupInterval.getOrElse(profile.interval)
+    )
     val adminDataSource = postgres.database.target.dataSource(postgres.admin)
     val processCpuBefore = processCpuTimeNanos
     RealtimeEventConsumer
@@ -694,12 +748,13 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                         .timeout(profile.timeout)
                       _ <- IO.println(
                         profile.name + ": starting warmup offered=" +
-                          profile.warmupEvents
+                          profile.warmupEvents +
+                          " interval_ms=" + warmupProfile.interval.toMillis
                       )
                       warmupStart <- IO.monotonic
                       warmupPhase <- publishPhase(
                         publisher,
-                        profile,
+                        warmupProfile,
                         firstIndex = 0,
                         count = profile.warmupEvents,
                         tracking = None,
@@ -1174,6 +1229,9 @@ object RealtimePipelinePerformanceProfile extends IOApp:
             .compile
             .drain
           _ <- allWorkersReady.get
+          _ <-
+            if count == 0 then allCompleted.complete(()).void
+            else IO.unit
           startedAt <- IO.monotonic
           generatorFinished <- (runOfferGenerator(
             state,
@@ -1445,9 +1503,9 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       dataSource: javax.sql.DataSource
   ): IO[
     (
-      cats.effect.FiberIO[Unit],
-      Ref[IO, Vector[Long]],
-      Ref[IO, Vector[String]]
+        cats.effect.FiberIO[Unit],
+        Ref[IO, Vector[Long]],
+        Ref[IO, Vector[String]]
     )
   ] =
     for
@@ -1560,12 +1618,13 @@ object RealtimePipelinePerformanceProfile extends IOApp:
   ): IO[String] =
     IO.blocking {
       Using.resource(dataSource.getConnection) { connection =>
-        val available = Using.resource(connection.createStatement()) { statement =>
-          Using.resource(
-            statement.executeQuery(
-              "SELECT to_regclass('pg_stat_statements') IS NOT NULL"
-            )
-          ) { result => result.next() && result.getBoolean(1) }
+        val available = Using.resource(connection.createStatement()) {
+          statement =>
+            Using.resource(
+              statement.executeQuery(
+                "SELECT to_regclass('pg_stat_statements') IS NOT NULL"
+              )
+            ) { result => result.next() && result.getBoolean(1) }
         }
         if !available then "pg_stat_statements=unavailable"
         else
@@ -1586,7 +1645,9 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                 rows +=
                   s"pg_stat_statement queryid=${result.getLong(1)} calls=${result.getLong(2)} total_ms=${result.getBigDecimal(3)} mean_ms=${result.getBigDecimal(4)} rows=${result.getLong(5)} query=$queryText"
               val values = rows.result()
-              (Vector(s"pg_stat_statements=available top_queries=${values.size}") ++ values)
+              (Vector(
+                s"pg_stat_statements=available top_queries=${values.size}"
+              ) ++ values)
                 .mkString("\n")
             }
           }
@@ -2624,9 +2685,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
               (startedAt - admittedAt).toNanos
           }
         }
-        val schedulerJitter = result.measured.map(attempt =>
-          (attempt.checkedAt - attempt.scheduledAt).toNanos
-        )
+        val schedulerJitter = result.measured
+          .map(attempt => (attempt.checkedAt - attempt.scheduledAt).toNanos)
         val producerAcknowledgements = result.measured
           .filter(_.eventId.nonEmpty)
           .flatMap(_.acknowledgeNanos)
