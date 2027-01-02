@@ -1318,9 +1318,11 @@ private[realtime] object MixedLifecycleRetentionWorkload:
     }
 
   private def regionFixture(runId: String, index: Int): RegionFixture =
-    val regionDefinition = RegionDefinitions.lift(index).getOrElse(
-      throw new IllegalArgumentException("mixed workload region is invalid")
-    )
+    val regionDefinition = RegionDefinitions
+      .lift(index)
+      .getOrElse(
+        throw new IllegalArgumentException("mixed workload region is invalid")
+      )
     val regionId = regionDefinition.id
     val regionName = regionDefinition.name
     val providerId = right(

@@ -69,7 +69,9 @@ class MessagingSuite extends CatsEffectSuite:
     }
   }
 
-  test("topic initialization reports structural drift without changing existing topics") {
+  test(
+    "topic initialization reports structural drift without changing existing topics"
+  ) {
     IntegrationServices.kafka.use { container =>
       val bootstrap = container.getBootstrapServers
       val vehicle = KafkaTopicLifecycle.specs.head.copy(partitions = 2)
@@ -108,12 +110,12 @@ class MessagingSuite extends CatsEffectSuite:
   }
 
   test(
-    "topic initialization reconciles retention without resetting existing offsets or records"
+    "topic initialization increases retention without resetting existing offsets or records"
   ) {
     IntegrationServices.kafka.use { container =>
       val bootstrap = container.getBootstrapServers
       val expected = KafkaTopicLifecycle.specs.head
-      val drifted = expected.copy(retentionMs = 24L * 60L * 60L * 1000L)
+      val drifted = expected.copy(retentionMs = 30L * 60L * 1000L)
       val topic = expected.name
       val partitions = (0 until expected.partitions).map(partition =>
         new TopicPartition(topic, partition)
@@ -200,6 +202,109 @@ class MessagingSuite extends CatsEffectSuite:
         _ = assertEquals(after._1, before)
         _ = assertEquals(after._2, Some(expected.retentionMs.toString))
         _ = assertEquals(record.record.key, "retained-key")
+        _ = assertEquals(record.record.value, "retained-value")
+      yield ()
+    }
+  }
+
+  test("topic initialization rejects retention shrink and preserves log data") {
+    IntegrationServices.kafka.use { container =>
+      val bootstrap = container.getBootstrapServers
+      val expected = KafkaTopicLifecycle.specs.head
+      val drifted = expected.copy(retentionMs = 24L * 60L * 60L * 1000L)
+      val topic = expected.name
+      val partitions = (0 until expected.partitions).map(partition =>
+        new TopicPartition(topic, partition)
+      )
+      val resources = Vector(
+        new ConfigResource(ConfigResource.Type.TOPIC, topic)
+      )
+      val beforeRequest = partitions.map { partition =>
+        partition -> OffsetSpec.earliest()
+      }.toMap
+      val endRequest = partitions.map { partition =>
+        partition -> OffsetSpec.latest()
+      }.toMap
+      val producerSettings = ProducerSettings[IO, String, String]
+        .withBootstrapServers(bootstrap)
+        .withAcks(Acks.All)
+        .withCloseTimeout(2.seconds)
+      val consumerSettings = ConsumerSettings[IO, String, String]
+        .withBootstrapServers(bootstrap)
+        .withGroupId("topic-retention-shrink-rejection-readback")
+        .withAutoOffsetReset(AutoOffsetReset.Earliest)
+        .withEnableAutoCommit(false)
+        .withCloseTimeout(2.seconds)
+
+      for
+        _ <- Broker.admin(bootstrap).use(_.createTopic(drifted.newTopic))
+        _ <- KafkaProducer.resource(producerSettings).use { producer =>
+          producer
+            .produce(
+              ProducerRecords.one(
+                ProducerRecord(topic, "retention-shrink-key", "retained-value")
+              )
+            )
+            .flatten
+        }
+        before <- Broker.admin(bootstrap).use { admin =>
+          for
+            earliest <- admin.listOffsets(
+              beforeRequest,
+              IsolationLevel.READ_UNCOMMITTED
+            )
+            latest <- admin.listOffsets(
+              endRequest,
+              IsolationLevel.READ_UNCOMMITTED
+            )
+          yield partitions.map { partition =>
+            partition -> (
+              earliest(partition).offset(),
+              latest(partition).offset()
+            )
+          }.toMap
+        }
+        result <- KafkaTopicLifecycle.initializeTopics(bootstrap).attempt
+        _ = assert(
+          result.left.toOption.exists(
+            _.isInstanceOf[KafkaTopicLifecycleFailure]
+          ),
+          s"expected retention shrink rejection, received $result"
+        )
+        after <- Broker.admin(bootstrap).use { admin =>
+          for
+            earliest <- admin.listOffsets(
+              beforeRequest,
+              IsolationLevel.READ_UNCOMMITTED
+            )
+            latest <- admin.listOffsets(
+              endRequest,
+              IsolationLevel.READ_UNCOMMITTED
+            )
+            configs <- admin.describeConfigs(resources)
+          yield (
+            partitions.map { partition =>
+              partition -> (
+                earliest(partition).offset(),
+                latest(partition).offset()
+              )
+            }.toMap,
+            configs(resources.head)
+              .find(_.name() == "retention.ms")
+              .map(_.value())
+          )
+        }
+        record <- KafkaConsumer
+          .stream(consumerSettings)
+          .subscribeTo(topic)
+          .records
+          .take(1)
+          .compile
+          .lastOrError
+          .timeout(10.seconds)
+        _ = assertEquals(after._1, before)
+        _ = assertEquals(after._2, Some(drifted.retentionMs.toString))
+        _ = assertEquals(record.record.key, "retention-shrink-key")
         _ = assertEquals(record.record.value, "retained-value")
       yield ()
     }

@@ -706,7 +706,6 @@ final class StorageAdmissionController private (
             .transaction { connection =>
               lockState(connection)
               expireReservations(connection)
-              cleanupTerminalReservations(connection)
               refreshMeasurement(connection, measurement)
               val currentBudget = loadBudget(connection)
               val consumed = stateConsumedBytes(connection)
@@ -746,6 +745,12 @@ final class StorageAdmissionController private (
         lockState(connection)
         refreshMeasurement(connection, measurement)
       }
+    }
+
+  private[toolycity] def cleanupTerminalReservations: IO[Unit] =
+    transactions.transaction { connection =>
+      lockState(connection)
+      cleanupTerminalReservations(connection)
     }
 
   private def coalesceKafkaAdmission(

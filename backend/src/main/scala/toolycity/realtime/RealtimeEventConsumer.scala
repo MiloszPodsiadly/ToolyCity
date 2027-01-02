@@ -51,7 +51,8 @@ object RealtimeEventConsumer:
   private val MaximumPollRecords = 32
   private val MaximumCommitBatchSize = 128
   private val VehiclePersistenceBatchDwell = 5.millis
-  private val MaximumConsumerBatchWorkers = 16
+  private val MaximumConsumerDatabaseWorkers = 10
+  private val ReservedDatabaseConnections = 6
   private val MaximumVehiclePersistenceBatchSize =
     RealtimeRepository.VehicleEventBatchLimit
   private val OffsetCommitInterval = 500.millis
@@ -65,6 +66,17 @@ object RealtimeEventConsumer:
     maximumDelay = 30.seconds,
     jitterRatio = 0.2
   )
+
+  private[realtime] def consumerDatabaseConcurrency(maxPoolSize: Int): Int =
+    if maxPoolSize <= 0 then
+      throw new IllegalArgumentException("database pool size must be positive")
+    math.max(
+      1,
+      math.min(
+        MaximumConsumerDatabaseWorkers,
+        maxPoolSize - ReservedDatabaseConnections
+      )
+    )
 
   private[realtime] final case class SupervisorRetryPolicy(
       initialDelay: FiniteDuration,
@@ -255,69 +267,59 @@ object RealtimeEventConsumer:
       )
       .use { consumer =>
         consumer.subscribeTo(Topics.head, Topics.tail*) *>
-          Semaphore[IO](MaximumConsumerBatchWorkers.toLong).flatMap {
-            batchPermits =>
-              val partitionRecords = consumer.partitionedStream
-                .map { partition =>
-                  partition
-                    .groupWithin(
-                      MaximumVehiclePersistenceBatchSize,
-                      VehiclePersistenceBatchDwell
-                    )
-                    .evalMap { batch =>
-                      val records = batch.toVector
-                      if records.size >= 2 && records.headOption.exists(
-                          _.record.topic == VehicleTopic
-                        )
-                      then
-                        IO.monotonic.flatMap { waitingStarted =>
-                          batchPermits.permit.use { _ =>
-                            IO.monotonic.flatMap { acquiredAt =>
-                              IO(
-                                metrics.foreach(
-                                  _.realtimeStageCompleted(
-                                    "consumer_batch_permit_wait",
-                                    (acquiredAt - waitingStarted).toNanos
-                                  )
-                                )
-                              ) *> processPartitionBatch(
-                                database,
-                                providerMetadataCache,
-                                records,
-                                metrics
-                              )
-                            }
-                          }
-                        }
-                      else
-                        processPartitionBatch(
-                          database,
-                          providerMetadataCache,
-                          records,
-                          metrics
-                        )
-                    }
-                    .flatMap(records => Stream.emits(records))
-                }
-                .parJoin(MaximumParallelPartitions)
-              partitionRecords
-                .groupWithin(MaximumCommitBatchSize, OffsetCommitInterval)
-                .evalMap(batch =>
-                  commitBatch(batch, metrics, beforeOffsetCommit) *> markReady
-                )
-                .concurrently(
-                  monitorOffsets(
-                    consumer,
-                    offsetGapDetected,
-                    metrics,
-                    consumerHealthy,
-                    markConnected,
-                    markIdleRecovered,
-                    database.ready
+          Semaphore[IO](
+            consumerDatabaseConcurrency(database.maxPoolSize).toLong
+          ).flatMap { batchPermits =>
+            val partitionRecords = consumer.partitionedStream
+              .map { partition =>
+                partition
+                  .groupWithin(
+                    MaximumVehiclePersistenceBatchSize,
+                    VehiclePersistenceBatchDwell
                   )
+                  .evalMap { batch =>
+                    val records = batch.toVector
+                    IO.monotonic.flatMap { waitingStarted =>
+                      batchPermits.permit.use { _ =>
+                        IO.monotonic.flatMap { acquiredAt =>
+                          IO(
+                            metrics.foreach(
+                              _.realtimeStageCompleted(
+                                "consumer_batch_permit_wait",
+                                (acquiredAt - waitingStarted).toNanos
+                              )
+                            )
+                          ) *> processPartitionBatch(
+                            database,
+                            providerMetadataCache,
+                            records,
+                            metrics
+                          )
+                        }
+                      }
+                    }
+                  }
+                  .flatMap(records => Stream.emits(records))
+              }
+              .parJoin(MaximumParallelPartitions)
+            partitionRecords
+              .groupWithin(MaximumCommitBatchSize, OffsetCommitInterval)
+              .evalMap(batch =>
+                commitBatch(batch, metrics, beforeOffsetCommit) *> markReady
+              )
+              .concurrently(
+                monitorOffsets(
+                  consumer,
+                  offsetGapDetected,
+                  metrics,
+                  consumerHealthy,
+                  markConnected,
+                  markIdleRecovered,
+                  database.ready
                 )
-                .compile
-                .drain
+              )
+              .compile
+              .drain
           }
       }
 
@@ -1161,6 +1163,7 @@ object RealtimeEventConsumer:
                   RealtimeReceiptLimits.CleanupBatchRows
                 )
               )
+            _ <- database.storageAdmission.cleanupTerminalReservations
             cursor <- typedCursor.get
             typed <- database.realtime.cleanupExpiredTypedCurrentState(
               RealtimeReceiptLimits.CleanupBatchRows,

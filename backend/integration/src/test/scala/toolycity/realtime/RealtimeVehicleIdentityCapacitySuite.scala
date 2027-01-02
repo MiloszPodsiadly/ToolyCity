@@ -729,7 +729,9 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
       yield
         val (applied, rejected, counts, durable) = result
         assertEquals(applied.size, firstBatch.size)
-        assert(applied.forall(_.isInstanceOf[RealtimeProcessingOutcome.Applied]))
+        assert(
+          applied.forall(_.isInstanceOf[RealtimeProcessingOutcome.Applied])
+        )
         assert(deniedByIdentityCapacity(rejected))
         assertEquals(counts, (3L, 3L, 3L, 0L))
         assertEquals(durable, (3L, 3L, 3L))

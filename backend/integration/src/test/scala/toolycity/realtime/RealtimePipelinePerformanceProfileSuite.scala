@@ -26,7 +26,8 @@ final class RealtimePipelinePerformanceProfileSuite
       interval = 2.millis,
       timeout = 1.minute,
       minimumFreeBytes = 0L,
-      traffic = RealtimePipelinePerformanceProfile.TrafficProfile.FiveRegionMixed
+      traffic =
+        RealtimePipelinePerformanceProfile.TrafficProfile.FiveRegionMixed
     )
     val selected = (0 until profile.measuredEvents).map(index =>
       RealtimePipelinePerformanceProfile.trafficSelection(profile, index)
@@ -73,7 +74,10 @@ final class RealtimePipelinePerformanceProfileSuite
       profile.regionCount * profile.vehicles
     )
     assertEquals(
-      RealtimePublisherFixtures.performanceRegions.map(_.networkId).distinct.size,
+      RealtimePublisherFixtures.performanceRegions
+        .map(_.networkId)
+        .distinct
+        .size,
       profile.regionCount
     )
     assertEquals(
@@ -95,7 +99,8 @@ final class RealtimePipelinePerformanceProfileSuite
   test("mixed projection decoding enforces the vehicle region coordinates") {
     val regionIndex = 3
     val region = RealtimePublisherFixtures.performanceRegions(regionIndex)
-    val key = RealtimePipelinePerformanceProfile.scopedVehicleKey(7, regionIndex)
+    val key =
+      RealtimePipelinePerformanceProfile.scopedVehicleKey(7, regionIndex)
     val timestamp = baseTime.toString
     val payload =
       s"""{"providerId":"${RealtimePublisherFixtures.providerId.value}","datasetId":"${RealtimePublisherFixtures.datasetId.value}","namespaceKind":"dataset","namespace":"${RealtimePublisherFixtures.namespace.value}","vehicleId":"${key.vehicleId}","position":{"longitude":${region.longitude},"latitude":${region.latitude}},"positionObservedAt":"$timestamp","positionReceivedAt":"$timestamp","revision":1}"""
@@ -1090,5 +1095,10 @@ final class RealtimePipelinePerformanceProfileSuite
       0L,
       0L,
       0L,
-      outcomes.count(_._3).toLong + invalidAttemptTiming
+      outcomes.count(_._3).toLong + invalidAttemptTiming,
+      0L,
+      0L,
+      0L,
+      0L,
+      0L
     )

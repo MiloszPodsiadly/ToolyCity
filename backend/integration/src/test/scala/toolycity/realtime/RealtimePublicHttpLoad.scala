@@ -124,9 +124,8 @@ private[realtime] object RealtimePublicHttpLoad:
         s"by_region=${countersMap(initialClientsByRegion)}"
 
     def result: Result =
-      val durations = restDurationsNanos.iterator().asScala.map(_.longValue)
-        .toVector
-        .sorted
+      val durations =
+        restDurationsNanos.iterator().asScala.map(_.longValue).toVector.sorted
       val completed = restCompleted.sum()
       val seconds =
         (restFinishedAtNanos.get() - restStartedAtNanos.get()).toDouble / 1e9
@@ -166,7 +165,9 @@ private[realtime] object RealtimePublicHttpLoad:
     private def countersMap(
         values: ConcurrentHashMap[String, LongAdder]
     ): Map[String, Long] =
-      values.asScala.iterator.map { case (key, value) => key -> value.sum() }.toMap
+      values.asScala.iterator.map { case (key, value) =>
+        key -> value.sum()
+      }.toMap
 
   private final case class PartialFrame(
       event: Option[String] = None,
@@ -207,12 +208,18 @@ private[realtime] object RealtimePublicHttpLoad:
               val regionsUri = Uri.unsafeFromString(
                 s"${baseUri.renderString}/api/v1/regions"
               )
-              val vehiclesUri = Uri.unsafeFromString(
-                s"${baseUri.renderString}/api/v1/regions/${region.id.value}/vehicles"
-              ).withQueryParam("bbox", bounds).withQueryParam("limit", "100")
-              val streamUri = Uri.unsafeFromString(
-                s"${baseUri.renderString}/api/v1/regions/${region.id.value}/stream"
-              ).withQueryParam("bbox", bounds).withQueryParam("limit", "100")
+              val vehiclesUri = Uri
+                .unsafeFromString(
+                  s"${baseUri.renderString}/api/v1/regions/${region.id.value}/vehicles"
+                )
+                .withQueryParam("bbox", bounds)
+                .withQueryParam("limit", "100")
+              val streamUri = Uri
+                .unsafeFromString(
+                  s"${baseUri.renderString}/api/v1/regions/${region.id.value}/stream"
+                )
+                .withQueryParam("bbox", bounds)
+                .withQueryParam("limit", "100")
               for
                 regionStatus <- responseStatus(regionsUri).attempt
                 vehiclesStatus <- responseStatus(vehiclesUri).attempt
@@ -304,10 +311,12 @@ private[realtime] object RealtimePublicHttpLoad:
                   workResult <- work.attempt
                   _ <- restStop.complete(()).void
                   _ <- stop.complete(()).void
-                  _ <- clientFibers.parTraverse_(_.cancel).timeoutTo(
-                    10.seconds,
-                    IO.println("public_http_sse_cancel_timeout")
-                  )
+                  _ <- clientFibers
+                    .parTraverse_(_.cancel)
+                    .timeoutTo(
+                      10.seconds,
+                      IO.println("public_http_sse_cancel_timeout")
+                    )
                   restDrain <- restFiber.joinWithNever.attempt
                   loadResult <- IO(counters.result)
                   _ <- IO.println(
@@ -334,10 +343,12 @@ private[realtime] object RealtimePublicHttpLoad:
                 yield value -> loadResult).guarantee(
                   restStop.complete(()).void *>
                     stop.complete(()).void *>
-                    clientFibers.parTraverse_(_.cancel).timeoutTo(
-                      10.seconds,
-                      IO.println("public_http_sse_cleanup_timeout")
-                    ) *>
+                    clientFibers
+                      .parTraverse_(_.cancel)
+                      .timeoutTo(
+                        10.seconds,
+                        IO.println("public_http_sse_cleanup_timeout")
+                      ) *>
                     restFiber.cancel.timeoutTo(
                       5.seconds,
                       IO.println("public_http_rest_cancel_timeout")
@@ -346,7 +357,7 @@ private[realtime] object RealtimePublicHttpLoad:
               yield result
             }
           }
-        }
+      }
     }
 
   private def serverResource(
@@ -357,7 +368,10 @@ private[realtime] object RealtimePublicHttpLoad:
     val regions = RealtimePublisherFixtures.performanceRegions
     val networks = regions.map { region =>
       right(
-        Network.from(region.networkId, Some(region.name + " Performance Network"))
+        Network.from(
+          region.networkId,
+          Some(region.name + " Performance Network")
+        )
       )
     }
     val scopes = regions.map { region =>
@@ -442,9 +456,9 @@ private[realtime] object RealtimePublicHttpLoad:
         .withHttpApp(
           Kleisli[IO, Request[IO], Response[IO]] { request =>
             IO(counters.serverRequestsStarted.increment()) *>
-              routes.orNotFound(request).flatTap(_ =>
-                IO(counters.serverResponsesReady.increment())
-              )
+              routes
+                .orNotFound(request)
+                .flatTap(_ => IO(counters.serverResponsesReady.increment()))
           }
         )
         .build
@@ -464,9 +478,10 @@ private[realtime] object RealtimePublicHttpLoad:
     val bounds =
       s"${region.longitude - 0.1},${region.latitude - 0.1}," +
         s"${region.longitude + 0.1},${region.latitude + 0.1}"
-    val uri = Uri.unsafeFromString(
-      s"${baseUri.renderString}/api/v1/regions/${region.id.value}/stream"
-    )
+    val uri = Uri
+      .unsafeFromString(
+        s"${baseUri.renderString}/api/v1/regions/${region.id.value}/stream"
+      )
       .withQueryParam("bbox", bounds)
       .withQueryParam("limit", "100")
     var sawInitialSnapshot = false
@@ -481,7 +496,7 @@ private[realtime] object RealtimePublicHttpLoad:
     def retryAfter(delay: FiniteDuration, failures: Int): IO[Unit] =
       stop.tryGet.flatMap {
         case Some(_) => IO.unit
-        case None =>
+        case None    =>
           IO.sleep(delay) *> stop.tryGet.flatMap {
             case Some(_) => IO.unit
             case None    => connect(failures)
@@ -493,53 +508,57 @@ private[realtime] object RealtimePublicHttpLoad:
         var stopping = false
         var rejectedStatus = false
         IO(counters.sseRequestAttempts.increment()) *>
-          client.run(Request[IO](Method.GET, uri)).use { response =>
-            if response.status.code != 200 then
-              IO { rejectedStatus = true } *> response.body.compile.drain
-            else
-              val active = counters.activeSseClients.incrementAndGet()
-              counters.sseConnections.increment()
-              if connectedBefore then counters.sseReconnects.increment()
-              connectedBefore = true
-              updateMaximum(counters.peakActiveSseClients, active)
-              val body = consumeSseBody(
-                response.body,
-                clientId,
-                region.id.value,
-                counters,
-                () => sawInitialSnapshot,
-                value => sawInitialSnapshot = value,
-                clientsReady
-              )
-              val connectionEnd = IO.race(body, stop.get).flatMap {
-                  case Left(_) => IO.unit
+          client
+            .run(Request[IO](Method.GET, uri))
+            .use { response =>
+              if response.status.code != 200 then
+                IO { rejectedStatus = true } *> response.body.compile.drain
+              else
+                val active = counters.activeSseClients.incrementAndGet()
+                counters.sseConnections.increment()
+                if connectedBefore then counters.sseReconnects.increment()
+                connectedBefore = true
+                updateMaximum(counters.peakActiveSseClients, active)
+                val body = consumeSseBody(
+                  response.body,
+                  clientId,
+                  region.id.value,
+                  counters,
+                  () => sawInitialSnapshot,
+                  value => sawInitialSnapshot = value,
+                  clientsReady
+                )
+                val connectionEnd = IO.race(body, stop.get).flatMap {
+                  case Left(_)  => IO.unit
                   case Right(_) => IO { stopping = true }
                 }
-              connectionEnd.guarantee(
-                IO(counters.activeSseClients.decrementAndGet()).void
-              )
-          }.attempt.flatMap {
-            case Left(_) if stopping => IO.unit
-            case Left(_) =>
-              IO(counters.sseRequestFailures.increment()) *>
-                retryAfter(
-                  reconnectDelay(consecutiveFailures + 1),
-                  consecutiveFailures + 1
+                connectionEnd.guarantee(
+                  IO(counters.activeSseClients.decrementAndGet()).void
                 )
-            case Right(_) if stopping => IO.unit
-            case Right(_) if rejectedStatus =>
-              IO(counters.sseRequestFailures.increment()) *>
-                retryAfter(
-                  reconnectDelay(consecutiveFailures + 1),
-                  consecutiveFailures + 1
-                )
-            case Right(_) =>
-              IO(counters.sseRequestFailures.increment()) *>
-                retryAfter(
-                  reconnectDelay(consecutiveFailures + 1),
-                  consecutiveFailures + 1
-                )
-          }
+            }
+            .attempt
+            .flatMap {
+              case Left(_) if stopping => IO.unit
+              case Left(_)             =>
+                IO(counters.sseRequestFailures.increment()) *>
+                  retryAfter(
+                    reconnectDelay(consecutiveFailures + 1),
+                    consecutiveFailures + 1
+                  )
+              case Right(_) if stopping       => IO.unit
+              case Right(_) if rejectedStatus =>
+                IO(counters.sseRequestFailures.increment()) *>
+                  retryAfter(
+                    reconnectDelay(consecutiveFailures + 1),
+                    consecutiveFailures + 1
+                  )
+              case Right(_) =>
+                IO(counters.sseRequestFailures.increment()) *>
+                  retryAfter(
+                    reconnectDelay(consecutiveFailures + 1),
+                    consecutiveFailures + 1
+                  )
+            }
       }
 
     IO.sleep(SseConnectionStagger * clientId.toLong) *> connect(0)
@@ -555,79 +574,97 @@ private[realtime] object RealtimePublicHttpLoad:
   ): IO[Unit] =
     var partial = PartialFrame()
     var lastCursor = Option.empty[String]
-    body.through(text.utf8.decode).through(text.lines).evalMap { line =>
-      if line.isEmpty then
-        val frame = partial
-        partial = PartialFrame()
-        if frame.event.isEmpty then IO.unit
-        else
-          val rawJson = frame.data.mkString("\n")
-          val result = validateFrame(
-            expectedRegion,
-            frame.event.get,
-            frame.id.getOrElse(""),
-            rawJson,
-            lastCursor
-          )
-          result match
-            case Left(_) => IO(counters.invalidSseFrames.increment())
-            case Right(validated) =>
-              val validSnapshot = frame.event.contains("snapshot")
-              val first = validSnapshot && !hasInitialSnapshot()
-              if first then setInitialSnapshot(true)
-              lastCursor = validated.nextCursor.orElse(lastCursor)
-              val freshness = validated.asOf.map { timestamp =>
-                Math.max(0L, java.time.Duration.between(timestamp, Instant.now()).toNanos)
-              }
-              IO {
-                counters.sseFrames.increment()
-                frame.event.get match
-                  case "snapshot"         => counters.sseSnapshots.increment()
-                  case "delta"            => counters.sseDeltas.increment()
-                  case "resync_required"  => counters.sseResyncs.increment()
-                  case _                  => ()
-                counters.sseBytes.add(rawJson.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong)
-                counters.sseFramesByRegion
-                  .computeIfAbsent(expectedRegion, _ => new LongAdder)
-                  .increment()
-                freshness.foreach { age =>
-                  if age > FreshnessLimit.toNanos then
-                    counters.staleSseFrames.increment()
+    body
+      .through(text.utf8.decode)
+      .through(text.lines)
+      .evalMap { line =>
+        if line.isEmpty then
+          val frame = partial
+          partial = PartialFrame()
+          if frame.event.isEmpty then IO.unit
+          else
+            val rawJson = frame.data.mkString("\n")
+            val result = validateFrame(
+              expectedRegion,
+              frame.event.get,
+              frame.id.getOrElse(""),
+              rawJson,
+              lastCursor
+            )
+            result match
+              case Left(_)          => IO(counters.invalidSseFrames.increment())
+              case Right(validated) =>
+                val validSnapshot = frame.event.contains("snapshot")
+                val first = validSnapshot && !hasInitialSnapshot()
+                if first then setInitialSnapshot(true)
+                lastCursor = validated.nextCursor.orElse(lastCursor)
+                val freshness = validated.asOf.map { timestamp =>
+                  Math.max(
+                    0L,
+                    java.time.Duration.between(timestamp, Instant.now()).toNanos
+                  )
                 }
-              } *> (if first then
-                     IO.delay(
-                       counters.firstFrameClients.add(Integer.valueOf(clientId))
-                     ).flatMap { added =>
-                       if added then
-                         IO(
-                           counters.initialClientsByRegion
-                             .computeIfAbsent(expectedRegion, _ => new LongAdder)
-                             .increment()
-                         ) *> (if counters.firstFrameClients.size() == SseClients
-                               then clientsReady.complete(()).void
-                               else IO.unit)
-                       else IO.unit
-                     }
-                   else IO.unit) *>
-                (if clientId % SlowReaderEvery == 0 then
-                   IO.sleep(SlowReaderDelay)
-                 else IO.unit)
-      else if line.startsWith(":") then IO.unit
-      else
-        val next =
-          if line.startsWith("event:") then
-            partial.copy(event = Some(line.drop(6).trim))
-          else if line.startsWith("id:") then
-            partial.copy(id = Some(line.drop(3).trim))
-          else if line.startsWith("data:") then
-            partial.copy(data = partial.data :+ line.drop(5).trim)
-          else partial
-        if next.data.map(_.length).sum > 1024 * 1024 then
-          IO(counters.invalidSseFrames.increment()) *> IO {
-            partial = PartialFrame()
-          }
-        else IO { partial = next }
-    }.compile.drain
+                IO {
+                  counters.sseFrames.increment()
+                  frame.event.get match
+                    case "snapshot"        => counters.sseSnapshots.increment()
+                    case "delta"           => counters.sseDeltas.increment()
+                    case "resync_required" => counters.sseResyncs.increment()
+                    case _                 => ()
+                  counters.sseBytes.add(
+                    rawJson
+                      .getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                      .length
+                      .toLong
+                  )
+                  counters.sseFramesByRegion
+                    .computeIfAbsent(expectedRegion, _ => new LongAdder)
+                    .increment()
+                  freshness.foreach { age =>
+                    if age > FreshnessLimit.toNanos then
+                      counters.staleSseFrames.increment()
+                  }
+                } *> (if first then
+                        IO.delay(
+                          counters.firstFrameClients
+                            .add(Integer.valueOf(clientId))
+                        ).flatMap { added =>
+                          if added then
+                            IO(
+                              counters.initialClientsByRegion
+                                .computeIfAbsent(
+                                  expectedRegion,
+                                  _ => new LongAdder
+                                )
+                                .increment()
+                            ) *> (if counters.firstFrameClients
+                                      .size() == SseClients
+                                  then clientsReady.complete(()).void
+                                  else IO.unit)
+                          else IO.unit
+                        }
+                      else IO.unit) *>
+                  (if clientId % SlowReaderEvery == 0 then
+                     IO.sleep(SlowReaderDelay)
+                   else IO.unit)
+        else if line.startsWith(":") then IO.unit
+        else
+          val next =
+            if line.startsWith("event:") then
+              partial.copy(event = Some(line.drop(6).trim))
+            else if line.startsWith("id:") then
+              partial.copy(id = Some(line.drop(3).trim))
+            else if line.startsWith("data:") then
+              partial.copy(data = partial.data :+ line.drop(5).trim)
+            else partial
+          if next.data.map(_.length).sum > 1024 * 1024 then
+            IO(counters.invalidSseFrames.increment()) *> IO {
+              partial = PartialFrame()
+            }
+          else IO { partial = next }
+      }
+      .compile
+      .drain
 
   private[realtime] def validateFrame(
       expectedRegion: String,
@@ -653,9 +690,17 @@ private[realtime] object RealtimePublicHttpLoad:
           event match
             case "snapshot" =>
               for
-                cursorValue <- cursor.get[String]("snapshotCursor").leftMap(_.getMessage)
-                _ <- Either.cond(cursorValue == id, (), "snapshot cursor mismatch")
-                complete <- cursor.get[Boolean]("complete").leftMap(_.getMessage)
+                cursorValue <- cursor
+                  .get[String]("snapshotCursor")
+                  .leftMap(_.getMessage)
+                _ <- Either.cond(
+                  cursorValue == id,
+                  (),
+                  "snapshot cursor mismatch"
+                )
+                complete <- cursor
+                  .get[Boolean]("complete")
+                  .leftMap(_.getMessage)
                 status <- cursor.get[String]("status").leftMap(_.getMessage)
                 _ <- Either.cond(
                   complete && status == "available",
@@ -664,26 +709,39 @@ private[realtime] object RealtimePublicHttpLoad:
                 )
                 _ <- cursor.get[Vector[Json]]("vehicles").leftMap(_.getMessage)
                 asOf <- cursor.get[String]("asOf").leftMap(_.getMessage)
-                timestamp <- Either.catchNonFatal(Instant.parse(asOf)).leftMap(_.getMessage)
+                timestamp <- Either
+                  .catchNonFatal(Instant.parse(asOf))
+                  .leftMap(_.getMessage)
               yield ValidatedFrame(Some(timestamp), Some(cursorValue))
             case "delta" =>
               for
-                fromCursor <- cursor.get[String]("fromCursor").leftMap(_.getMessage)
-                cursorValue <- cursor.get[String]("toCursor").leftMap(_.getMessage)
+                fromCursor <- cursor
+                  .get[String]("fromCursor")
+                  .leftMap(_.getMessage)
+                cursorValue <- cursor
+                  .get[String]("toCursor")
+                  .leftMap(_.getMessage)
                 _ <- Either.cond(
                   cursorValue == id && previousCursor.contains(fromCursor),
                   (),
                   "delta cursor sequence has a gap"
                 )
                 _ <- cursor.get[Vector[Json]]("upserts").leftMap(_.getMessage)
-                _ <- cursor.get[Vector[String]]("removedVehicleIds").leftMap(_.getMessage)
+                _ <- cursor
+                  .get[Vector[String]]("removedVehicleIds")
+                  .leftMap(_.getMessage)
                 asOf <- cursor.get[String]("asOf").leftMap(_.getMessage)
-                timestamp <- Either.catchNonFatal(Instant.parse(asOf)).leftMap(_.getMessage)
+                timestamp <- Either
+                  .catchNonFatal(Instant.parse(asOf))
+                  .leftMap(_.getMessage)
               yield ValidatedFrame(Some(timestamp), Some(cursorValue))
             case "resync_required" =>
-              cursor.get[String]("reason").leftMap(_.getMessage).as(
-                ValidatedFrame(None, Some(id))
-              )
+              cursor
+                .get[String]("reason")
+                .leftMap(_.getMessage)
+                .as(
+                  ValidatedFrame(None, Some(id))
+                )
             case _ => Left("unsupported SSE event")
         }
       }
@@ -710,9 +768,9 @@ private[realtime] object RealtimePublicHttpLoad:
           val completed = counters.restCompleted.sum()
           val failed = counters.restFailed.sum()
           val skipped = counters.restSkippedForCapacity.sum()
-          val failureKinds = counters.restFailureKinds.asScala.iterator
-            .map { case (kind, count) => kind -> count.sum() }
-            .toMap
+          val failureKinds = counters.restFailureKinds.asScala.iterator.map {
+            case (kind, count) => kind -> count.sum()
+          }.toMap
           IO.println(
             s"public_http_rest_drain_timeout active=$activeRequests offered=$offered " +
               s"issued=$issued completed=$completed failed=$failed skipped=$skipped " +
@@ -720,13 +778,13 @@ private[realtime] object RealtimePublicHttpLoad:
           ) *> IO.println(
             s"public_http_rest_drain_sse ${counters.readinessSummary}"
           ) *>
-          IO.raiseError(
-            new java.util.concurrent.TimeoutException(
-              "REST requests did not drain: active=" + activeRequests +
-                " issued=" + issued + " completed=" + completed +
-                " failed=" + failed
+            IO.raiseError(
+              new java.util.concurrent.TimeoutException(
+                "REST requests did not drain: active=" + activeRequests +
+                  " issued=" + issued + " completed=" + completed +
+                  " failed=" + failed
+              )
             )
-          )
         }
       )
     def request(index: Long, scheduledAt: FiniteDuration): IO[Unit] =
@@ -736,9 +794,10 @@ private[realtime] object RealtimePublicHttpLoad:
       val bounds =
         s"${region.longitude - 0.1},${region.latitude - 0.1}," +
           s"${region.longitude + 0.1},${region.latitude + 0.1}"
-      val uri = Uri.unsafeFromString(
-        s"${baseUri.renderString}/api/v1/regions/${region.id.value}/vehicles"
-      )
+      val uri = Uri
+        .unsafeFromString(
+          s"${baseUri.renderString}/api/v1/regions/${region.id.value}/vehicles"
+        )
         .withQueryParam("bbox", bounds)
         .withQueryParam("limit", "100")
       for
@@ -752,24 +811,33 @@ private[realtime] object RealtimePublicHttpLoad:
           Math.max(0L, (started - scheduledAt).toNanos),
           (previous, current) => Math.max(previous, current)
         )
-        result <- client.run(Request[IO](Method.GET, uri)).use { response =>
-          response.body.through(text.utf8.decode).compile.string.map { body =>
-            val validBody =
-              parse(body).toOption.exists { json =>
-                val data = json.hcursor.downField("data")
-                data.get[Int]("schemaVersion").toOption.contains(1) &&
-                data.get[String]("regionId").toOption.contains(region.id.value) &&
-                data.get[Boolean]("complete").toOption.contains(true) &&
-                data.get[String]("status").toOption.contains("available") &&
-                data.get[Vector[Json]]("vehicles").isRight
-              }
-            (
-              response.status.code,
-              validBody,
-              body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong
-            )
+        result <- client
+          .run(Request[IO](Method.GET, uri))
+          .use { response =>
+            response.body.through(text.utf8.decode).compile.string.map { body =>
+              val validBody =
+                parse(body).toOption.exists { json =>
+                  val data = json.hcursor.downField("data")
+                  data.get[Int]("schemaVersion").toOption.contains(1) &&
+                  data
+                    .get[String]("regionId")
+                    .toOption
+                    .contains(region.id.value) &&
+                  data.get[Boolean]("complete").toOption.contains(true) &&
+                  data.get[String]("status").toOption.contains("available") &&
+                  data.get[Vector[Json]]("vehicles").isRight
+                }
+              (
+                response.status.code,
+                validBody,
+                body
+                  .getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                  .length
+                  .toLong
+              )
+            }
           }
-        }.attempt
+          .attempt
         finished <- IO.monotonic
         _ <- IO {
           result match
@@ -789,7 +857,10 @@ private[realtime] object RealtimePublicHttpLoad:
             case Left(error) =>
               counters.restFailed.increment()
               counters.restFailureKinds
-                .computeIfAbsent(error.getClass.getSimpleName, _ => new LongAdder)
+                .computeIfAbsent(
+                  error.getClass.getSimpleName,
+                  _ => new LongAdder
+                )
                 .increment()
         }
       yield ()
@@ -816,13 +887,15 @@ private[realtime] object RealtimePublicHttpLoad:
                         case true =>
                           IO(counters.restIssued.increment()) *>
                             IO(active.incrementAndGet()) *>
-                            supervisor.supervise(
-                              request(index, scheduledAt)
-                                .guarantee(
-                                  slots.release *>
-                                    IO(active.decrementAndGet()).void
-                                )
-                            ).void *> loop(index + 1L, scheduledStart)
+                            supervisor
+                              .supervise(
+                                request(index, scheduledAt)
+                                  .guarantee(
+                                    slots.release *>
+                                      IO(active.decrementAndGet()).void
+                                  )
+                              )
+                              .void *> loop(index + 1L, scheduledStart)
                       }
                 }
             }
@@ -844,7 +917,10 @@ private[realtime] object RealtimePublicHttpLoad:
   }
 
   private def right[A](value: Either[?, A]): A =
-    value.fold(error => throw new IllegalArgumentException(error.toString), identity)
+    value.fold(
+      error => throw new IllegalArgumentException(error.toString),
+      identity
+    )
 
   private def updateMaximum(value: AtomicInteger, candidate: Int): Unit =
     var previous = value.get()

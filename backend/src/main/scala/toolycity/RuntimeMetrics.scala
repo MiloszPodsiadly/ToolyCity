@@ -1282,6 +1282,7 @@ object RuntimeMetrics:
     "realtime_vehicle_snapshot_write",
     "realtime_receipt_insert",
     "realtime_receipt_capacity_batch",
+    "realtime_batch_advisory_lock_acquisition",
     "trip_lifecycle_finalization",
     "retention_cleanup",
     "receipt_cleanup_sweep",

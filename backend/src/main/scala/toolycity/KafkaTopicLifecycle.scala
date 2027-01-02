@@ -63,6 +63,10 @@ private[toolycity] object KafkaTopicLifecycle:
     "segment.ms",
     "compression.type"
   )
+  private val RetentionLimits = Vector(
+    "retention.ms" -> ((spec: KafkaTopicSpec) => spec.retentionMs),
+    "retention.bytes" -> ((spec: KafkaTopicSpec) => spec.retentionBytes)
+  )
 
   private val baseSpecs: Vector[KafkaTopicSpec] = Vector(
     KafkaTopicSpec(
@@ -112,6 +116,28 @@ private[toolycity] object KafkaTopicLifecycle:
 
   val specs: Vector[KafkaTopicSpec] = specsFor(1.toShort)
   val topicNames: Set[String] = specs.map(_.name).toSet
+
+  private[toolycity] def retentionShrinkFailure(
+      spec: KafkaTopicSpec,
+      current: Map[String, String]
+  ): Option[String] =
+    RetentionLimits.iterator
+      .flatMap { case (key, expected) =>
+        current
+          .get(key)
+          .filter(_ != null)
+          .flatMap(value => Try(value.toLong).toOption) match
+          case None =>
+            Some(s"Kafka topic ${spec.name} has unverifiable $key")
+          case Some(actual) if actual < 0L || actual > expected(spec) =>
+            Some(
+              s"Kafka topic ${spec.name} $key decrease requires explicit administration"
+            )
+          case Some(_) => None
+      }
+      .take(1)
+      .toVector
+      .headOption
 
   def estimatedFootprintBytes(
       values: Vector[KafkaTopicSpec]
@@ -252,7 +278,20 @@ private[toolycity] object KafkaTopicLifecycle:
           validationKeys
         )
       }
+      retentionShrink = plan.flatMap { spec =>
+        val resource = new ConfigResource(ConfigResource.Type.TOPIC, spec.name)
+        val current = configs
+          .get(resource)
+          .toVector
+          .flatten
+          .map(entry => entry.name() -> entry.value())
+          .toMap
+        retentionShrinkFailure(spec, current)
+      }
       _ <- failures.headOption.traverse_ { failure =>
+        IO.raiseError(new KafkaTopicLifecycleFailure(failure))
+      }
+      _ <- retentionShrink.headOption.traverse_ { failure =>
         IO.raiseError(new KafkaTopicLifecycleFailure(failure))
       }
       updates = plan.flatMap { spec =>

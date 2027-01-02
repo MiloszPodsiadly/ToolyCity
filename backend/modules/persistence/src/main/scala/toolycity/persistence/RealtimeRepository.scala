@@ -1310,6 +1310,7 @@ final class RealtimeRepository private (
       snapshot: FeedSnapshot[VehicleObservation],
       updateMode: SnapshotUpdateMode,
       records: Vector[AdmittedFeedRecord[VehicleObservation]],
+      ensuredPartitionDays: scala.collection.mutable.Set[LocalDate],
       authorizedScopeId: Option[Long] = None
   ): (RealtimeWriteResult, Vector[(String, String, String, Long)]) =
     val scopeId = authorizedScopeId.getOrElse {
@@ -1356,8 +1357,11 @@ final class RealtimeRepository private (
       requireTimestampPrecision(Some(snapshot.receivedAt))
       requireLocalTimestampPrecision(metadata.unresolvedObservedAt)
 
-      if !ensurePartition(connection, metadata.receivedAt) then
-        throw new RealtimePersistenceRejected(PartitionOutOfRange)
+      val receivedDay = metadata.receivedAt.atZone(ZoneOffset.UTC).toLocalDate
+      if !ensuredPartitionDays.contains(receivedDay) then
+        if !ensurePartition(connection, metadata.receivedAt) then
+          throw new RealtimePersistenceRejected(PartitionOutOfRange)
+        ensuredPartitionDays.add(receivedDay)
 
       observation.vehicleId match
         case Some(vehicleId) =>
@@ -1515,6 +1519,48 @@ final class RealtimeRepository private (
                       VehicleScopeAuthorizationKey,
                       Long
                     ]
+                  val ensuredPartitionDays =
+                    scala.collection.mutable.HashSet.empty[LocalDate]
+                  prepared
+                    .groupBy(vehicleScopeAuthorizationKey)
+                    .toVector
+                    .sortBy { case (key, _) =>
+                      vehicleScopeAuthorizationSortKey(key)
+                    }
+                    .foreach { case (key, eventsForAuthorization) =>
+                      val representative = eventsForAuthorization.head
+                      scopeAuthorizationCache.put(
+                        key,
+                        measuredDatabaseStage(
+                          "realtime_vehicle_scope_authorization"
+                        ) {
+                          lockAndAuthorizeVehicleSnapshot(
+                            connection,
+                            representative.snapshot,
+                            representative.records
+                          )
+                        }
+                      )
+                    }
+                  val batchAdvisoryKeys = prepared.flatMap { event =>
+                    val (transportKey, logicalKey) = receiptIdentityLockKeys(
+                      event.snapshot,
+                      event.validated
+                    )
+                    val lifecycleKey = event.records.head.value.tripReference
+                      .flatMap { reference =>
+                        reference.status match
+                          case TripReferenceStatus.Resolved(key) =>
+                            Some(tripLifecycleIdentity(key))
+                          case _ => None
+                      }
+                    Vector(transportKey, logicalKey) ++ lifecycleKey
+                  }
+                  measuredDatabaseStage(
+                    "realtime_batch_advisory_lock_acquisition"
+                  ) {
+                    lockRealtimeAdvisoryKeys(connection, batchAdvisoryKeys)
+                  }
                   val identityCapacityIncrements =
                     scala.collection.mutable.ArrayBuffer.empty[
                       (String, String, String, Long)
@@ -1535,6 +1581,7 @@ final class RealtimeRepository private (
                       event,
                       reservationsByLane(storageLane(event.identity)),
                       scopeAuthorizationCache,
+                      ensuredPartitionDays,
                       receiptCapacityCharges,
                       identityCapacityIncrements,
                       storageReservationCharges
@@ -1601,6 +1648,7 @@ final class RealtimeRepository private (
         VehicleScopeAuthorizationKey,
         Long
       ],
+      ensuredPartitionDays: scala.collection.mutable.Set[LocalDate],
       receiptCapacityCharges: ReceiptCapacityCharges,
       identityCapacityIncrements: scala.collection.mutable.ArrayBuffer[
         (String, String, String, Long)
@@ -1610,20 +1658,13 @@ final class RealtimeRepository private (
     val snapshot = event.snapshot
     val records = event.records
     val validated = event.validated
-    val authorizationKey = VehicleScopeAuthorizationKey(
-      snapshot.scope,
-      event.updateMode,
-      requiredIdentityRoles(records)
-    )
-    val scopeId = scopeAuthorizationCache.getOrElseUpdate(
+    val authorizationKey = vehicleScopeAuthorizationKey(event)
+    val scopeId = scopeAuthorizationCache.getOrElse(
       authorizationKey,
-      measuredDatabaseStage("realtime_vehicle_scope_authorization") {
-        lockAndAuthorizeVehicleSnapshot(connection, snapshot, records)
-      }
+      throw new IllegalStateException(
+        "vehicle batch authorization was not prepared"
+      )
     )
-    measuredDatabaseStage("realtime_receipt_identity_lock") {
-      lockReceiptIdentities(connection, snapshot, validated)
-    }
     val eventDecision = measuredDatabaseStage(
       "realtime_vehicle_receipt_decision"
     ) {
@@ -1728,6 +1769,7 @@ final class RealtimeRepository private (
                   scopeId,
                   validated,
                   reservation,
+                  ensuredPartitionDays,
                   receiptCapacityCharges,
                   identityCapacityIncrements,
                   storageReservationCharges
@@ -1741,6 +1783,7 @@ final class RealtimeRepository private (
       scopeId: Long,
       identity: ValidatedRealtimeEventIdentity,
       reservation: RealtimeStorageReservation,
+      ensuredPartitionDays: scala.collection.mutable.Set[LocalDate],
       receiptCapacityCharges: ReceiptCapacityCharges,
       capacityIncrements: scala.collection.mutable.ArrayBuffer[
         (String, String, String, Long)
@@ -1753,7 +1796,6 @@ final class RealtimeRepository private (
         case TripReferenceStatus.Resolved(key) => Some(key)
         case _                                 => None
     }
-    lifecycleKey.foreach(lockTripLifecycleIdentity(connection, _))
     val lifecycleState = lifecycleKey.flatMap(key =>
       readTripLifecycleState(connection, key, lockRow = true)
     )
@@ -1818,6 +1860,7 @@ final class RealtimeRepository private (
             snapshot,
             updateMode,
             records,
+            ensuredPartitionDays,
             Some(scopeId)
           )
         }
@@ -1860,15 +1903,14 @@ final class RealtimeRepository private (
       if storedOutcome == "stale" then RealtimeProcessingOutcome.Stale
       else RealtimeProcessingOutcome.Applied(write)
 
-  private def lockTripLifecycleIdentity(
+  private def lockTripLifecycleIdentities(
       connection: Connection,
-      key: TripInstanceKey
+      keys: Iterable[TripInstanceKey]
   ): Unit =
-    val identity = tripLifecycleIdentity(key)
-    query(
+    lockRealtimeAdvisoryKeys(
       connection,
-      "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))"
-    )(_.setString(1, identity))(_ => ()).headOption
+      keys.iterator.map(tripLifecycleIdentity).toVector
+    )
 
   private def tripLifecycleIdentity(key: TripInstanceKey): String =
     val occurrence = key.occurrence match
@@ -4077,7 +4119,7 @@ final class RealtimeRepository private (
         key -> cancellationByKey.getOrElse(key, entity)
       }
       .sortBy(pair => tripLifecycleIdentity(pair._1))
-    ordered.foreach(pair => lockTripLifecycleIdentity(connection, pair._1))
+    lockTripLifecycleIdentities(connection, ordered.map(_._1))
     val acceptedAt =
       query(connection, "SELECT transaction_timestamp()")(_ => ())(
         _.getTimestamp(1).toInstant
@@ -5823,15 +5865,20 @@ final class RealtimeRepository private (
           if remaining > 0 then deleteFrom(table, remaining)
         }
 
-        deletedByLane.foreach { case (lane, (rows, bytes)) =>
-          adjustReceiptCapacity(
-            connection,
-            shardId,
-            -rows,
-            -bytes,
-            lane
-          )
+        val capacityDeltas = deletedByLane.toVector.map {
+          case (lane, (rows, bytes)) =>
+            (shardId, lane, -rows, -bytes)
         }
+        if capacityDeltas.nonEmpty then
+          measuredDatabaseStage("realtime_receipt_capacity_batch") {
+            applyReceiptCapacityDeltas(
+              connection,
+              capacityDeltas,
+              new IllegalStateException(
+                "realtime receipt cleanup capacity accounting is inconsistent"
+              )
+            )
+          }
         val remainingWork = receiptCleanupRemainder(connection, shardId, cutoff)
         val capacity = query(
           connection,
@@ -6452,14 +6499,16 @@ final class RealtimeRepository private (
       connection: Connection,
       charges: ReceiptCapacityCharges
   ): Unit =
-    // Apply capacity updates after all receipt rows are written so shard locks
-    // are held only during the final, deterministic part of the batch transaction.
-    charges.toVector
-      .sortBy { case ((shardId, lane), _) => (shardId, lane.toString) }
-      .foreach { case ((shardId, lane), (rows, bytes)) =>
-        measuredDatabaseStage("realtime_receipt_capacity_batch") {
-          addReceiptCapacity(connection, shardId, rows, bytes, lane)
-        }
+    val deltas = charges.toVector.map { case ((shardId, lane), (rows, bytes)) =>
+      (shardId, lane, rows, bytes)
+    }
+    if deltas.nonEmpty then
+      measuredDatabaseStage("realtime_receipt_capacity_batch") {
+        applyReceiptCapacityDeltas(
+          connection,
+          deltas,
+          new RealtimeReceiptCapacityExceeded
+        )
       }
 
   private def processingOutcome(value: String): RealtimeProcessingOutcome =
@@ -6474,10 +6523,12 @@ final class RealtimeRepository private (
         throw new IllegalStateException("stored realtime outcome is invalid")
 
   private def lockReceiptShard(connection: Connection, shardId: Int): Unit =
+    // Cleanup only changes counters. V45 moved child foreign keys off this row,
+    // so the weaker lock protects accounting without blocking FK key-share locks.
     val found = query(
       connection,
       """SELECT shard_id FROM toolycity.realtime_receipt_budget
-        |WHERE shard_id = ? FOR UPDATE""".stripMargin
+        |WHERE shard_id = ? FOR NO KEY UPDATE""".stripMargin
     )(_.setInt(1, shardId))(_.getInt(1)).nonEmpty
     if !found then
       throw new IllegalStateException("realtime receipt budget is unavailable")
@@ -6504,28 +6555,75 @@ final class RealtimeRepository private (
     s"transport|$scopeKey|${identity.eventId.length}:${identity.eventId}" ->
       s"logical|$scopeKey|${identity.logicalMeasurementId.length}:${identity.logicalMeasurementId}"
 
+  private def vehicleScopeAuthorizationKey(
+      event: PreparedVehicleEvent
+  ): VehicleScopeAuthorizationKey =
+    VehicleScopeAuthorizationKey(
+      event.snapshot.scope,
+      event.updateMode,
+      requiredIdentityRoles(event.records)
+    )
+
+  private def vehicleScopeAuthorizationSortKey(
+      key: VehicleScopeAuthorizationKey
+  ): String =
+    val scope = key.scope
+    val (namespaceKind, namespaceValue) = namespace(scope.identityNamespace)
+    val mode = scope.mode.map(modeCode)
+    val scopeParts = Vector(
+      Some(scope.datasetId.providerId.value),
+      Some(scope.datasetId.value),
+      Some(scope.feedId.value),
+      Some(namespaceKind),
+      Some(namespaceValue),
+      scope.region.map(_.value),
+      scope.network.map(_.value),
+      mode.map(_._1),
+      mode.flatMap(_._2),
+      Some(capabilityCode(scope.capability)),
+      Some(
+        key.updateMode match
+          case SnapshotUpdateMode.Full  => "full"
+          case SnapshotUpdateMode.Delta => "delta"
+      )
+    ).map(_.fold("-")(value => s"${value.length}:$value")).mkString("|")
+    val roleParts = key.requirements.toVector
+      .map { requirement =>
+        val (kind, value) = namespace(requirement.namespace)
+        val role = requirement.role.toString.toLowerCase(java.util.Locale.ROOT)
+        s"${kind.length}:$kind|${value.length}:$value|${role.length}:$role"
+      }
+      .sorted
+      .mkString(";")
+    s"$scopeParts|$roleParts"
+
+  private def lockRealtimeAdvisoryKeys(
+      connection: Connection,
+      keys: Iterable[String]
+  ): Unit =
+    val distinctKeys = keys.iterator.toVector.distinct
+    if distinctKeys.nonEmpty then
+      if distinctKeys.size > 256 then
+        throw new IllegalArgumentException(
+          "realtime advisory lock batch exceeds its bound"
+        )
+      val values = distinctKeys.map(_ => "?::text").mkString(", ")
+      query(
+        connection,
+        s"SELECT toolycity.lock_realtime_advisory_keys(ARRAY[$values])"
+      ) { statement =>
+        distinctKeys.zipWithIndex.foreach { case (key, index) =>
+          statement.setString(index + 1, key)
+        }
+      }(_ => ())
+
   private def lockReceiptIdentities(
       connection: Connection,
       snapshot: FeedSnapshot[?],
       identity: ValidatedRealtimeEventIdentity
   ): Unit =
     val (transportKey, logicalKey) = receiptIdentityLockKeys(snapshot, identity)
-    query(
-      connection,
-      """WITH lock_keys AS MATERIALIZED (
-        |  SELECT hashtextextended(lock_key, 0) AS lock_key
-        |  FROM (VALUES (?::text), (?::text)) AS input_keys(lock_key)
-        |), ordered_lock_keys AS MATERIALIZED (
-        |  SELECT lock_key FROM lock_keys ORDER BY lock_key
-        |)
-        |SELECT pg_advisory_xact_lock(lock_key)
-        |FROM ordered_lock_keys
-        |ORDER BY lock_key""".stripMargin
-    ) { statement =>
-      statement.setString(1, transportKey)
-      statement.setString(2, logicalKey)
-    }(_.getObject(1))
-    ()
+    lockRealtimeAdvisoryKeys(connection, Vector(transportKey, logicalKey))
 
   private def addReceiptCapacity(
       connection: Connection,
@@ -6534,57 +6632,129 @@ final class RealtimeRepository private (
       bytes: Long,
       lane: RealtimeReceiptCapacityLane
   ): Unit =
-    val laneColumn = RealtimeReceiptLimits.laneColumn(lane)
-    val laneLimit = RealtimeReceiptLimits.laneLimit(lane)
-    if rows <= 0 || bytes != rows.toLong * RealtimeReceiptLimits.RowBytes then
+    if rows <= 0 then
       throw new IllegalArgumentException(
         "realtime receipt capacity charge is invalid"
       )
-    val changed = executeUpdate(
-      connection,
-      s"""UPDATE toolycity.realtime_receipt_budget
-         |SET retained_rows = retained_rows + ?,
-         |    retained_bytes = retained_bytes + ?,
-         |    $laneColumn = $laneColumn + ?
-         |WHERE shard_id = ? AND retained_rows <= ? - ?
-         |  AND retained_bytes <= ? - ? AND $laneColumn <= ? - ?""".stripMargin
-    ) { statement =>
-      statement.setInt(1, rows)
-      statement.setLong(2, bytes)
-      statement.setInt(3, rows)
-      statement.setInt(4, shardId)
-      statement.setInt(5, RealtimeReceiptLimits.RowsPerShard)
-      statement.setInt(6, rows)
-      statement.setLong(7, RealtimeReceiptLimits.BytesPerShard)
-      statement.setLong(8, bytes)
-      statement.setInt(9, laneLimit)
-      statement.setInt(10, rows)
+    measuredDatabaseStage("realtime_receipt_capacity_batch") {
+      applyReceiptCapacityDeltas(
+        connection,
+        Vector((shardId, lane, rows, bytes)),
+        new RealtimeReceiptCapacityExceeded
+      )
     }
-    if changed != 1 then throw new RealtimeReceiptCapacityExceeded
 
-  private def adjustReceiptCapacity(
+  private def applyReceiptCapacityDeltas(
       connection: Connection,
-      shardId: Int,
-      rows: Int,
-      bytes: Long,
-      lane: RealtimeReceiptCapacityLane
+      deltas: Vector[(Int, RealtimeReceiptCapacityLane, Int, Long)],
+      capacityError: => Throwable
   ): Unit =
-    val laneColumn = RealtimeReceiptLimits.laneColumn(lane)
-    val changed = executeUpdate(
-      connection,
-      s"""UPDATE toolycity.realtime_receipt_budget
-         |SET retained_rows = retained_rows + ?,
-         |    retained_bytes = retained_bytes + ?,
-         |    $laneColumn = $laneColumn + ?
-         |WHERE shard_id = ?""".stripMargin
-    ) { statement =>
-      statement.setInt(1, rows)
-      statement.setLong(2, bytes)
-      statement.setInt(3, rows)
-      statement.setInt(4, shardId)
-    }
-    if changed != 1 then
-      throw new IllegalStateException("realtime receipt budget is unavailable")
+    if deltas.nonEmpty then
+      deltas.foreach { case (shardId, _, rows, bytes) =>
+        if shardId < 0 || shardId >= RealtimeReceiptLimits.Shards ||
+          rows == 0 ||
+          bytes != Math.multiplyExact(
+            rows.toLong,
+            RealtimeReceiptLimits.RowBytes
+          )
+        then
+          throw new IllegalArgumentException(
+            "realtime receipt capacity delta is invalid"
+          )
+      }
+      // Prelock each affected shard in ascending order, then update all counters
+      // in one statement. A failed shard count throws inside the outer writer
+      // transaction, rolling back any capacity rows the statement updated.
+      val valueRows = Vector.fill(deltas.size)("(?, ?, ?, ?)").mkString(", ")
+      val sql =
+        s"""WITH input (shard_id, lane_code, rows_delta, bytes_delta) AS (
+           |  VALUES $valueRows
+           |), by_shard AS MATERIALIZED (
+           |  SELECT shard_id,
+           |         sum(rows_delta)::integer AS rows_delta,
+           |         sum(bytes_delta)::bigint AS bytes_delta,
+           |         COALESCE(sum(rows_delta) FILTER (
+           |           WHERE lane_code = 'vehicle_positions'
+           |         ), 0)::integer AS vehicle_rows_delta,
+           |         COALESCE(sum(rows_delta) FILTER (
+           |           WHERE lane_code = 'trip_updates'
+           |         ), 0)::integer AS trip_update_rows_delta,
+           |         COALESCE(sum(rows_delta) FILTER (
+           |           WHERE lane_code = 'service_alerts'
+           |         ), 0)::integer AS service_alert_rows_delta,
+           |         COALESCE(sum(rows_delta) FILTER (
+           |           WHERE lane_code = 'terminal_rejection'
+           |         ), 0)::integer AS terminal_rejection_rows_delta
+           |  FROM input
+           |  GROUP BY shard_id
+           |), locked_shards AS MATERIALIZED (
+           |  SELECT budget.shard_id
+           |  FROM toolycity.realtime_receipt_budget AS budget
+           |  JOIN by_shard AS charge USING (shard_id)
+           |  ORDER BY budget.shard_id
+           |  FOR NO KEY UPDATE OF budget
+           |), updated AS (
+           |  UPDATE toolycity.realtime_receipt_budget AS budget
+           |  SET retained_rows = (
+           |        budget.retained_rows::bigint + charge.rows_delta
+           |      )::integer,
+           |      retained_bytes = budget.retained_bytes + charge.bytes_delta,
+           |      retained_vehicle_rows =
+           |        budget.retained_vehicle_rows + charge.vehicle_rows_delta,
+           |      retained_trip_update_rows =
+           |        budget.retained_trip_update_rows + charge.trip_update_rows_delta,
+           |      retained_service_alert_rows =
+           |        budget.retained_service_alert_rows + charge.service_alert_rows_delta,
+           |      retained_terminal_rejection_rows =
+           |        budget.retained_terminal_rejection_rows +
+           |          charge.terminal_rejection_rows_delta
+           |  FROM by_shard AS charge
+           |  WHERE budget.shard_id = charge.shard_id
+           |    AND EXISTS (
+           |      SELECT 1 FROM locked_shards
+           |      WHERE locked_shards.shard_id = budget.shard_id
+           |    )
+           |    AND budget.retained_rows::bigint + charge.rows_delta
+           |      BETWEEN 0 AND ${RealtimeReceiptLimits.RowsPerShard}
+           |    AND budget.retained_bytes + charge.bytes_delta
+           |      BETWEEN 0 AND ${RealtimeReceiptLimits.BytesPerShard}::bigint
+           |    AND budget.retained_vehicle_rows::bigint + charge.vehicle_rows_delta
+           |      BETWEEN 0 AND ${RealtimeReceiptLimits.VehicleRowsPerShard}
+           |    AND budget.retained_trip_update_rows::bigint +
+           |          charge.trip_update_rows_delta
+           |      BETWEEN 0 AND ${RealtimeReceiptLimits.TripUpdateRowsPerShard}
+           |    AND budget.retained_service_alert_rows::bigint +
+           |          charge.service_alert_rows_delta
+           |      BETWEEN 0 AND ${RealtimeReceiptLimits.ServiceAlertRowsPerShard}
+           |    AND budget.retained_terminal_rejection_rows::bigint +
+           |          charge.terminal_rejection_rows_delta
+           |      BETWEEN 0 AND ${RealtimeReceiptLimits.TerminalRejectionRowsPerShard}
+           |  RETURNING budget.shard_id
+           |)
+           |SELECT (SELECT count(*) FROM by_shard)::integer,
+           |       (SELECT count(*) FROM updated)::integer""".stripMargin
+      val (expectedShards, updatedShards) =
+        Using.resource(connection.prepareStatement(sql)) { statement =>
+          deltas.zipWithIndex.foreach {
+            case ((shardId, lane, rows, bytes), index) =>
+              val start = index * 4 + 1
+              statement.setInt(start, shardId)
+              statement.setString(
+                start + 1,
+                RealtimeReceiptLimits.laneCode(lane)
+              )
+              statement.setInt(start + 2, rows)
+              statement.setLong(start + 3, bytes)
+          }
+          Using.resource(statement.executeQuery()) { result =>
+            if !result.next() then
+              throw new IllegalStateException(
+                "realtime receipt capacity update returned no result"
+              )
+            result.getInt(1) -> result.getInt(2)
+          }
+        }
+      if expectedShards != updatedShards then throw capacityError
 
   private def consumeReceiptGrowth(
       connection: Connection,

@@ -201,6 +201,13 @@ object RealtimeReceiptLimits:
       case RealtimeReceiptCapacityLane.TerminalRejection =>
         TerminalRejectionRowsPerShard
 
+  def laneCode(lane: RealtimeReceiptCapacityLane): String =
+    lane match
+      case RealtimeReceiptCapacityLane.Vehicle           => "vehicle_positions"
+      case RealtimeReceiptCapacityLane.TripUpdate        => "trip_updates"
+      case RealtimeReceiptCapacityLane.ServiceAlert      => "service_alerts"
+      case RealtimeReceiptCapacityLane.TerminalRejection => "terminal_rejection"
+
   def laneColumn(lane: RealtimeReceiptCapacityLane): String =
     lane match
       case RealtimeReceiptCapacityLane.Vehicle    => "retained_vehicle_rows"

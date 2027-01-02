@@ -2931,23 +2931,133 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
             "batch-ack-missing-after"
           )
         )
-        acknowledged <- database.realtimeProjectionOwnership.use {
+        staleRevision = works.head.copy(revision = works.head.revision + 1L)
+        (acknowledged, currentRetry, backlog) <-
+          database.realtimeProjectionOwnership.use {
+            case None =>
+              IO.raiseError(
+                new IllegalStateException(
+                  "projection owner was unavailable for batch acknowledgement test"
+                )
+              )
+            case Some(owner) =>
+              for
+                batch <- database.realtime.acknowledgeRealtimeProjections(
+                  Vector(
+                    missingTarget,
+                    works(2),
+                    staleRevision,
+                    works(1),
+                    missingTargetAfter
+                  ),
+                  owner.generation
+                )
+                retry <- database.realtime.acknowledgeRealtimeProjection(
+                  works.head,
+                  owner.generation
+                )
+                backlog <- database.realtime.realtimeProjectionBacklog
+              yield (batch, retry, backlog)
+          }
+      yield assertEquals(
+        (acknowledged, currentRetry, backlog.pendingKeys),
+        (Vector(false, true, false, true, false), true, 0L)
+      )
+    }
+  }
+
+  test("projection acknowledgements skip locked intents and remain retryable") {
+    val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val snapshot = RealtimePublisherFixtures.vehicleSnapshotAt(
+      now.minusSeconds(1L),
+      now,
+      vehicleValue = "locked-ack-retry-vehicle"
+    )
+    val event = eventFor(snapshot)
+
+    withDatabaseFixture { (database, fixture) =>
+      for
+        _ <- database.realtime.processVehicleEvent(
+          snapshot,
+          identity(event, now, 813L)
+        )
+        works <- database.realtime.readRealtimeProjectionBatch(1)
+        _ <- IO(assertEquals(works.size, 1))
+        result <- database.realtimeProjectionOwnership.use {
           case None =>
             IO.raiseError(
               new IllegalStateException(
-                "projection owner was unavailable for batch acknowledgement test"
+                "projection owner was unavailable for locked intent test"
               )
             )
           case Some(owner) =>
-            database.realtime.acknowledgeRealtimeProjections(
-              Vector(missingTarget) ++ works ++ Vector(missingTargetAfter),
-              owner.generation
-            )
+            val lockAcquired = new CountDownLatch(1)
+            val releaseLock = new CountDownLatch(1)
+            val lockIntent = IO.blocking {
+              val work = works.head
+              val target = work.target match
+                case vehicle: RealtimeProjectionTarget.Vehicle => vehicle
+                case _                                         =>
+                  throw new IllegalStateException(
+                    "vehicle projection target expected"
+                  )
+              Using.resource(
+                fixture.database.target
+                  .dataSource(fixture.admin)
+                  .getConnection()
+              ) { connection =>
+                connection.setAutoCommit(false)
+                try
+                  Using.resource(
+                    connection.prepareStatement(
+                      """SELECT 1 FROM toolycity.realtime_projection_intent
+                        |WHERE provider_id = ? AND namespace_kind = ?
+                        |  AND namespace_value = ? AND vehicle_id = ?
+                        |FOR UPDATE""".stripMargin
+                    )
+                  ) { statement =>
+                    statement.setString(1, target.providerId)
+                    statement.setString(2, target.namespaceKind)
+                    statement.setString(3, target.namespaceValue)
+                    statement.setString(4, target.vehicleId)
+                    Using.resource(statement.executeQuery()) { rows =>
+                      if !rows.next() then
+                        throw new IllegalStateException(
+                          "projection intent row was not available to lock"
+                        )
+                    }
+                  }
+                  lockAcquired.countDown()
+                  if !releaseLock.await(5, TimeUnit.SECONDS) then
+                    throw new IllegalStateException(
+                      "projection intent lock release timed out"
+                    )
+                finally connection.rollback()
+              }
+            }
+            lockIntent.start.flatMap { locker =>
+              val release = IO.blocking(releaseLock.countDown()).void
+              val attempt = for
+                acquired <- IO.blocking(
+                  lockAcquired.await(5, TimeUnit.SECONDS)
+                )
+                _ <- IO(assert(acquired))
+                skipped <- database.realtime.acknowledgeRealtimeProjection(
+                  works.head,
+                  owner.generation
+                )
+                _ <- release
+                _ <- locker.joinWithNever
+                retried <- database.realtime.acknowledgeRealtimeProjection(
+                  works.head,
+                  owner.generation
+                )
+                backlog <- database.realtime.realtimeProjectionBacklog
+              yield (skipped, retried, backlog.pendingKeys)
+              attempt.guarantee(release *> locker.join.void)
+            }
         }
-      yield assertEquals(
-        acknowledged,
-        Vector(false, true, true, true, false)
-      )
+      yield assertEquals(result, (false, true, 0L))
     }
   }
 
@@ -3620,6 +3730,123 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
             )
           )
         }
+      yield ()
+    }
+  }
+
+  test(
+    "batched vehicle receipt capacity rolls back every shard when one is full"
+  ) {
+    val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val candidates = Vector.tabulate(64) { index =>
+      val observedAt = now.minusSeconds(30L).plusMillis(index.toLong)
+      val snapshot =
+        RealtimePublisherFixtures.vehicleSnapshotAt(observedAt, now)
+      val event = eventFor(snapshot)
+      (
+        RealtimeReceiptLimits.shard(event.eventId),
+        snapshot -> identity(event, now, index.toLong)
+      )
+    }
+    val onePerShard = candidates.sortBy(_._1).distinctBy(_._1)
+    val (availableShard, availableEvent) = onePerShard.head
+    val (fullShard, fullEvent) = onePerShard.last
+    assert(availableShard < fullShard)
+
+    withDatabaseFixture { (database, fixture) =>
+      for
+        _ <- adminStatements(
+          fixture,
+          s"""UPDATE toolycity.realtime_receipt_budget
+             |SET retained_rows = ${RealtimeReceiptLimits.RowsPerShard},
+             |    retained_bytes = ${RealtimeReceiptLimits.BytesPerShard},
+             |    retained_vehicle_rows = ${RealtimeReceiptLimits.VehicleRowsPerShard},
+             |    retained_trip_update_rows = ${RealtimeReceiptLimits.TripUpdateRowsPerShard},
+             |    retained_service_alert_rows = ${RealtimeReceiptLimits.ServiceAlertRowsPerShard},
+             |    retained_terminal_rejection_rows = ${RealtimeReceiptLimits.TerminalRejectionRowsPerShard}
+             |WHERE shard_id = $fullShard""".stripMargin
+        )
+        rejected <- database.realtime
+          .processVehicleEventsBatch(Vector(availableEvent, fullEvent))
+          .attempt
+        persisted <- database.transaction { connection =>
+          (
+            scalar(
+              connection,
+              "SELECT count(*) FROM toolycity.realtime_event_receipt"
+            ),
+            scalar(
+              connection,
+              "SELECT count(*) FROM toolycity.realtime_measurement_identity"
+            ),
+            scalar(
+              connection,
+              "SELECT count(*) FROM toolycity.realtime_vehicle_observations"
+            ),
+            scalar(
+              connection,
+              s"SELECT retained_rows FROM toolycity.realtime_receipt_budget WHERE shard_id = $availableShard"
+            ),
+            scalar(
+              connection,
+              s"SELECT retained_rows FROM toolycity.realtime_receipt_budget WHERE shard_id = $fullShard"
+            )
+          )
+        }
+      yield
+        assert(
+          rejected.swap.toOption.exists(
+            _.isInstanceOf[RealtimeReceiptCapacityExceeded]
+          )
+        )
+        assertEquals(
+          persisted,
+          (
+            0L,
+            0L,
+            0L,
+            0L,
+            RealtimeReceiptLimits.RowsPerShard.toLong
+          )
+        )
+    }
+  }
+
+  test("vehicle batches retain event order, stale writes and exact replays") {
+    val receivedAt = Instant
+      .now()
+      .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val newestSnapshot = RealtimePublisherFixtures.vehicleSnapshotAt(
+      receivedAt.minusSeconds(20L),
+      receivedAt
+    )
+    val staleSnapshot = RealtimePublisherFixtures.vehicleSnapshotAt(
+      receivedAt.minusSeconds(30L),
+      receivedAt
+    )
+    val newestEvent = eventFor(newestSnapshot)
+    val staleEvent = eventFor(staleSnapshot)
+
+    withDatabase { database =>
+      for
+        outcomes <- database.realtime.processVehicleEventsBatch(
+          Vector(
+            newestSnapshot -> identity(newestEvent, receivedAt, 0L),
+            staleSnapshot -> identity(staleEvent, receivedAt, 1L),
+            newestSnapshot -> identity(newestEvent, receivedAt, 2L)
+          )
+        )
+        actual <- counts(database)
+        _ = assertEquals(
+          outcomes.map {
+            case RealtimeProcessingOutcome.Applied(_) => "applied"
+            case RealtimeProcessingOutcome.Stale      => "stale"
+            case RealtimeProcessingOutcome.Duplicate  => "duplicate"
+            case other                                => other.toString
+          },
+          Vector("applied", "stale", "duplicate")
+        )
+        _ = assertEquals(actual, (2L, 2L, 2L))
       yield ()
     }
   }

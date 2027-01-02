@@ -56,7 +56,7 @@ class PostgresSuite extends CatsEffectSuite:
             _ <- executeAsAdmin(admin, "CREATE EXTENSION postgis")
             first <- IntegrationServices.migrate(fixture)
             second <- IntegrationServices.migrate(fixture)
-            _ = assertEquals((first, second), (43, 0))
+            _ = assertEquals((first, second), (47, 0))
             after <- database.ready
             _ = assertEquals(after, true)
             _ <- Database
@@ -100,7 +100,7 @@ class PostgresSuite extends CatsEffectSuite:
         )
         _ = assertEquals(throughV13, 13)
         afterV13 <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(afterV13, 30)
+        _ = assertEquals(afterV13, 34)
         ready <- Database.resource(fixture.database).use(_.ready)
         _ = assert(ready)
       yield ()
@@ -173,7 +173,7 @@ class PostgresSuite extends CatsEffectSuite:
         )
         _ = assertEquals(throughV25, 25)
         afterV25 <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(afterV25, 18)
+        _ = assertEquals(afterV25, 22)
         ready <- Database.resource(fixture.database).use(_.ready)
         budget <- Database
           .resource(fixture.database)
@@ -205,6 +205,154 @@ class PostgresSuite extends CatsEffectSuite:
         _ = assert(ready)
         _ = assertEquals(budget, (0, 0, 0, 0))
       yield ()
+    }
+  }
+
+  test(
+    "receipt shard foreign keys no longer lock mutable capacity rows"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val target = fixture.database.target
+      val admin = target.dataSource(fixture.admin)
+      val preservedOffset = 9000000000000000000L
+      for
+        throughV44 <- IO.blocking(
+          migrateToVersion(target, fixture.migrator, "44")
+        )
+        _ = assert(throughV44 > 0)
+        _ <- executeAsAdmin(
+          admin,
+          """UPDATE toolycity.realtime_receipt_budget
+            |SET retained_rows = 1,
+            |    retained_bytes = 1024,
+            |    retained_terminal_rejection_rows = 1
+            |WHERE shard_id = 0""".stripMargin
+        )
+        _ <- executeAsAdmin(
+          admin,
+          s"""INSERT INTO toolycity.realtime_terminal_rejection
+             |  (topic, partition_id, offset_value, category, payload_digest,
+             |   expires_at, capacity_shard)
+             |VALUES ('toolycity.vehicle.observed.v1', 0, $preservedOffset,
+             |        'migration_probe', repeat('a', 64),
+             |        clock_timestamp() + interval '1 hour', 0)""".stripMargin
+        )
+        migrated <- IO.blocking(
+          migrateToVersion(target, fixture.migrator, "45")
+        )
+        budget <- Database
+          .resource(fixture.database)
+          .use(_.transaction { connection =>
+            Using.resource(
+              connection.prepareStatement(
+                """SELECT retained_rows, retained_bytes,
+                |       retained_terminal_rejection_rows
+                |FROM toolycity.realtime_receipt_budget WHERE shard_id = 0""".stripMargin
+              )
+            ) { statement =>
+              Using.resource(statement.executeQuery()) { result =>
+                if !result.next() then
+                  throw new IllegalStateException(
+                    "receipt budget row is missing"
+                  )
+                (result.getInt(1), result.getLong(2), result.getInt(3))
+              }
+            }
+          })
+        migrationState <- IO.blocking {
+          Using.resource(admin.getConnection()) { connection =>
+            (
+              scalarLong(
+                connection,
+                "SELECT count(*) FROM toolycity.realtime_receipt_shard"
+              ),
+              scalarLong(
+                connection,
+                """SELECT count(*) FROM toolycity.realtime_terminal_rejection
+                |WHERE offset_value = 9000000000000000000""".stripMargin
+              ),
+              scalarLong(
+                connection,
+                """SELECT count(*) FROM pg_constraint
+                |WHERE contype = 'f'
+                |  AND conrelid IN (
+                |    'toolycity.realtime_measurement_identity'::regclass,
+                |    'toolycity.realtime_event_receipt'::regclass,
+                |    'toolycity.realtime_terminal_rejection'::regclass
+                |  )
+                |  AND confrelid = 'toolycity.realtime_receipt_shard'::regclass""".stripMargin
+              ),
+              scalarLong(
+                connection,
+                """SELECT count(*) FROM pg_constraint
+                |WHERE contype = 'f'
+                |  AND conrelid IN (
+                |    'toolycity.realtime_measurement_identity'::regclass,
+                |    'toolycity.realtime_event_receipt'::regclass,
+                |    'toolycity.realtime_terminal_rejection'::regclass
+                |  )
+                |  AND confrelid = 'toolycity.realtime_receipt_budget'::regclass""".stripMargin
+              ),
+              scalarLong(
+                connection,
+                """SELECT CASE WHEN has_column_privilege(
+                |  'toolycity_app',
+                |  'toolycity.realtime_receipt_shard',
+                |  'shard_id',
+                |  'REFERENCES'
+                |) THEN 1 ELSE 0 END""".stripMargin
+              )
+            )
+          }
+        }
+        lockFreeInsert <- IO.blocking {
+          Using.resource(admin.getConnection()) { budgetConnection =>
+            Using.resource(admin.getConnection()) { receiptConnection =>
+              budgetConnection.setAutoCommit(false)
+              receiptConnection.setAutoCommit(false)
+              try
+                Using.resource(
+                  budgetConnection.prepareStatement(
+                    """SELECT shard_id
+                      |FROM toolycity.realtime_receipt_budget
+                      |WHERE shard_id = 0 FOR UPDATE""".stripMargin
+                  )
+                ) { statement =>
+                  Using.resource(statement.executeQuery()) { result =>
+                    if !result.next() then
+                      throw new IllegalStateException(
+                        "receipt budget row is missing"
+                      )
+                  }
+                }
+                Using.resource(
+                  receiptConnection.prepareStatement(
+                    "SET LOCAL lock_timeout = '1s'"
+                  )
+                )(_.execute())
+                Using.resource(
+                  receiptConnection.prepareStatement(
+                    """INSERT INTO toolycity.realtime_terminal_rejection
+                      |  (topic, partition_id, offset_value, category,
+                      |   payload_digest, expires_at, capacity_shard)
+                      |VALUES ('toolycity.vehicle.observed.v1', 0,
+                      |        9000000000000000001, 'fk_lock_probe',
+                      |        repeat('b', 64),
+                      |        clock_timestamp() + interval '1 hour', 0)""".stripMargin
+                  )
+                )(_.executeUpdate())
+                true
+              finally
+                receiptConnection.rollback()
+                budgetConnection.rollback()
+            }
+          }
+        }
+      yield
+        assertEquals(migrated, 1)
+        assertEquals(budget, (1, 1024L, 1))
+        assertEquals(migrationState, (16L, 1L, 3L, 0L, 1L))
+        assert(lockFreeInsert)
     }
   }
 
@@ -259,7 +407,7 @@ class PostgresSuite extends CatsEffectSuite:
         )
         _ = assertEquals(ownerLockMigration, 1)
         throughCurrent <- IntegrationServices.migrate(fixture)
-        _ = assertEquals(throughCurrent, 13)
+        _ = assertEquals(throughCurrent, 17)
         _ <- IntegrationServices.restoreStorageMeasurementIdentity(fixture)
         _ <- Database.resource(fixture.database).use { database =>
           for

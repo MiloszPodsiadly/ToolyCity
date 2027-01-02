@@ -25,7 +25,12 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import toolycity.*
 import toolycity.domain.*
-import toolycity.persistence.{RealtimeProjectionTarget, RetentionPolicy}
+import toolycity.persistence.{
+  RealtimeProjectionTarget,
+  RealtimeProjectionWork,
+  RealtimeTypedProjectionCursor,
+  RetentionPolicy
+}
 
 /** Explicit disposable-container performance profile.
   *
@@ -45,6 +50,7 @@ object RealtimePipelinePerformanceProfile extends IOApp:
   private val StorageEvidenceRefreshInterval = 1.minute
   private val RedisObserverInterval = 100.millis
   private val RedisObserverParallelism = 8
+  private val RedisObserverChunkKeys = 64
   private val PostMeasurementDrainTimeout = 1.minute
   private val AcceptedRateTolerance = 0.05
   private val sourceOrderOrdering: Ordering[(Instant, Int)] =
@@ -188,7 +194,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       activeVehicleIndexes: Set[(Int, Int)] = Set.empty,
       invalidPayloadSamples: Long = 0L,
       invalidMarkerSamples: Long = 0L,
-      invalidRevisionSamples: Long = 0L
+      invalidRevisionSamples: Long = 0L,
+      missingProjectionPairs: Long = 0L
   ):
     def updateAttempt(attempt: Attempt): ProjectionIndex =
       if attempt.family != RealtimeEventFamily.VehicleObserved then this
@@ -204,7 +211,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
           if isActive then
             activeAttemptIndexesByKey.updated(
               key,
-              activeAttemptIndexesByKey.getOrElse(key, Set.empty) + attempt.index
+              activeAttemptIndexesByKey
+                .getOrElse(key, Set.empty) + attempt.index
             )
           else if wasActive then
             activeAttemptIndexesByKey
@@ -238,8 +246,9 @@ object RealtimePipelinePerformanceProfile extends IOApp:
         val latestObserved =
           if attempt.eventId.isEmpty then latestObservedAcceptedByKey
           else
-            samplesByEvent.get(attempt.index).fold(latestObservedAcceptedByKey) {
-              sample =>
+            samplesByEvent
+              .get(attempt.index)
+              .fold(latestObservedAcceptedByKey) { sample =>
                 latestObservedAcceptedByKey.updatedWith(key) {
                   case Some(previous) =>
                     val observedOrder = sample.sourceAt -> sample.eventIndex
@@ -250,7 +259,7 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                     )
                   case None => Some(sample.sourceAt -> sample.eventIndex)
                 }
-            }
+              }
         copy(
           attempts = attempts.updated(attempt.index, attempt),
           attemptsByKeyAndSource = indexed,
@@ -315,6 +324,47 @@ object RealtimePipelinePerformanceProfile extends IOApp:
               latestObservedAcceptedByKey = nextObserved
             ).refreshResolved(key)
 
+    def observePair(
+        vehicle: Int,
+        regionIndex: Int,
+        marker: Option[String],
+        payload: Option[String],
+        observedAt: FiniteDuration,
+        sampledWallTime: Instant,
+        regionalScope: Boolean
+    ): ProjectionIndex =
+      (marker, payload) match
+        case (None, None) =>
+          copy(missingProjectionPairs = missingProjectionPairs + 1L)
+        case (Some(_), None) | (None, Some(_)) =>
+          copy(invalidMarkerSamples = invalidMarkerSamples + 1L)
+        case (Some(markerValue), Some(payloadValue)) =>
+          val key = scopedVehicleKey(vehicle, regionIndex)
+          decodeReadableVehicle(
+            payloadValue,
+            key.vehicleId,
+            regionIndex,
+            regionalScope
+          ) match
+            case Left(_) =>
+              copy(invalidPayloadSamples = invalidPayloadSamples + 1L)
+            case Right(state) if markerValue == f"${state.revision}%019d" =>
+              val sourceAge = math.max(
+                0L,
+                java.time.Duration
+                  .between(state.sourceAt, sampledWallTime)
+                  .toNanos
+              )
+              observe(
+                vehicle,
+                state,
+                observedAt,
+                sourceAge,
+                regionIndex
+              )
+            case Right(_) =>
+              copy(invalidMarkerSamples = invalidMarkerSamples + 1L)
+
     def allLatestAcceptedVisible(expectedKeys: Int): Boolean =
       latestAcceptedByKey.size == expectedKeys &&
         resolvedLatestKeys.size == expectedKeys
@@ -327,7 +377,11 @@ object RealtimePipelinePerformanceProfile extends IOApp:
     def toProjectionResult(
         pollCount: Int,
         pollDurations: Vector[Long],
-        pollIntervals: Vector[Long]
+        pollIntervals: Vector[Long],
+        pollCommands: Long = 0L,
+        pollKeys: Long = 0L,
+        pollReplyBytes: Long = 0L,
+        pollReadFailures: Long = 0L
     ): ProjectionResult =
       buildProjectionResult(
         attempts,
@@ -337,7 +391,12 @@ object RealtimePipelinePerformanceProfile extends IOApp:
         pollIntervals,
         invalidPayloadSamples,
         invalidMarkerSamples,
-        invalidRevisionSamples
+        invalidRevisionSamples,
+        missingProjectionPairs,
+        pollCommands,
+        pollKeys,
+        pollReplyBytes,
+        pollReadFailures
       )
 
     private def refreshResolved(key: ScopedVehicleKey): ProjectionIndex =
@@ -373,14 +432,71 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       invalidPayloadSamples: Long,
       invalidMarkerSamples: Long,
       invalidRevisionSamples: Long,
-      invalidTimingSamples: Long
+      invalidTimingSamples: Long,
+      missingProjectionPairs: Long,
+      observerCommandCount: Long,
+      observerKeysRead: Long,
+      observerReplyBytes: Long,
+      observerReadFailures: Long
   )
 
   private final case class FinalProjectionCheck(
       validLatestKeys: Int,
       missingVehicleIds: Vector[Int],
-      invalidVehicleIds: Vector[Int]
+      invalidVehicleIds: Vector[Int],
+      readFailures: Long
   )
+
+  private final case class FinalTypedProjectionCheck(
+      expectedTargets: Int,
+      validTargets: Int,
+      missingTargets: Int,
+      invalidTargets: Int,
+      unresolvedIntents: Long,
+      readFailures: Long
+  )
+
+  private final case class ProjectionDrainCheck(
+      elapsed: FiniteDuration,
+      pendingSamples: Vector[Long]
+  )
+
+  private final case class VehicleProjectionReadTarget(
+      reportIndex: Int,
+      vehicle: Int,
+      regionIndex: Int,
+      key: ScopedVehicleKey,
+      revisionKey: String,
+      valueKey: String
+  )
+
+  private def readVehicleProjectionChunk(
+      redis: dev.profunktor.redis4cats.RedisCommands[IO, String, String],
+      targets: Vector[VehicleProjectionReadTarget]
+  ): IO[Vector[(VehicleProjectionReadTarget, Option[String], Option[String])]] =
+    if targets.isEmpty then IO.pure(Vector.empty)
+    else
+      val keys =
+        targets.flatMap(target => Vector(target.revisionKey, target.valueKey))
+      val uniqueKeys = keys.toSet
+      if uniqueKeys.size != keys.size then
+        IO.raiseError(
+          new IllegalStateException("projection MGET contains duplicate keys")
+        )
+      else
+        redis.mGet(uniqueKeys).map { values =>
+          if values.keysIterator.exists(key => !uniqueKeys.contains(key)) then
+            throw new IllegalStateException(
+              "Redis returned an unrequested projection MGET key"
+            )
+          targets.map { target =>
+            (
+              target,
+              values.get(target.revisionKey),
+              values.get(target.valueKey)
+            )
+          }
+        }
 
   private final case class OffsetCheck(
       assignedPartitions: Int,
@@ -436,6 +552,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       typedEntitiesByFamilyRegion: Vector[(String, Option[String], Long)],
       projection: ProjectionResult,
       finalProjection: FinalProjectionCheck,
+      finalTypedProjection: FinalTypedProjectionCheck,
+      projectionDrainCheck: Option[ProjectionDrainCheck],
       offsetCheck: OffsetCheck,
       receiptCheck: ReceiptCheck,
       consumerHealthy: Boolean,
@@ -478,7 +596,7 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       case List("normal") => runProfile(normal).flatMap(finish)
       case List("mixed")  =>
         runProfile(normal, mixedLifecycleRetention = true).flatMap(finish)
-      case List("base-500") => runProfile(base500).flatMap(finish)
+      case List("base-500")      => runProfile(base500).flatMap(finish)
       case List("base500-smoke") =>
         runProfile(base500.copy(name = "base500-smoke")).flatMap(finish)
       case List("mixed500-pipeline") =>
@@ -626,7 +744,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
     }.sum
     val expectedTypedDurable = expectedTotal.collect {
       case ((family, _), count)
-          if family != RealtimeEventFamily.VehicleObserved => count
+          if family != RealtimeEventFamily.VehicleObserved =>
+        count
     }.sum
     val expectedTypedByRegion =
       if result.profile.traffic == TrafficProfile.FiveRegionMixed then
@@ -634,9 +753,13 @@ object RealtimePipelinePerformanceProfile extends IOApp:
           val count = expectedTotal.collect {
             case ((family, region), value)
                 if region == regionIndex &&
-                  family != RealtimeEventFamily.VehicleObserved => value
+                  family != RealtimeEventFamily.VehicleObserved =>
+              value
           }.sum
-          RealtimePublisherFixtures.performanceRegions(regionIndex).id.value -> count
+          RealtimePublisherFixtures
+            .performanceRegions(regionIndex)
+            .id
+            .value -> count
         }.toMap
       else Map.empty[String, Long]
     val expectedDurableByFamilyRegion = expectedTotal.map {
@@ -652,24 +775,24 @@ object RealtimePipelinePerformanceProfile extends IOApp:
     val expectedTypedByFamilyRegion = expectedDurableByFamilyRegion.filterNot {
       case ((capability, _), _) => capability == "vehicle_positions"
     }
-    val receiptBreakdownMatches = result.durableReceiptsByFamilyRegion
-      .map { case (capability, region, count) =>
+    val receiptBreakdownMatches = result.durableReceiptsByFamilyRegion.map {
+      case (capability, region, count) =>
         (capability, region) -> count
-      }
-      .toMap == expectedDurableByFamilyRegion
-    val identityBreakdownMatches = result.durableIdentitiesByFamilyRegion
-      .map { case (capability, region, count) =>
+    }.toMap == expectedDurableByFamilyRegion
+    val identityBreakdownMatches = result.durableIdentitiesByFamilyRegion.map {
+      case (capability, region, count) =>
         (capability, region) -> count
-      }
-      .toMap == expectedDurableByFamilyRegion
-    val typedBreakdownMatches = result.typedEntitiesByFamilyRegion
-      .map { case (capability, region, count) =>
+    }.toMap == expectedDurableByFamilyRegion
+    val typedBreakdownMatches = result.typedEntitiesByFamilyRegion.map {
+      case (capability, region, count) =>
         (capability, region) -> count
+    }.toMap == expectedTypedByFamilyRegion
+    val expectedMeasuredVehicleEvents = expectedMeasured
+      .collect { case ((RealtimeEventFamily.VehicleObserved, _), count) =>
+        count
       }
-      .toMap == expectedTypedByFamilyRegion
-    val expectedMeasuredVehicleEvents = expectedMeasured.collect {
-      case ((RealtimeEventFamily.VehicleObserved, _), count) => count
-    }.sum.toInt
+      .sum
+      .toInt
     val allEventsDurable =
       result.durableCounts == (
         expectedVehicleDurable,
@@ -683,8 +806,10 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       accepted,
       failures + result.warmupFailed,
       result.projection.invalidPayloadSamples +
+        result.projection.invalidMarkerSamples +
         result.projection.invalidRevisionSamples +
-        result.projection.invalidTimingSamples,
+        result.projection.invalidTimingSamples +
+        result.projection.observerReadFailures,
       acknowledgedRate,
       targetRate * (1.0 - AcceptedRateTolerance),
       allEventsDurable && result.warmupAccepted == result.profile.warmupEvents,
@@ -712,6 +837,13 @@ object RealtimePipelinePerformanceProfile extends IOApp:
     ) &&
       result.finalProjection.missingVehicleIds.isEmpty &&
       result.finalProjection.invalidVehicleIds.isEmpty &&
+      result.finalProjection.readFailures == 0L &&
+      result.finalTypedProjection.validTargets ==
+      result.finalTypedProjection.expectedTargets &&
+      result.finalTypedProjection.missingTargets == 0 &&
+      result.finalTypedProjection.invalidTargets == 0 &&
+      result.finalTypedProjection.unresolvedIntents == 0L &&
+      result.finalTypedProjection.readFailures == 0L &&
       result.projection.latencyNanos.size == expectedMeasuredVehicleEvents &&
       result.typedEntitiesByRegion.toMap == expectedTypedByRegion &&
       result.mixedLifecycleRetentionCheck.forall(_.passed) &&
@@ -734,15 +866,15 @@ object RealtimePipelinePerformanceProfile extends IOApp:
     val expectedReadable =
       if mixedTraffic then facts.latencySamples else facts.acceptedOffers
     facts.acceptedOffers == facts.expectedOffers && facts.failedOffers == 0 &&
-      facts.invalidSamples == 0L &&
-      facts.acknowledgedRate >= facts.minimumRate && facts.allDurable &&
-      facts.readableSamples == expectedReadable &&
-      facts.unresolvedSamples == 0 && facts.latestKeys == facts.expectedLatestKeys &&
-      facts.latencySamples == facts.expectedLatencySamples &&
-      facts.p95Nanos <= 3.seconds.toNanos && facts.p99Nanos <= 4.seconds.toNanos &&
-      facts.directEndLag == 0L && facts.offsetMismatches == 0 &&
-      facts.matchedReceipts == facts.expectedReceipts &&
-      facts.duplicateOutcomes == 0L && facts.receiptMismatches == 0 && facts.healthy
+    facts.invalidSamples == 0L &&
+    facts.acknowledgedRate >= facts.minimumRate && facts.allDurable &&
+    facts.readableSamples == expectedReadable &&
+    facts.unresolvedSamples == 0 && facts.latestKeys == facts.expectedLatestKeys &&
+    facts.latencySamples == facts.expectedLatencySamples &&
+    facts.p95Nanos <= 3.seconds.toNanos && facts.p99Nanos <= 4.seconds.toNanos &&
+    facts.directEndLag == 0L && facts.offsetMismatches == 0 &&
+    facts.matchedReceipts == facts.expectedReceipts &&
+    facts.duplicateOutcomes == 0L && facts.receiptMismatches == 0 && facts.healthy
 
   private def expectedTrafficCounts(
       profile: Profile,
@@ -804,8 +936,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                         RealtimePublisherFixtures.metadata
                       )
                       _ <-
-                        if profile.traffic == TrafficProfile.FiveRegionMixed then
-                          registerPerformanceRegions(database)
+                        if profile.traffic == TrafficProfile.FiveRegionMixed
+                        then registerPerformanceRegions(database)
                         else IO.unit
                       _ <- KafkaTopicLifecycle.initializeTopics(bootstrap)
                       postgresBefore <- allocatedBytes(
@@ -1088,19 +1220,21 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                       )
                       measuredRun <-
                         if publicHttpLoad then
-                          RealtimePublicHttpLoad.run(database, metrics) {
-                            measuredPhaseWithMixedWorkload(
-                              publisher,
-                              redis,
-                              database,
-                              profile,
-                              worker.ownerGeneration,
-                              adminDataSource,
-                              mixedLifecycleRetention
-                            )
-                          }.map { case (workload, load) =>
-                            workload -> Some(load)
-                          }
+                          RealtimePublicHttpLoad
+                            .run(database, metrics) {
+                              measuredPhaseWithMixedWorkload(
+                                publisher,
+                                redis,
+                                database,
+                                profile,
+                                worker.ownerGeneration,
+                                adminDataSource,
+                                mixedLifecycleRetention
+                              )
+                            }
+                            .map { case (workload, load) =>
+                              workload -> Some(load)
+                            }
                         else
                           measuredPhaseWithMixedWorkload(
                             publisher,
@@ -1111,7 +1245,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                             adminDataSource,
                             mixedLifecycleRetention
                           ).map(workload =>
-                            workload -> Option.empty[RealtimePublicHttpLoad.Result]
+                            workload -> Option
+                              .empty[RealtimePublicHttpLoad.Result]
                           )
                       measuredResult = measuredRun._1._1
                       mixedFixture = measuredRun._1._2
@@ -1137,16 +1272,13 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                             profile.name + ": all broker offsets committed"
                           )
                         else IO.unit
-                      projectionDrained <- awaitOptionalDrain(
+                      projectionDrainCheck <- awaitOptionalProjectionDrain(
                         profile.name,
-                        "projection",
-                        awaitProjectionDrain(
-                          database,
-                          PostMeasurementDrainTimeout
-                        )
+                        database,
+                        PostMeasurementDrainTimeout
                       )
                       _ <-
-                        if projectionDrained then
+                        if projectionDrainCheck.nonEmpty then
                           IO.println(
                             profile.name + ": projection backlog drained"
                           )
@@ -1167,6 +1299,11 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                           measured,
                           worker.ownerGeneration
                         )
+                      finalTypedProjection <- checkFinalTypedProjections(
+                        database,
+                        redis,
+                        worker.ownerGeneration
+                      )
                       offsetCheck <-
                         authoritativeOffsetCheck(
                           bootstrap
@@ -1290,6 +1427,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                       typedEntitiesByFamilyRegion,
                       projection,
                       finalProjection,
+                      finalTypedProjection,
+                      projectionDrainCheck,
                       offsetCheck,
                       receiptCheck,
                       consumerHealthy,
@@ -1650,7 +1789,8 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       IO.monotonic.flatMap { actualStart =>
         state.inFlight.updateAndGet(_ + 1).flatMap { active =>
           state.peakInFlight.update(math.max(_, active)) *>
-            IO.delay(snapshotFor(offer)).flatMap(publisher.publish)
+            IO.delay(snapshotFor(offer))
+              .flatMap(publisher.publish)
               .attempt
               .flatMap { result =>
                 IO.monotonic.flatMap { finishedAt =>
@@ -1702,11 +1842,13 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       if offer.regionalScope then
         Some(
           RealtimePublisherFixtures.performanceRegions
-          .lift(offer.regionIndex)
-          .map(_.id)
-          .getOrElse(
-            throw new IllegalArgumentException("performance region is invalid")
-          )
+            .lift(offer.regionIndex)
+            .map(_.id)
+            .getOrElse(
+              throw new IllegalArgumentException(
+                "performance region is invalid"
+              )
+            )
         )
       else None
     val scopedNetwork =
@@ -2078,16 +2220,30 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       case error => IO.raiseError(error)
     }
 
+  private def awaitOptionalProjectionDrain(
+      profileName: String,
+      database: Database,
+      timeout: FiniteDuration
+  ): IO[Option[ProjectionDrainCheck]] =
+    awaitProjectionDrain(database, timeout).map(Some(_)).handleErrorWith {
+      case error: java.util.concurrent.TimeoutException =>
+        IO.println(
+          s"$profileName: projection drain incomplete after $timeout: " +
+            error.getMessage
+        ).as(None)
+      case error => IO.raiseError(error)
+    }
+
   private def metricFamilyLabel(family: RealtimeEventFamily): String =
     family match
-      case RealtimeEventFamily.VehicleObserved => "vehicle"
-      case RealtimeEventFamily.TripUpdated => "trip_update"
+      case RealtimeEventFamily.VehicleObserved     => "vehicle"
+      case RealtimeEventFamily.TripUpdated         => "trip_update"
       case RealtimeEventFamily.ServiceAlertUpdated => "service_alert"
 
   private def eventCapability(family: RealtimeEventFamily): String =
     family match
-      case RealtimeEventFamily.VehicleObserved => "vehicle_positions"
-      case RealtimeEventFamily.TripUpdated => "trip_updates"
+      case RealtimeEventFamily.VehicleObserved     => "vehicle_positions"
+      case RealtimeEventFamily.TripUpdated         => "trip_updates"
       case RealtimeEventFamily.ServiceAlertUpdated => "service_alerts"
 
   private def renderFamilyRegionCounts(
@@ -2209,11 +2365,15 @@ object RealtimePipelinePerformanceProfile extends IOApp:
   private def awaitProjectionDrain(
       database: Database,
       timeout: FiniteDuration
-  ): IO[Unit] =
+  ): IO[ProjectionDrainCheck] =
     (IO.monotonic, Ref.of[IO, Int](0)).tupled.flatMap { (started, polls) =>
-      def loop: IO[Unit] =
+      def loop(pendingSamples: Vector[Long]): IO[ProjectionDrainCheck] =
         database.realtime.realtimeProjectionBacklog.flatMap { backlog =>
-          if backlog.pendingKeys == 0L then IO.unit
+          val sampledPending = pendingSamples :+ backlog.pendingKeys
+          if backlog.pendingKeys == 0L then
+            IO.monotonic.map(now =>
+              ProjectionDrainCheck(now - started, sampledPending)
+            )
           else
             polls.updateAndGet(_ + 1).flatMap { count =>
               val progress =
@@ -2234,11 +2394,11 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                         backlog.pendingKeys
                     )
                   )
-                else IO.sleep(50.millis) *> loop
+                else IO.sleep(50.millis) *> loop(sampledPending)
               }
             }
         }
-      loop
+      loop(Vector.empty)
     }
 
   private[realtime] def startProjectionObserver(
@@ -2252,14 +2412,19 @@ object RealtimePipelinePerformanceProfile extends IOApp:
     val expectedVehicleAttempts = expectedTrafficCounts(
       profile,
       profile.measuredEvents
-    ).collect {
-      case ((RealtimeEventFamily.VehicleObserved, _), count) => count
-    }.sum.toInt
+    ).collect { case ((RealtimeEventFamily.VehicleObserved, _), count) =>
+      count
+    }.sum
+      .toInt
     for
       started <- IO.monotonic
       pollCount <- Ref.of[IO, Int](0)
       pollDurations <- Ref.of[IO, Vector[Long]](Vector.empty)
       pollIntervals <- Ref.of[IO, Vector[Long]](Vector.empty)
+      pollCommands <- Ref.of[IO, Long](0L)
+      pollKeys <- Ref.of[IO, Long](0L)
+      pollReplyBytes <- Ref.of[IO, Long](0L)
+      pollReadFailures <- Ref.of[IO, Long](0L)
       previousPoll <- Ref.of[IO, Option[FiniteDuration]](None)
       result <-
         def finish: IO[ProjectionResult] =
@@ -2267,18 +2432,37 @@ object RealtimePipelinePerformanceProfile extends IOApp:
             tracking.get,
             pollCount.get,
             pollDurations.get,
-            pollIntervals.get
-          ).mapN { (index, count, durations, intervals) =>
-            index.toProjectionResult(count, durations, intervals)
+            pollIntervals.get,
+            pollCommands.get,
+            pollKeys.get,
+            pollReplyBytes.get,
+            pollReadFailures.get
+          ).mapN {
+            (
+                index,
+                count,
+                durations,
+                intervals,
+                commands,
+                keys,
+                replyBytes,
+                readFailures
+            ) =>
+              index.toProjectionResult(
+                count,
+                durations,
+                intervals,
+                commands,
+                keys,
+                replyBytes,
+                readFailures
+              )
           }
 
         def poll: IO[Unit] =
           tracking.get.flatMap { index =>
-            Stream
-              .emits(index.vehicleIndexesToPoll.toVector.sorted)
-              .covary[IO]
-              .parEvalMapUnordered(RedisObserverParallelism) { targetIndex =>
-                val (regionIndex, vehicle) = targetIndex
+            val targets = index.vehicleIndexesToPoll.toVector.sorted.map {
+              case (regionIndex, vehicle) =>
                 val key = scopedVehicleKey(vehicle, regionIndex)
                 val target = RealtimeProjectionTarget.Vehicle(
                   key.providerId,
@@ -2288,58 +2472,54 @@ object RealtimePipelinePerformanceProfile extends IOApp:
                 )
                 val (revisionKey, valueKey) =
                   RealtimeProjectionWorker.redisKeys(target, ownerGeneration)
-                redis.get(revisionKey).attempt.flatMap {
-                  case Left(_)       => IO.unit
-                  case Right(marker) =>
-                    redis.get(valueKey).attempt.flatMap {
-                      case Left(_)              => IO.unit
-                      case Right(None)          => IO.unit
-                      case Right(Some(payload)) =>
+                VehicleProjectionReadTarget(
+                  -1,
+                  vehicle,
+                  regionIndex,
+                  key,
+                  revisionKey,
+                  valueKey
+                )
+            }
+            val chunks =
+              targets.grouped(RedisObserverChunkKeys).map(_.toVector).toVector
+            Stream
+              .emits(chunks)
+              .covary[IO]
+              .parEvalMapUnordered(RedisObserverParallelism) { chunk =>
+                pollCommands.update(_ + 1L) *>
+                  pollKeys.update(_ + chunk.size.toLong) *>
+                  readVehicleProjectionChunk(redis, chunk).attempt.flatMap {
+                    case Left(_)      => pollReadFailures.update(_ + 1L)
+                    case Right(reads) =>
+                      val replyBytes = reads.foldLeft(0L) {
+                        case (total, (_, marker, payload)) =>
+                          total + marker.fold(0L)(
+                            _.getBytes(StandardCharsets.UTF_8).length.toLong
+                          ) + payload.fold(0L)(
+                            _.getBytes(StandardCharsets.UTF_8).length.toLong
+                          )
+                      }
+                      pollReplyBytes.update(_ + replyBytes) *>
                         (IO.monotonic, IO.realTimeInstant).tupled.flatMap {
                           (observedAt, sampledWallTime) =>
-                            decodeReadableVehicle(
-                              payload,
-                              key.vehicleId,
-                              regionIndex,
-                              regionalScope =
-                                profile.traffic == TrafficProfile.FiveRegionMixed
-                            ) match
-                              case Left(_) =>
-                                tracking.update(index =>
-                                  index.copy(
-                                    invalidPayloadSamples =
-                                      index.invalidPayloadSamples + 1L
-                                  )
-                                )
-                              case Right(state)
-                                  if marker.contains(
-                                    f"${state.revision}%019d"
-                                  ) =>
-                                val sourceAge = math.max(
-                                  0L,
-                                  java.time.Duration
-                                    .between(state.sourceAt, sampledWallTime)
-                                    .toNanos
-                                )
-                                tracking.update(
-                                  _.observe(
-                                    vehicle,
-                                    state,
+                            tracking.update { initial =>
+                              reads.foldLeft(initial) {
+                                case (current, (target, marker, payload)) =>
+                                  current.observePair(
+                                    target.vehicle,
+                                    target.regionIndex,
+                                    marker,
+                                    payload,
                                     observedAt,
-                                    sourceAge,
-                                    regionIndex
+                                    sampledWallTime,
+                                    regionalScope = profile.traffic ==
+                                      TrafficProfile.FiveRegionMixed
                                   )
-                                )
-                              case Right(_) =>
-                                tracking.update(index =>
-                                  index.copy(
-                                    invalidMarkerSamples =
-                                      index.invalidMarkerSamples + 1L
-                                  )
-                                )
+                              }
+                            }
                         }
-                    }
-                }
+                  }
               }
               .compile
               .drain
@@ -2394,7 +2574,12 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       pollIntervals: Vector[Long],
       invalidPayloadSamples: Long,
       invalidMarkerSamples: Long = 0L,
-      invalidRevisionSamples: Long = 0L
+      invalidRevisionSamples: Long = 0L,
+      missingProjectionPairs: Long = 0L,
+      observerCommandCount: Long = 0L,
+      observerKeysRead: Long = 0L,
+      observerReplyBytes: Long = 0L,
+      observerReadFailures: Long = 0L
   ): ProjectionResult =
     val accepted = attempts.valuesIterator
       .filter(attempt =>
@@ -2516,7 +2701,12 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       invalidPayloadSamples,
       invalidMarkerSamples,
       invalidRevisionSamples,
-      invalidProjectionTimingSamples + invalidAttemptTimingSamples
+      invalidProjectionTimingSamples + invalidAttemptTimingSamples,
+      missingProjectionPairs,
+      observerCommandCount,
+      observerKeysRead,
+      observerReplyBytes,
+      observerReadFailures
     )
 
   private[realtime] def validRevisionTransition(
@@ -2601,61 +2791,218 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       .view
       .mapValues(_.maxBy(_.index))
       .toMap
-    Stream
-      .emits(
-        (for
-          regionIndex <- 0 until profile.regionCount
-          vehicle <- 0 until profile.vehicles
-        yield regionIndex -> vehicle).toVector
+    val targets = (for
+      regionIndex <- 0 until profile.regionCount
+      vehicle <- 0 until profile.vehicles
+    yield
+      val reportIndex = regionIndex * profile.vehicles + vehicle
+      val key = scopedVehicleKey(vehicle, regionIndex)
+      val target = RealtimeProjectionTarget.Vehicle(
+        key.providerId,
+        key.namespaceKind,
+        key.namespace,
+        key.vehicleId
       )
+      val (revisionKey, valueKey) =
+        RealtimeProjectionWorker.redisKeys(target, ownerGeneration)
+      VehicleProjectionReadTarget(
+        reportIndex,
+        vehicle,
+        regionIndex,
+        key,
+        revisionKey,
+        valueKey
+      )
+    ).toVector
+    Stream
+      .emits(targets.grouped(RedisObserverChunkKeys).map(_.toVector).toVector)
       .covary[IO]
-      .parEvalMapUnordered(RedisObserverParallelism) { targetIndex =>
-        val (regionIndex, vehicle) = targetIndex
-        val reportIndex = regionIndex * profile.vehicles + vehicle
-        val key = scopedVehicleKey(vehicle, regionIndex)
-        latest.get(regionIndex -> vehicle) match
-          case None           => IO.pure((reportIndex, "missing"))
-          case Some(expected) =>
-            val target = RealtimeProjectionTarget.Vehicle(
-              key.providerId,
-              key.namespaceKind,
-              key.namespace,
-              key.vehicleId
-            )
-            val (revisionKey, valueKey) =
-              RealtimeProjectionWorker.redisKeys(target, ownerGeneration)
-            redis.get(revisionKey).flatMap { marker =>
-              redis.get(valueKey).map {
-                case None          => reportIndex -> "missing"
-                case Some(payload) =>
-                  decodeReadableVehicle(
-                    payload,
-                    key.vehicleId,
-                    regionIndex,
-                    regionalScope =
-                      profile.traffic == TrafficProfile.FiveRegionMixed
-                  ) match
-                    case Left(_) => reportIndex -> "invalid"
-                    case Right(state)
-                        if state.sourceAt == expected.receivedAt &&
-                          marker.contains(f"${state.revision}%019d") =>
-                      reportIndex -> "valid"
-                    case Right(state)
-                        if marker.exists(_ != f"${state.revision}%019d") =>
-                      reportIndex -> "invalid"
-                    case Right(_) => reportIndex -> "missing"
-              }
+      .parEvalMapUnordered(RedisObserverParallelism) { chunk =>
+        readVehicleProjectionChunk(redis, chunk).attempt.map {
+          case Left(_) =>
+            chunk.map(target => target.reportIndex -> "invalid") ->
+              chunk.size.toLong
+          case Right(reads) =>
+            val statuses = reads.map { case (target, marker, payload) =>
+              latest.get(target.regionIndex -> target.vehicle) match
+                case None           => target.reportIndex -> "missing"
+                case Some(expected) =>
+                  (marker, payload) match
+                    case (None, None) => target.reportIndex -> "missing"
+                    case (Some(markerValue), Some(payloadValue)) =>
+                      decodeReadableVehicle(
+                        payloadValue,
+                        target.key.vehicleId,
+                        target.regionIndex,
+                        regionalScope =
+                          profile.traffic == TrafficProfile.FiveRegionMixed
+                      ) match
+                        case Right(state)
+                            if state.sourceAt == expected.receivedAt &&
+                              markerValue == f"${state.revision}%019d" =>
+                          target.reportIndex -> "valid"
+                        case Right(_) | Left(_) =>
+                          target.reportIndex -> "invalid"
+                    case _ => target.reportIndex -> "invalid"
             }
+            statuses -> 0L
+        }
       }
       .compile
       .toVector
       .map { checks =>
+        val statuses = checks.flatMap(_._1)
         FinalProjectionCheck(
-          checks.count(_._2 == "valid"),
-          checks.collect { case (vehicle, "missing") => vehicle },
-          checks.collect { case (vehicle, "invalid") => vehicle }
+          statuses.count(_._2 == "valid"),
+          statuses.collect { case (vehicle, "missing") => vehicle },
+          statuses.collect { case (vehicle, "invalid") => vehicle },
+          checks.map(_._2).sum
         )
       }
+
+  private def checkFinalTypedProjections(
+      database: Database,
+      redis: dev.profunktor.redis4cats.RedisCommands[IO, String, String],
+      ownerGeneration: Long
+  ): IO[FinalTypedProjectionCheck] =
+    val pageSize = 256
+
+    def cursorAfter(
+        work: RealtimeProjectionWork
+    ): Either[IllegalStateException, RealtimeTypedProjectionCursor] =
+      work.target match
+        case RealtimeProjectionTarget.Typed(
+              providerId,
+              datasetId,
+              feedId,
+              feedScopeId,
+              capability,
+              entityKey
+            ) =>
+          Right(
+            RealtimeTypedProjectionCursor(
+              providerId,
+              datasetId,
+              feedId,
+              feedScopeId,
+              capability,
+              entityKey
+            )
+          )
+        case _ =>
+          Left(
+            new IllegalStateException(
+              "typed projection repair page returned a non-typed target"
+            )
+          )
+
+    def inspectPage(
+        works: Vector[RealtimeProjectionWork]
+    ): IO[(Int, Int, Int, Long)] =
+      val chunks =
+        works.grouped(RedisObserverChunkKeys).map(_.toVector).toVector
+      Stream
+        .emits(chunks)
+        .covary[IO]
+        .parEvalMapUnordered(RedisObserverParallelism) { chunk =>
+          val keyPairs = chunk.map { work =>
+            RealtimeProjectionWorker
+              .redisKeys(work.target, ownerGeneration)
+          }
+          val keys = keyPairs.flatMap(pair => List(pair._1, pair._2))
+          val uniqueKeys = keys.toSet
+          if uniqueKeys.size != keys.size then IO.pure((0, 0, chunk.size, 1L))
+          else
+            redis.mGet(uniqueKeys).attempt.map {
+              case Left(_) =>
+                (0, 0, chunk.size, 1L)
+              case Right(values)
+                  if values.keysIterator
+                    .exists(key => !uniqueKeys.contains(key)) =>
+                (0, 0, chunk.size, 1L)
+              case Right(values) =>
+                val statuses = chunk.indices.map { index =>
+                  val work = chunk(index)
+                  val (markerKey, payloadKey) = keyPairs(index)
+                  val marker = values.get(markerKey)
+                  val payload = values.get(payloadKey)
+                  val expectedPayload =
+                    work.payload.filter(_ => work.payloadTtlMillis > 0L)
+                  val expectedMarker = f"${work.revision}%019d"
+                  (marker, payload, expectedPayload) match
+                    case (Some(actualMarker), actualPayload, Some(expected))
+                        if actualMarker == expectedMarker &&
+                          actualPayload.contains(expected) =>
+                      "valid"
+                    case (Some(actualMarker), None, None)
+                        if actualMarker == expectedMarker =>
+                      "valid"
+                    case (None, None, _) => "missing"
+                    case _               => "invalid"
+                }
+                (
+                  statuses.count(_ == "valid"),
+                  statuses.count(_ == "missing"),
+                  statuses.count(_ == "invalid"),
+                  0L
+                )
+            }
+        }
+        .compile
+        .fold((0, 0, 0, 0L)) {
+          case ((valid, missing, invalid, failures), next) =>
+            (
+              valid + next._1,
+              missing + next._2,
+              invalid + next._3,
+              failures + next._4
+            )
+        }
+
+    def readPages(
+        after: Option[RealtimeTypedProjectionCursor],
+        accumulated: (Int, Int, Int, Int, Long)
+    ): IO[(Int, Int, Int, Int, Long)] =
+      database.realtime
+        .readRealtimeTypedProjectionRepairPage(after, pageSize)
+        .flatMap { page =>
+          inspectPage(page).flatMap { pageCounts =>
+            val nextCounts = (
+              accumulated._1 + pageCounts._1,
+              accumulated._2 + pageCounts._2,
+              accumulated._3 + pageCounts._3,
+              accumulated._4 + page.size,
+              accumulated._5 + pageCounts._4
+            )
+            if page.size < pageSize then IO.pure(nextCounts)
+            else
+              page.lastOption match
+                case None =>
+                  IO.raiseError(
+                    new IllegalStateException(
+                      "full typed projection repair page was empty"
+                    )
+                  )
+                case Some(last) =>
+                  cursorAfter(last) match
+                    case Left(error)   => IO.raiseError(error)
+                    case Right(cursor) => readPages(Some(cursor), nextCounts)
+          }
+        }
+
+    readPages(None, (0, 0, 0, 0, 0L)).flatMap {
+      case (valid, missing, invalid, expected, readFailures) =>
+        database.realtime.realtimeProjectionBacklog.map { backlog =>
+          FinalTypedProjectionCheck(
+            expected,
+            valid,
+            missing,
+            invalid,
+            backlog.pendingKeys,
+            readFailures
+          )
+        }
+    }
 
   private def authoritativeOffsetCheck(bootstrap: String): IO[OffsetCheck] =
     IO.blocking {
@@ -3179,7 +3526,7 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       s"public_http_load endpoint=vehicles initial_sse_clients=${load.initialSseClients} peak_sse_clients=${load.peakActiveSseClients} connections=${load.sseConnections} reconnects=${load.sseReconnects} frames=${load.sseFrames} snapshots=${load.sseSnapshots} deltas=${load.sseDeltas} resyncs=${load.sseResyncs} frame_bytes=${load.sseBytes} invalid_frames=${load.invalidSseFrames} stale_over_5s=${load.staleSseFrames} slow_reader_clients=${load.slowReaderClients} initial_clients_by_region=$clientsByRegion frames_by_region=$framesByRegion rest_offered=${load.restOffered} rest_issued=${load.restIssued} rest_completed=${load.restCompleted} rest_capacity_skips=${load.restSkippedForCapacity} rest_failed=${load.restFailed} rest_body_bytes=${load.restBytes} rest_requests_by_region=$restByRegion rest_rate_per_second=${load.restRatePerSecond} rest_start_lateness_max_ms=${load.restMaxStartLatenessMillis} rest_p95_ms=${load.restP95Millis} rest_max_ms=${load.restMaximumMillis} rest_statuses=${load.restStatuses.toVector.sortBy(_._1).mkString(",")} passed=${load.passed}"
     }
     Vector(
-      s"TC-008 Review 05 realtime performance profile: ${result.profile.name}",
+      s"TC-008 Review 06 realtime performance profile: ${result.profile.name}",
       s"status=${if passed then "PASS" else "MISS"}",
       s"environment java=${System.getProperty("java.runtime.version")} scala=${scala.util.Properties.versionNumberString} processors=${Runtime.getRuntime.availableProcessors()} docker_memory_bytes=${result.dockerMemoryBytes} docker_processors=${result.dockerProcessors} jvm_max_heap_bytes=${Runtime.getRuntime.maxMemory()} jvm_effective_heap_gc_flags=$effectiveJvmFlags gc_collectors=$collectors peak_heap_bytes=${result.peakHeapBytes} gc_collection_ms_delta=$gcMillis",
       "docker_container_limits " + result.dockerContainerLimits,
@@ -3193,6 +3540,7 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       s"offer_bounds workers=$PublisherWorkers queue_capacity=$OfferQueueCapacity queue_descriptor_bytes_upper_bound=${OfferQueueCapacity * OfferDescriptorUpperBoundBytes} active_payload_bytes_upper_bound=${PublisherWorkers.toLong * RealtimeEventV1.MaxSerializedMessageBytes} peak_queue=${result.measuredPhase.peakQueueCount} peak_in_flight=${result.measuredPhase.peakInFlight}",
       s"durable_vehicle_observations=${result.durableCounts._1} receipts=${result.durableCounts._2} logical_identities=${result.durableCounts._3} typed_current_entities=${result.durableCounts._4} typed_entities_by_region=${result.typedEntitiesByRegion.map { case (region, count) => s"$region=$count" }.mkString(",")} projected_measured_vehicle_events=${result.projection.visible} exact_visible=${result.projection.exactVisible} legitimately_superseded=${result.projection.superseded} unresolved_accepted=${result.projection.unresolvedEventIndexes.size} final_latest_keys=${result.finalProjection.validLatestKeys} final_latest_missing=${result.finalProjection.missingVehicleIds.size} final_latest_invalid=${result.finalProjection.invalidVehicleIds.size}",
       s"durable_counts_by_family_region receipts=${renderFamilyRegionCounts(result.durableReceiptsByFamilyRegion)} identities=${renderFamilyRegionCounts(result.durableIdentitiesByFamilyRegion)} typed_entities=${renderFamilyRegionCounts(result.typedEntitiesByFamilyRegion)}",
+      s"final_typed_projection expected_targets=${result.finalTypedProjection.expectedTargets} visible=${result.finalTypedProjection.validTargets} missing=${result.finalTypedProjection.missingTargets} invalid=${result.finalTypedProjection.invalidTargets} unresolved_intents=${result.finalTypedProjection.unresolvedIntents} redis_read_failures=${result.finalTypedProjection.readFailures} visibility_latency=NOT_MEASURED",
       summary("producer_ack_latency", ackLatencies),
       "readability_timing=first Redis GET completion observing a canonical exact-or-newer state; sampled latency is an upper bound on server visibility",
       summary(
@@ -3211,7 +3559,7 @@ object RealtimePipelinePerformanceProfile extends IOApp:
         "broker_ack_to_first_qualified_readable_state",
         result.projection.ackToReadableNanos
       ),
-      s"redis_observer poll_interval_target_ms=${RedisObserverInterval.toMillis} polls=${result.projection.observerPollCount} invalid_payload_samples=${result.projection.invalidPayloadSamples} marker_mismatch_samples=${result.projection.invalidMarkerSamples} invalid_revision_samples=${result.projection.invalidRevisionSamples} invalid_timing_samples=${result.projection.invalidTimingSamples}",
+      s"redis_observer poll_interval_target_ms=${RedisObserverInterval.toMillis} polls=${result.projection.observerPollCount} mget_commands=${result.projection.observerCommandCount} target_keys_read=${result.projection.observerKeysRead} reply_bytes=${result.projection.observerReplyBytes} read_failures=${result.projection.observerReadFailures} missing_pairs=${result.projection.missingProjectionPairs} invalid_payload_samples=${result.projection.invalidPayloadSamples} marker_mismatch_samples=${result.projection.invalidMarkerSamples} invalid_revision_samples=${result.projection.invalidRevisionSamples} invalid_timing_samples=${result.projection.invalidTimingSamples} chunk_target_limit=$RedisObserverChunkKeys parallel_chunks=$RedisObserverParallelism",
       summary(
         "redis_observer_poll_duration",
         result.projection.observerPollNanos
@@ -3224,6 +3572,10 @@ object RealtimePipelinePerformanceProfile extends IOApp:
       stageSummaries.mkString("\n"),
       sourceAge,
       s"consumer_lag_records_start=${samples.headOption.getOrElse(-1L)} peak=${samples.maxOption.getOrElse(-1L)} sampled_end=${samples.lastOption.getOrElse(-1L)} sampled_end_is_advisory=true samples=${samples.size}",
+      result.projectionDrainCheck.fold("projection_drain=INCOMPLETE") { drain =>
+        val pending = drain.pendingSamples
+        s"projection_drain elapsed_ms=${drain.elapsed.toMillis} sample_interval_ms=50 samples=${pending.size} pending_start=${pending.headOption.getOrElse(-1L)} pending_peak=${pending.maxOption.getOrElse(-1L)} pending_final=${pending.lastOption.getOrElse(-1L)} pending_samples=${pending.mkString(",")}"
+      },
       s"authoritative_kafka_offsets assigned_partitions=${result.offsetCheck.assignedPartitions} checked_partitions=${result.offsetCheck.checkedPartitions} direct_end_lag=${result.offsetCheck.endLag} commit_mismatches=${result.offsetCheck.commitMismatches.size}",
       s"receipt_ack_correlation matched=${result.receiptCheck.matchedAcknowledgements} unexpected_duplicate_or_conflict=${result.receiptCheck.unexpectedDuplicateOutcomes} mismatch_or_unexpected_event_ids=${result.receiptCheck.mismatchedEventIds.size} consumer_healthy=${result.consumerHealthy} projection_worker_healthy=${result.workerHealthy} lifecycle_worker_healthy=${result.lifecycleWorkerHealthy} retention_worker_healthy=${result.retentionWorkerHealthy}",
       result.mixedLifecycleRetentionCheck.fold(
