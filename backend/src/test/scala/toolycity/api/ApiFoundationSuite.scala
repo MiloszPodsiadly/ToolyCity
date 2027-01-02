@@ -7,7 +7,9 @@ import org.http4s.{Header, Method, Request, Response, Status}
 import org.http4s.circe.CirceEntityDecoder.*
 import org.http4s.implicits.*
 import org.typelevel.ci.CIString
-import toolycity.ApiGatewayConfig
+import org.typelevel.log4cats.slf4j.Slf4jLogger
+import scala.concurrent.duration.*
+import toolycity.{ApiGatewayConfig, ProbeSnapshot, RuntimeMetrics}
 
 final class ApiFoundationSuite extends CatsEffectSuite:
   private val requestIdHeader = CIString("X-Request-Id")
@@ -49,6 +51,52 @@ final class ApiFoundationSuite extends CatsEffectSuite:
         yield ()
       }
     }
+  }
+
+  test("REST response metrics include first chunk and body stream completion") {
+    for
+      snapshot <- ProbeSnapshot.create(1.minute)
+      metrics <- RuntimeMetrics.create(
+        Slf4jLogger.getLoggerFromName[IO](
+          "toolycity-api-response-metrics-test"
+        ),
+        snapshot
+      )
+      _ <- ApiRequestAdmission.resource(ApiGatewayConfig.defaults).use {
+        admission =>
+          val routes = ApiFoundation.routes(
+            () => "api-body-metrics-test",
+            ApiFoundation.openApiDocument(includeCatalog = false),
+            None,
+            admission,
+            Some(metrics)
+          )
+          for
+            response <- routes.orNotFound.run(
+              Request[IO](Method.GET, uri"/api/v1")
+            )
+            body <- response.as[ApiEnvelope[ApiIndex]]
+            rendered <- metrics.renderedMetrics
+          yield {
+            assertEquals(body.data.apiVersion, "v1")
+            assert(
+              rendered.contains(
+                "toolycity_api_response_first_chunk_emission_seconds_count{endpoint=\"index\"} 1"
+              )
+            )
+            assert(
+              rendered.contains(
+                "toolycity_api_response_body_stream_lifetime_seconds_count{endpoint=\"index\"} 1"
+              )
+            )
+            assert(
+              rendered.contains(
+                "toolycity_api_response_body_emitted_bytes_total{endpoint=\"index\"} "
+              )
+            )
+          }
+      }
+    yield ()
   }
 
   test(

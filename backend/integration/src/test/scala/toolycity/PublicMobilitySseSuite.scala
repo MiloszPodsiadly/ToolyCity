@@ -16,7 +16,8 @@ import toolycity.{
   ApiGatewayConfig,
   Database,
   IntegrationServices,
-  RealtimePersistenceTestSupport
+  RealtimePersistenceTestSupport,
+  RuntimeMetrics
 }
 import toolycity.api.{ApiFoundation, ApiProblem}
 import toolycity.api.ApiRequestAdmission
@@ -210,6 +211,7 @@ final class PublicMobilitySseSuite extends CatsEffectSuite:
 
       for
         _ <- IntegrationServices.migrate(fixture)
+        metrics <- IntegrationServices.runtimeMetrics
         _ <- Database.resource(fixture.database.copy(maxPoolSize = 4)).use {
           database =>
             for
@@ -260,7 +262,13 @@ final class PublicMobilitySseSuite extends CatsEffectSuite:
                       capabilities.map(_.map(_.status.availability)),
                       Right(Some("available"))
                     )
-                    _ <- routesResource(database, catalog, config, regionId)
+                    _ <- routesResource(
+                      database,
+                      catalog,
+                      config,
+                      regionId,
+                      metrics
+                    )
                       .use { routes =>
                         for
                           port <- freePort
@@ -348,6 +356,12 @@ final class PublicMobilitySseSuite extends CatsEffectSuite:
                                       recoveredFrame.contains("event: snapshot")
                                     )
                                     _ <- recoveredStream.cancel
+                                    renderedMetrics <- metrics.renderedMetrics
+                                    _ = assert(
+                                      renderedMetrics.contains(
+                                        "toolycity_api_stream_first_frame_emission_seconds_count{scope=\"vehicles\"} 2"
+                                      )
+                                    )
                                   yield saturated
                                 }
                             }
@@ -365,7 +379,8 @@ final class PublicMobilitySseSuite extends CatsEffectSuite:
       database: Database,
       catalog: PublicCatalogService,
       config: ApiGatewayConfig,
-      regionId: RegionId
+      regionId: RegionId,
+      metrics: RuntimeMetrics
   ): Resource[IO, HttpRoutes[IO]] =
     val (viewConcurrency, scheduleConcurrency) =
       ApiFoundation.publicPoolConcurrency(database.maxPoolSize, config)
@@ -380,7 +395,7 @@ final class PublicMobilitySseSuite extends CatsEffectSuite:
         database,
         catalog,
         boundedConfig,
-        None
+        Some(metrics)
       )
       _ <- Resource.eval(
         vehicleReadView.refreshRegion(regionId).flatMap { refreshed =>

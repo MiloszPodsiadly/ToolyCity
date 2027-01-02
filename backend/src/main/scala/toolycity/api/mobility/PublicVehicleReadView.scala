@@ -212,6 +212,9 @@ private[toolycity] final class PublicVehicleReadView private (
   def recordStreamEvent(event: String, bytes: Int): Unit =
     metrics.foreach(_.apiStreamEvent(event, bytes))
 
+  def recordStreamFirstFrameEmitted(elapsedNanos: Long): Unit =
+    metrics.foreach(_.apiStreamFirstFrameEmitted(elapsedNanos))
+
   private[toolycity] def refreshRegion(regionId: RegionId): IO[Boolean] =
     refreshLocks
       .getOrElse(

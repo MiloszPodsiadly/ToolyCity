@@ -17,6 +17,145 @@ final class RealtimePipelinePerformanceProfileSuite
         val byTime = left._1.compareTo(right._1)
         if byTime == 0 then Integer.compare(left._2, right._2) else byTime
 
+  test("five-region traffic selection keeps the 80/10/10 event mix balanced") {
+    val profile = RealtimePipelinePerformanceProfile.Profile(
+      name = "mixed-selection-test",
+      warmupEvents = 0,
+      measuredEvents = 500,
+      vehicles = 10,
+      interval = 2.millis,
+      timeout = 1.minute,
+      minimumFreeBytes = 0L,
+      traffic = RealtimePipelinePerformanceProfile.TrafficProfile.FiveRegionMixed
+    )
+    val selected = (0 until profile.measuredEvents).map(index =>
+      RealtimePipelinePerformanceProfile.trafficSelection(profile, index)
+    )
+
+    assertEquals(
+      selected.count(_.family == RealtimeEventFamily.VehicleObserved),
+      400
+    )
+    assertEquals(
+      selected.count(_.family == RealtimeEventFamily.TripUpdated),
+      50
+    )
+    assertEquals(
+      selected.count(_.family == RealtimeEventFamily.ServiceAlertUpdated),
+      50
+    )
+    (0 until profile.regionCount).foreach { regionIndex =>
+      val regional = selected.filter(_.regionIndex == regionIndex)
+      assertEquals(regional.size, 100)
+      assertEquals(
+        regional.count(_.family == RealtimeEventFamily.VehicleObserved),
+        80
+      )
+      assertEquals(
+        regional.count(_.family == RealtimeEventFamily.TripUpdated),
+        10
+      )
+      assertEquals(
+        regional.count(_.family == RealtimeEventFamily.ServiceAlertUpdated),
+        10
+      )
+      assert(regional.forall(_.regionalScope))
+      assertEquals(regional.map(_.vehicle).distinct.size, profile.vehicles)
+    }
+    val scopedVehicleIds = (for
+      regionIndex <- 0 until profile.regionCount
+      vehicle <- 0 until profile.vehicles
+    yield RealtimePipelinePerformanceProfile
+      .scopedVehicleKey(vehicle, regionIndex)
+      .vehicleId)
+    assertEquals(
+      scopedVehicleIds.distinct.size,
+      profile.regionCount * profile.vehicles
+    )
+    assertEquals(
+      RealtimePublisherFixtures.performanceRegions.map(_.networkId).distinct.size,
+      profile.regionCount
+    )
+    assertEquals(
+      selected
+        .slice(0, 10)
+        .filter(_.family == RealtimeEventFamily.VehicleObserved)
+        .map(_.vehicle),
+      (0 until 8).toVector
+    )
+    assertEquals(
+      selected
+        .slice(50, 60)
+        .filter(_.family == RealtimeEventFamily.VehicleObserved)
+        .map(_.vehicle),
+      (8 until 16).map(_ % profile.vehicles).toVector
+    )
+  }
+
+  test("mixed projection decoding enforces the vehicle region coordinates") {
+    val regionIndex = 3
+    val region = RealtimePublisherFixtures.performanceRegions(regionIndex)
+    val key = RealtimePipelinePerformanceProfile.scopedVehicleKey(7, regionIndex)
+    val timestamp = baseTime.toString
+    val payload =
+      s"""{"providerId":"${RealtimePublisherFixtures.providerId.value}","datasetId":"${RealtimePublisherFixtures.datasetId.value}","namespaceKind":"dataset","namespace":"${RealtimePublisherFixtures.namespace.value}","vehicleId":"${key.vehicleId}","position":{"longitude":${region.longitude},"latitude":${region.latitude}},"positionObservedAt":"$timestamp","positionReceivedAt":"$timestamp","revision":1}"""
+
+    assert(
+      RealtimePipelinePerformanceProfile
+        .decodeReadableVehicle(
+          payload,
+          key.vehicleId,
+          regionIndex,
+          regionalScope = true
+        )
+        .isRight
+    )
+    assert(
+      RealtimePipelinePerformanceProfile
+        .decodeReadableVehicle(
+          payload,
+          key.vehicleId,
+          expectedRegionIndex = 0,
+          regionalScope = true
+        )
+        .isLeft
+    )
+  }
+
+  test("public HTTP load validator enforces SSE region and cursor continuity") {
+    val snapshot =
+      """{"schemaVersion":1,"regionId":"warsaw","snapshotCursor":"c1","asOf":"2026-12-22T12:00:00Z","complete":true,"status":"available","vehicles":[]}"""
+    val first = RealtimePublicHttpLoad.validateFrame(
+      "warsaw",
+      "snapshot",
+      "c1",
+      snapshot,
+      None
+    )
+    assertEquals(first.map(_.nextCursor), Right(Some("c1")))
+    assert(
+      RealtimePublicHttpLoad
+        .validateFrame("krakow", "snapshot", "c1", snapshot, None)
+        .isLeft
+    )
+
+    val delta =
+      """{"schemaVersion":1,"regionId":"warsaw","fromCursor":"c1","toCursor":"c2","asOf":"2026-12-22T12:00:01Z","upserts":[],"removedVehicleIds":[]}"""
+    val next = RealtimePublicHttpLoad.validateFrame(
+      "warsaw",
+      "delta",
+      "c2",
+      delta,
+      Some("c1")
+    )
+    assertEquals(next.map(_.nextCursor), Right(Some("c2")))
+    assert(
+      RealtimePublicHttpLoad
+        .validateFrame("warsaw", "delta", "c2", delta, Some("c0"))
+        .isLeft
+    )
+  }
+
   private def attempt(
       index: Int,
       vehicle: Int,

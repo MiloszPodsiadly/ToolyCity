@@ -107,6 +107,64 @@ class PostgresSuite extends CatsEffectSuite:
     }
   }
 
+  test("readiness rejects missing realtime vehicle identity capacity scopes") {
+    IntegrationServices.postgres.use { fixture =>
+      val admin = fixture.database.target.dataSource(fixture.admin)
+      val provider = RealtimePublisherFixtures.metadata.providerId.value
+      val namespace = RealtimePublisherFixtures.namespace.value
+      val identityScope =
+        s"provider_id = '$provider' AND namespace_kind = 'dataset' " +
+          s"AND namespace_value = '$namespace'"
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database
+          .resource(fixture.database)
+          .use(
+            _.catalog.registerProviderMetadata(
+              RealtimePublisherFixtures.metadata
+            )
+          )
+        initiallyReady <- Database.resource(fixture.database).use(_.ready)
+        _ = assert(initiallyReady)
+        _ <- executeAsAdmin(
+          admin,
+          "DELETE FROM toolycity.realtime_vehicle_identity_capacity " +
+            "WHERE capacity_scope = 'global'"
+        )
+        missingGlobal <- Database.resource(fixture.database).use(_.ready)
+        _ = assertEquals(missingGlobal, false)
+        _ <- executeAsAdmin(
+          admin,
+          "INSERT INTO toolycity.realtime_vehicle_identity_capacity " +
+            "(capacity_scope, retained_identities, capacity_limit) " +
+            "VALUES ('global', 0, 100000)"
+        )
+        _ <- executeAsAdmin(
+          admin,
+          "DELETE FROM toolycity.realtime_vehicle_identity_capacity " +
+            "WHERE capacity_scope = 'provider' AND provider_id = '" +
+            provider + "'"
+        )
+        missingProvider <- Database.resource(fixture.database).use(_.ready)
+        _ = assertEquals(missingProvider, false)
+        _ <- executeAsAdmin(
+          admin,
+          "INSERT INTO toolycity.realtime_vehicle_identity_capacity " +
+            "(capacity_scope, provider_id, retained_identities) VALUES ('provider', '" +
+            provider + "', 0)"
+        )
+        _ <- executeAsAdmin(
+          admin,
+          "DELETE FROM toolycity.realtime_vehicle_identity_capacity " +
+            "WHERE capacity_scope = 'namespace' AND " + identityScope
+        )
+        missingNamespace <- Database.resource(fixture.database).use(_.ready)
+        _ = assertEquals(missingNamespace, false)
+      yield ()
+    }
+  }
+
   test("receipt capacity migration upgrades an existing V25 database") {
     IntegrationServices.postgres.use { fixture =>
       for

@@ -2871,6 +2871,87 @@ final class RealtimeEventProcessingSuite extends CatsEffectSuite:
   }
 
   test(
+    "projection acknowledgement batches preserve per-target results and order"
+  ) {
+    val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val first = RealtimePublisherFixtures.vehicleSnapshotAt(
+      now.minusSeconds(30L),
+      now,
+      vehicleValue = "batch-ack-first"
+    )
+    val second = RealtimePublisherFixtures.vehicleSnapshotAt(
+      now.minusSeconds(29L),
+      now.plusMillis(1L),
+      vehicleValue = "batch-ack-second"
+    )
+    val trip = RealtimePublisherFixtures.tripSnapshotAt(
+      now,
+      now.plusMillis(2L)
+    )
+
+    withDatabaseFixture { (database, _) =>
+      for
+        _ <- database.realtime.processVehicleEvent(
+          first,
+          identity(eventFor(first), now, 810L)
+        )
+        _ <- database.realtime.processVehicleEvent(
+          second,
+          identity(eventFor(second), now.plusMillis(1L), 811L)
+        )
+        _ <- database.realtime.processTripUpdateEvent(
+          trip,
+          identity(
+            eventFor(trip),
+            now.plusMillis(2L),
+            812L,
+            RealtimeEventConsumer.TripUpdateTopic
+          )
+        )
+        works <- database.realtime.readRealtimeProjectionBatch(10)
+        _ <- IO(assertEquals(works.size, 3))
+        missingTarget = RealtimeProjectionWork(
+          RealtimeProjectionTarget.Vehicle(
+            RealtimePublisherFixtures.providerId.value,
+            "dataset",
+            RealtimePublisherFixtures.namespace.value,
+            "batch-ack-missing"
+          ),
+          revision = 1L,
+          intentRevision = 1L,
+          payload = None,
+          payloadTtlMillis = 0L,
+          requestedAt = now
+        )
+        missingTargetAfter = missingTarget.copy(
+          target = RealtimeProjectionTarget.Vehicle(
+            RealtimePublisherFixtures.providerId.value,
+            "dataset",
+            RealtimePublisherFixtures.namespace.value,
+            "batch-ack-missing-after"
+          )
+        )
+        acknowledged <- database.realtimeProjectionOwnership.use {
+          case None =>
+            IO.raiseError(
+              new IllegalStateException(
+                "projection owner was unavailable for batch acknowledgement test"
+              )
+            )
+          case Some(owner) =>
+            database.realtime.acknowledgeRealtimeProjections(
+              Vector(missingTarget) ++ works ++ Vector(missingTargetAfter),
+              owner.generation
+            )
+        }
+      yield assertEquals(
+        acknowledged,
+        Vector(false, true, true, true, false)
+      )
+    }
+  }
+
+  test(
     "a lost projection owner session cannot acknowledge its pending intent"
   ) {
     val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)

@@ -1,9 +1,10 @@
 package toolycity.api
 
 import cats.data.OptionT
-import cats.effect.{IO, Resource}
+import cats.effect.{IO, Ref, Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
+import fs2.Stream
 import io.circe.{Decoder, Encoder, Json, Printer}
 import io.circe.syntax.*
 import org.http4s.{HttpRoutes, Request, Response, Status}
@@ -17,6 +18,7 @@ import sttp.tapir.docs.openapi.OpenAPIDocsInterpreter
 import sttp.tapir.json.circe.*
 import sttp.tapir.server.http4s.Http4sServerInterpreter
 import java.util.UUID
+import scala.concurrent.duration.FiniteDuration
 import toolycity.api.catalog.{
   ApiProviderCatalog,
   ApiRegionCapabilities,
@@ -647,25 +649,84 @@ object ApiFoundation:
             case true =>
               IO.monotonic.flatMap { started =>
                 routes(request).value
-                  .flatTap { result =>
+                  .flatMap { result =>
                     IO.monotonic.flatMap { ended =>
+                      val endpoint = apiEndpointName(request)
                       val status = result.fold(404)(_.status.code)
-                      metrics.traverse_(value =>
+                      val recordRequest = metrics.traverse_(value =>
                         IO(
                           value.apiRequest(
-                            apiEndpointName(request),
+                            endpoint,
                             status,
                             (ended - started).toNanos
                           )
                         )
                       )
+                      val response = result.map(withRetryAfter)
+                      recordRequest *> response.traverse { value =>
+                        instrumentResponseBody(
+                          value,
+                          endpoint,
+                          started,
+                          metrics
+                        )
+                      }
                     }
                   }
-                  .map(_.map(withRetryAfter))
               }
           }
         )
     }
+
+  private def instrumentResponseBody(
+      response: Response[IO],
+      endpoint: String,
+      requestStartedAt: FiniteDuration,
+      metrics: Option[RuntimeMetrics]
+  ): IO[Response[IO]] =
+    if endpoint == "vehicle_stream" then IO.pure(response)
+    else
+      metrics match
+        case None        => IO.pure(response)
+        case Some(value) =>
+          for
+            firstChunkRecorded <- Ref.of[IO, Boolean](false)
+            emittedBytes <- Ref.of[IO, Long](0L)
+            body = Stream.eval(IO.monotonic).flatMap { bodyStartedAt =>
+              response.body.chunks
+                .evalTap { chunk =>
+                  if chunk.isEmpty then IO.unit
+                  else
+                    emittedBytes.update(_ + chunk.size.toLong) *>
+                      firstChunkRecorded.getAndSet(true).flatMap {
+                        case true  => IO.unit
+                        case false =>
+                          IO.monotonic.flatMap { emittedAt =>
+                            IO(
+                              value.apiResponseFirstChunk(
+                                endpoint,
+                                (emittedAt - requestStartedAt).toNanos
+                              )
+                            )
+                          }
+                      }
+                }
+                .onFinalize(
+                  IO.monotonic.flatMap { finishedAt =>
+                    emittedBytes.get.flatMap(bytes =>
+                      IO(
+                        value.apiResponseBodyTerminated(
+                          endpoint,
+                          (finishedAt - bodyStartedAt).toNanos,
+                          bytes
+                        )
+                      )
+                    )
+                  }
+                )
+                .unchunks
+            }
+          yield response.withBodyStream(body)
 
   private[api] def withRetryAfter(response: Response[IO]): Response[IO] =
     if response.status.code == ApiProblemKind.RateLimited.status then

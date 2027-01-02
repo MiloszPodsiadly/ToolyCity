@@ -76,6 +76,12 @@ private final case class IdentityRequirement(
     role: SourceReferenceRole
 )
 
+private final case class VehicleScopeAuthorizationKey(
+    scope: FeedSnapshotScope,
+    updateMode: SnapshotUpdateMode,
+    requirements: Set[IdentityRequirement]
+)
+
 private final case class TypedEntityWrite(
     entityKey: String,
     sourceNamespace: SourceNamespace,
@@ -221,6 +227,15 @@ final class RealtimeRepository private (
     admission: RealtimeStorageAdmission,
     schedules: ScheduleRepository
 ):
+  private type ReceiptCapacityCharges = scala.collection.mutable.Map[
+    (Int, RealtimeReceiptCapacityLane),
+    (Int, Long)
+  ]
+  private type StorageReservationCharges = scala.collection.mutable.Map[
+    java.util.UUID,
+    (RealtimeStorageReservation, Long, Long)
+  ]
+
   private val receiptCleanupRotation =
     new java.util.concurrent.atomic.AtomicInteger(0)
   import RealtimePersistenceRejectionKind.*
@@ -1447,143 +1462,276 @@ final class RealtimeRepository private (
       snapshot: FeedSnapshot[VehicleObservation],
       identity: RealtimeEventIdentity
   ): IO[RealtimeProcessingOutcome] =
-    (
-      validateSnapshot(snapshot),
-      RealtimeEventIdentityValidation.validate(snapshot, identity)
-    ) match
-      case (Left(kind), _) =>
-        IO.raiseError(new RealtimePersistenceRejected(kind))
-      case (_, None) =>
-        IO.raiseError(
-          new IllegalArgumentException("realtime event identity is invalid")
-        )
-      case (Right(Some((updateMode, records))), Some(validated))
-          if records.size == 1 => {
-        val estimatedRows = 13L
-        val estimatedBytes = 73728L
-        admission
-          .reservePooled(
-            estimatedRows,
-            estimatedBytes,
-            storageLane(identity)
-          )
-          .use { reservation =>
-            transactions
-              .transaction { connection =>
-                val scopeId = measuredDatabaseStage(
-                  "realtime_vehicle_scope_authorization"
-                ) {
-                  lockAndAuthorizeVehicleSnapshot(connection, snapshot, records)
-                }
-                measuredDatabaseStage("realtime_receipt_identity_lock") {
-                  lockReceiptIdentities(connection, snapshot, validated)
-                }
-                val eventDecision = measuredDatabaseStage(
-                  "realtime_vehicle_receipt_decision"
-                ) {
-                  vehicleEventDecision(
+    processVehicleEventsBatch(Vector(snapshot -> identity)).map(_.head)
+
+  private final case class PreparedVehicleEvent(
+      snapshot: FeedSnapshot[VehicleObservation],
+      identity: RealtimeEventIdentity,
+      updateMode: SnapshotUpdateMode,
+      records: Vector[AdmittedFeedRecord[VehicleObservation]],
+      validated: ValidatedRealtimeEventIdentity
+  )
+
+  def processVehicleEventsBatch(
+      events: Vector[(FeedSnapshot[VehicleObservation], RealtimeEventIdentity)]
+  ): IO[Vector[RealtimeProcessingOutcome]] =
+    if events == null || events.size > RealtimeRepository.VehicleEventBatchLimit
+    then
+      IO.raiseError(
+        new IllegalArgumentException("vehicle event batch size is invalid")
+      )
+    else if events.isEmpty then IO.pure(Vector.empty)
+    else
+      events.traverse { case (snapshot, identity) =>
+        prepareVehicleEvent(snapshot, identity)
+      } match
+        case Left(error)     => IO.raiseError(error)
+        case Right(prepared) =>
+          val laneGroups = prepared
+            .groupBy(event => storageLane(event.identity))
+            .toVector
+            .sortBy(_._1)
+          // Reserve each partition batch as one unit. Acquiring one lease per
+          // event can hold a partial batch while waiting for the rest of that
+          // batch, preventing its own lane pool from being replenished.
+          laneGroups
+            .traverse { case (lane, laneEvents) =>
+              admission
+                .reservePooled(
+                  13L * laneEvents.size,
+                  73728L * laneEvents.size,
+                  lane
+                )
+                .map(lane -> _)
+            }
+            .use { laneReservations =>
+              val reservationsByLane = laneReservations.toMap
+              transactions
+                .transaction { connection =>
+                  // Authorization rows are held FOR SHARE through this transaction.
+                  // Reuse is safe only for an identical scope, mode, and role set.
+                  val scopeAuthorizationCache =
+                    scala.collection.mutable.HashMap.empty[
+                      VehicleScopeAuthorizationKey,
+                      Long
+                    ]
+                  val identityCapacityIncrements =
+                    scala.collection.mutable.ArrayBuffer.empty[
+                      (String, String, String, Long)
+                    ]
+                  val receiptCapacityCharges =
+                    scala.collection.mutable.HashMap.empty[
+                      (Int, RealtimeReceiptCapacityLane),
+                      (Int, Long)
+                    ]
+                  val storageReservationCharges =
+                    scala.collection.mutable.HashMap.empty[
+                      java.util.UUID,
+                      (RealtimeStorageReservation, Long, Long)
+                    ]
+                  val outcomes = prepared.map { event =>
+                    processVehicleEventInTransaction(
+                      connection,
+                      event,
+                      reservationsByLane(storageLane(event.identity)),
+                      scopeAuthorizationCache,
+                      receiptCapacityCharges,
+                      identityCapacityIncrements,
+                      storageReservationCharges
+                    )
+                  }
+                  applyStorageReservationCharges(
                     connection,
-                    snapshot,
-                    validated,
-                    records.head.value.metadata.observedAt
+                    storageReservationCharges
                   )
+                  reserveVehicleReceiptCapacity(
+                    connection,
+                    receiptCapacityCharges
+                  )
+                  if identityCapacityIncrements.nonEmpty then
+                    measuredDatabaseStage(
+                      "realtime_vehicle_identity_capacity"
+                    ) {
+                      reserveVehicleIdentityCapacity(
+                        connection,
+                        identityCapacityIncrements.toVector
+                      )
+                    }
+                  outcomes
                 }
-                eventDecision.transport match
-                  case ExistingRealtimeReceipt.Durable(outcome) =>
-                    StorageReservationGate.assertActive(
-                      connection,
-                      reservation.reservationId,
-                      "realtime_history",
-                      reservation.ownerId,
-                      reservation.fenceEpoch
-                    )
-                    outcome
-                  case ExistingRealtimeReceipt.RecordConflict =>
-                    consumeReceiptGrowth(
-                      connection,
-                      reservation,
-                      rows = 1L,
-                      bytes = RealtimeReceiptLimits.RowBytes
-                    )
-                    insertEventReceipt(
-                      connection,
-                      snapshot,
-                      validated,
-                      "conflict",
-                      expiresAt = terminalReceiptExpiry(connection)
-                    )
-                    RealtimeProcessingOutcome.Conflict
-                  case ExistingRealtimeReceipt.New =>
-                    eventDecision.terminalOutcome match
-                      case Some(outcome) =>
-                        consumeReceiptGrowth(
-                          connection,
-                          reservation,
-                          rows = 1L,
-                          bytes = RealtimeReceiptLimits.RowBytes
-                        )
-                        insertEventReceipt(
-                          connection,
-                          snapshot,
-                          validated,
-                          outcome,
-                          expiresAt = terminalReceiptExpiry(connection)
-                        )
-                        processingOutcome(outcome)
-                      case None =>
-                        eventDecision.logicalFingerprint match
-                          case Some(existingFingerprint)
-                              if existingFingerprint ==
-                                validated.canonicalFingerprint =>
-                            consumeReceiptGrowth(
-                              connection,
-                              reservation,
-                              rows = 1L,
-                              bytes = RealtimeReceiptLimits.RowBytes
-                            )
-                            insertEventReceipt(
-                              connection,
-                              snapshot,
-                              validated,
-                              "duplicate",
-                              expiresAt = validated.appendedAt.plusSeconds(
-                                RealtimeReceiptLimits.vehicleRetentionSeconds
-                              )
-                            )
-                            RealtimeProcessingOutcome.Duplicate
-                          case Some(_) =>
-                            consumeReceiptGrowth(
-                              connection,
-                              reservation,
-                              rows = 1L,
-                              bytes = RealtimeReceiptLimits.RowBytes
-                            )
-                            insertEventReceipt(
-                              connection,
-                              snapshot,
-                              validated,
-                              "conflict",
-                              expiresAt = terminalReceiptExpiry(connection)
-                            )
-                            RealtimeProcessingOutcome.Conflict
-                          case None =>
-                            processNewVehicleEvent(
-                              connection,
-                              snapshot,
-                              updateMode,
-                              records,
-                              scopeId,
-                              validated,
-                              reservation
-                            )
-              }
-              .flatTap(_ => reservation.commit(0L, 0L))
-          }
+                .flatTap(_ =>
+                  laneReservations.traverse_ { case (_, reservation) =>
+                    reservation.commit(0L, 0L)
+                  }
+                )
+            }
+
+  private def prepareVehicleEvent(
+      snapshot: FeedSnapshot[VehicleObservation],
+      identity: RealtimeEventIdentity
+  ): Either[Throwable, PreparedVehicleEvent] =
+    validateSnapshot(snapshot) match
+      case Left(kind) => Left(new RealtimePersistenceRejected(kind))
+      case Right(Some((updateMode, records))) if records.size == 1 =>
+        RealtimeEventIdentityValidation.validate(snapshot, identity) match
+          case Some(validated) =>
+            Right(
+              PreparedVehicleEvent(
+                snapshot,
+                identity,
+                updateMode,
+                records,
+                validated
+              )
+            )
+          case None =>
+            Left(
+              new IllegalArgumentException(
+                "realtime event identity is invalid"
+              )
+            )
+      case Right(_) =>
+        Left(new RealtimePersistenceRejected(UnsupportedSnapshotMutation))
+
+  private def processVehicleEventInTransaction(
+      connection: Connection,
+      event: PreparedVehicleEvent,
+      reservation: RealtimeStorageReservation,
+      scopeAuthorizationCache: scala.collection.mutable.Map[
+        VehicleScopeAuthorizationKey,
+        Long
+      ],
+      receiptCapacityCharges: ReceiptCapacityCharges,
+      identityCapacityIncrements: scala.collection.mutable.ArrayBuffer[
+        (String, String, String, Long)
+      ],
+      storageReservationCharges: StorageReservationCharges
+  ): RealtimeProcessingOutcome =
+    val snapshot = event.snapshot
+    val records = event.records
+    val validated = event.validated
+    val authorizationKey = VehicleScopeAuthorizationKey(
+      snapshot.scope,
+      event.updateMode,
+      requiredIdentityRoles(records)
+    )
+    val scopeId = scopeAuthorizationCache.getOrElseUpdate(
+      authorizationKey,
+      measuredDatabaseStage("realtime_vehicle_scope_authorization") {
+        lockAndAuthorizeVehicleSnapshot(connection, snapshot, records)
       }
-      case (Right(_), _) =>
-        IO.raiseError(
-          new RealtimePersistenceRejected(UnsupportedSnapshotMutation)
+    )
+    measuredDatabaseStage("realtime_receipt_identity_lock") {
+      lockReceiptIdentities(connection, snapshot, validated)
+    }
+    val eventDecision = measuredDatabaseStage(
+      "realtime_vehicle_receipt_decision"
+    ) {
+      vehicleEventDecision(
+        connection,
+        snapshot,
+        validated,
+        records.head.value.metadata.observedAt
+      )
+    }
+    eventDecision.transport match
+      case ExistingRealtimeReceipt.Durable(outcome) =>
+        StorageReservationGate.assertActive(
+          connection,
+          reservation.reservationId,
+          "realtime_history",
+          reservation.ownerId,
+          reservation.fenceEpoch
         )
+        outcome
+      case ExistingRealtimeReceipt.RecordConflict =>
+        consumeReceiptGrowth(
+          connection,
+          reservation,
+          rows = 1L,
+          bytes = RealtimeReceiptLimits.RowBytes,
+          storageReservationCharges = Some(storageReservationCharges)
+        )
+        insertVehicleEventReceipt(
+          connection,
+          snapshot,
+          validated,
+          "conflict",
+          expiresAt = terminalReceiptExpiry(connection),
+          receiptCapacityCharges = receiptCapacityCharges
+        )
+        RealtimeProcessingOutcome.Conflict
+      case ExistingRealtimeReceipt.New =>
+        eventDecision.terminalOutcome match
+          case Some(outcome) =>
+            consumeReceiptGrowth(
+              connection,
+              reservation,
+              rows = 1L,
+              bytes = RealtimeReceiptLimits.RowBytes,
+              storageReservationCharges = Some(storageReservationCharges)
+            )
+            insertVehicleEventReceipt(
+              connection,
+              snapshot,
+              validated,
+              outcome,
+              expiresAt = terminalReceiptExpiry(connection),
+              receiptCapacityCharges = receiptCapacityCharges
+            )
+            processingOutcome(outcome)
+          case None =>
+            eventDecision.logicalFingerprint match
+              case Some(existingFingerprint)
+                  if existingFingerprint == validated.canonicalFingerprint =>
+                consumeReceiptGrowth(
+                  connection,
+                  reservation,
+                  rows = 1L,
+                  bytes = RealtimeReceiptLimits.RowBytes,
+                  storageReservationCharges = Some(storageReservationCharges)
+                )
+                insertVehicleEventReceipt(
+                  connection,
+                  snapshot,
+                  validated,
+                  "duplicate",
+                  expiresAt = validated.appendedAt.plusSeconds(
+                    RealtimeReceiptLimits.vehicleRetentionSeconds
+                  ),
+                  receiptCapacityCharges = receiptCapacityCharges
+                )
+                RealtimeProcessingOutcome.Duplicate
+              case Some(_) =>
+                consumeReceiptGrowth(
+                  connection,
+                  reservation,
+                  rows = 1L,
+                  bytes = RealtimeReceiptLimits.RowBytes,
+                  storageReservationCharges = Some(storageReservationCharges)
+                )
+                insertVehicleEventReceipt(
+                  connection,
+                  snapshot,
+                  validated,
+                  "conflict",
+                  expiresAt = terminalReceiptExpiry(connection),
+                  receiptCapacityCharges = receiptCapacityCharges
+                )
+                RealtimeProcessingOutcome.Conflict
+              case None =>
+                processNewVehicleEvent(
+                  connection,
+                  snapshot,
+                  event.updateMode,
+                  records,
+                  scopeId,
+                  validated,
+                  reservation,
+                  receiptCapacityCharges,
+                  identityCapacityIncrements,
+                  storageReservationCharges
+                )
 
   private def processNewVehicleEvent(
       connection: Connection,
@@ -1592,7 +1740,12 @@ final class RealtimeRepository private (
       records: Vector[AdmittedFeedRecord[VehicleObservation]],
       scopeId: Long,
       identity: ValidatedRealtimeEventIdentity,
-      reservation: RealtimeStorageReservation
+      reservation: RealtimeStorageReservation,
+      receiptCapacityCharges: ReceiptCapacityCharges,
+      capacityIncrements: scala.collection.mutable.ArrayBuffer[
+        (String, String, String, Long)
+      ],
+      storageReservationCharges: StorageReservationCharges
   ): RealtimeProcessingOutcome =
     val observation = records.head.value
     val lifecycleKey = observation.tripReference.flatMap { reference =>
@@ -1631,31 +1784,30 @@ final class RealtimeRepository private (
             )
 
     if !acceptedByLifecycle then
-      measuredDatabaseStage("realtime_storage_receipt_consumption") {
-        consumeReceiptGrowth(
-          connection,
-          reservation,
-          rows = 1L,
-          bytes = RealtimeReceiptLimits.RowBytes
-        )
-      }
-      insertEventReceipt(
+      consumeReceiptGrowth(
+        connection,
+        reservation,
+        rows = 1L,
+        bytes = RealtimeReceiptLimits.RowBytes,
+        storageReservationCharges = Some(storageReservationCharges)
+      )
+      insertVehicleEventReceipt(
         connection,
         snapshot,
         identity,
         "permanently_rejected",
-        expiresAt = terminalReceiptExpiry(connection)
+        expiresAt = terminalReceiptExpiry(connection),
+        receiptCapacityCharges = receiptCapacityCharges
       )
       RealtimeProcessingOutcome.PermanentlyRejected
     else
-      measuredDatabaseStage("realtime_storage_receipt_consumption") {
-        consumeReceiptGrowth(
-          connection,
-          reservation,
-          rows = 8L,
-          bytes = 2L * RealtimeReceiptLimits.RowBytes + 24L * 1024L
-        )
-      }
+      consumeReceiptGrowth(
+        connection,
+        reservation,
+        rows = 8L,
+        bytes = 2L * RealtimeReceiptLimits.RowBytes + 24L * 1024L,
+        storageReservationCharges = Some(storageReservationCharges)
+      )
       measuredDatabaseStage("realtime_logical_identity_insert") {
         insertLogicalMeasurement(connection, snapshot, identity)
       }
@@ -1669,16 +1821,13 @@ final class RealtimeRepository private (
             Some(scopeId)
           )
         }
+      capacityIncrements ++= identityCapacityIncrements
       if write.newVehicleIdentities > 0 then
-        StorageReservationGate.consume(
-          connection,
-          reservation.reservationId,
-          "realtime_history",
-          reservation.ownerId,
-          reservation.fenceEpoch,
+        accumulateStorageReservationCharge(
+          storageReservationCharges,
+          reservation,
           rows = 4L * write.newVehicleIdentities,
-          bytes = 32768L * write.newVehicleIdentities,
-          phase = "realtime"
+          bytes = 32768L * write.newVehicleIdentities
         )
       persistTripLifecycleObservation(
         connection,
@@ -1688,33 +1837,26 @@ final class RealtimeRepository private (
         lifecycleKey,
         lifecycleState,
         acceptedAt,
-        reservation
+        reservation,
+        storageReservationCharges
       )
       val storedOutcome =
         if write.changedVehicles.isEmpty &&
           write.olderOrConflictingLatestWrites > 0
         then "stale"
         else "applied"
-      if identityCapacityIncrements.nonEmpty then
-        measuredDatabaseStage("realtime_vehicle_identity_capacity") {
-          reserveVehicleIdentityCapacity(
-            connection,
-            identityCapacityIncrements
-          )
-        }
-      measuredDatabaseStage("realtime_receipt_insert") {
-        insertEventReceipt(
-          connection,
-          snapshot,
-          identity,
-          storedOutcome,
-          expiresAt = identity.appendedAt.plusSeconds(
-            RealtimeReceiptLimits.vehicleRetentionSeconds
-          ),
-          capacityRows = 2,
-          capacityBytes = 2L * RealtimeReceiptLimits.RowBytes
-        )
-      }
+      insertVehicleEventReceipt(
+        connection,
+        snapshot,
+        identity,
+        storedOutcome,
+        expiresAt = identity.appendedAt.plusSeconds(
+          RealtimeReceiptLimits.vehicleRetentionSeconds
+        ),
+        receiptCapacityCharges = receiptCapacityCharges,
+        capacityRows = 2,
+        capacityBytes = 2L * RealtimeReceiptLimits.RowBytes
+      )
       if storedOutcome == "stale" then RealtimeProcessingOutcome.Stale
       else RealtimeProcessingOutcome.Applied(write)
 
@@ -1821,7 +1963,8 @@ final class RealtimeRepository private (
       lifecycleKey: Option[TripInstanceKey],
       lifecycleState: Option[StoredTripLifecycleState],
       acceptedAt: Option[Instant],
-      reservation: RealtimeStorageReservation
+      reservation: RealtimeStorageReservation,
+      storageReservationCharges: StorageReservationCharges
   ): Unit =
     (observation, lifecycleKey) match
       case (value, Some(key)) =>
@@ -1847,7 +1990,8 @@ final class RealtimeRepository private (
               connection,
               reservation,
               rows = 1L,
-              bytes = 8192L
+              bytes = 8192L,
+              storageReservationCharges = Some(storageReservationCharges)
             )
             upsertTripLifecycleObservation(
               connection,
@@ -1865,7 +2009,8 @@ final class RealtimeRepository private (
               connection,
               reservation,
               rows = 1L,
-              bytes = 4096L
+              bytes = 4096L,
+              storageReservationCharges = Some(storageReservationCharges)
             )
             insertInitialTripLifecycleCoverage(
               connection,
@@ -3061,53 +3206,93 @@ final class RealtimeRepository private (
       works: Vector[RealtimeProjectionWork],
       ownerGeneration: Long
   ): Vector[Boolean] =
-    works.map { work =>
-      query(
-        connection,
-        """SELECT toolycity.acknowledge_realtime_projection_owned(
-          |  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-          |)""".stripMargin
-      ) { statement =>
-        work.target match
-          case RealtimeProjectionTarget.Vehicle(
-                providerId,
-                namespaceKind,
-                namespaceValue,
-                vehicleId
-              ) =>
-            statement.setString(1, "vehicle")
-            statement.setString(2, providerId)
-            statement.setString(3, namespaceKind)
-            statement.setString(4, namespaceValue)
-            statement.setString(5, vehicleId)
-            statement.setNull(6, Types.VARCHAR)
-            statement.setNull(7, Types.VARCHAR)
-            statement.setNull(8, Types.BIGINT)
-            statement.setNull(9, Types.VARCHAR)
-            statement.setNull(10, Types.VARCHAR)
-          case RealtimeProjectionTarget.Typed(
-                providerId,
-                datasetId,
-                feedId,
-                scopeId,
-                capability,
-                entityKey
-              ) =>
-            statement.setString(1, "typed")
-            statement.setString(2, providerId)
-            statement.setNull(3, Types.VARCHAR)
-            statement.setNull(4, Types.VARCHAR)
-            statement.setNull(5, Types.VARCHAR)
-            statement.setString(6, datasetId)
-            statement.setString(7, feedId)
-            statement.setLong(8, scopeId)
-            statement.setString(9, capability)
-            statement.setString(10, entityKey)
-        statement.setLong(11, work.revision)
-        statement.setLong(12, work.intentRevision)
-        statement.setLong(13, ownerGeneration)
-      }(_.getBoolean(1)).headOption.getOrElse(false)
+    val arguments = works.map { work =>
+      val targetFields = work.target match
+        case RealtimeProjectionTarget.Vehicle(
+              providerId,
+              namespaceKind,
+              namespaceValue,
+              vehicleId
+            ) =>
+          Vector[AnyRef](
+            "vehicle",
+            providerId,
+            namespaceKind,
+            namespaceValue,
+            vehicleId,
+            null,
+            null,
+            null,
+            null,
+            null
+          )
+        case RealtimeProjectionTarget.Typed(
+              providerId,
+              datasetId,
+              feedId,
+              scopeId,
+              capability,
+              entityKey
+            ) =>
+          Vector[AnyRef](
+            "typed",
+            providerId,
+            null,
+            null,
+            null,
+            datasetId,
+            feedId,
+            java.lang.Long.valueOf(scopeId),
+            capability,
+            entityKey
+          )
+      targetFields ++ Vector[AnyRef](
+        java.lang.Long.valueOf(work.revision),
+        java.lang.Long.valueOf(work.intentRevision)
+      )
     }
+    val sqlTypes = Vector(
+      "text",
+      "text",
+      "text",
+      "text",
+      "text",
+      "text",
+      "text",
+      "bigint",
+      "text",
+      "text",
+      "bigint",
+      "bigint"
+    )
+    val arrays = scala.collection.mutable.ArrayBuffer.empty[java.sql.Array]
+    val placeholders = List.fill(13)("?").mkString(", ")
+    val sql =
+      "SELECT ordinal, acknowledged FROM " +
+        "toolycity.acknowledge_realtime_projection_batch_owned(" +
+        placeholders + ") ORDER BY ordinal"
+    try
+      sqlTypes.indices.foreach { column =>
+        val values = arguments.map(_(column)).toArray[AnyRef]
+        arrays += connection.createArrayOf(sqlTypes(column), values)
+      }
+      val results = query(connection, sql) { statement =>
+        arrays.zipWithIndex.foreach { case (array, index) =>
+          statement.setArray(index + 1, array)
+        }
+        statement.setLong(13, ownerGeneration)
+      }(result => result.getInt(1) -> result.getBoolean(2))
+      val expectedOrdinals = Vector.tabulate(works.size)(_ + 1)
+      if results.map(_._1) != expectedOrdinals then
+        throw new IllegalStateException(
+          "projection acknowledgement batch returned incomplete results"
+        )
+      results.map(_._2)
+    finally
+      arrays.foreach { array =>
+        try array.free()
+        catch case _: SQLException => ()
+      }
 
   def realtimeProjectionBacklog: IO[RealtimeProjectionBacklog] =
     transactions.transaction { connection =>
@@ -6123,8 +6308,6 @@ final class RealtimeRepository private (
       capacityRows: Int = 1,
       capacityBytes: Long = RealtimeReceiptLimits.RowBytes
   ): Unit =
-    val (kind, value) = namespace(snapshot.scope.identityNamespace)
-    val mode = snapshot.scope.mode.map(modeCode)
     val capacityLane = RealtimeReceiptLimits.lane(snapshot.scope.capability)
     val laneColumn = RealtimeReceiptLimits.laneColumn(capacityLane)
     val laneLimit = RealtimeReceiptLimits.laneLimit(capacityLane)
@@ -6159,28 +6342,125 @@ final class RealtimeRepository private (
       statement.setLong(8, capacityBytes)
       statement.setInt(9, laneLimit)
       statement.setInt(10, capacityRows)
-      statement.setString(11, snapshot.scope.datasetId.providerId.value)
-      statement.setString(12, snapshot.scope.datasetId.value)
-      statement.setString(13, snapshot.scope.feedId.value)
-      statement.setString(14, kind)
-      statement.setString(15, value)
-      statement.setString(16, snapshot.scope.region.map(_.value).orNull)
-      statement.setString(17, snapshot.scope.network.map(_.value).orNull)
-      statement.setString(18, mode.map(_._1).orNull)
-      statement.setString(19, mode.flatMap(_._2).orNull)
-      statement.setString(20, capabilityCode(snapshot.scope.capability))
-      statement.setString(21, eventFamilyCode(snapshot.scope.capability))
-      statement.setString(22, identity.eventId)
-      statement.setString(23, identity.logicalMeasurementId)
-      statement.setString(24, identity.canonicalFingerprint)
-      statement.setString(25, identity.topic)
-      statement.setInt(26, identity.partition)
-      statement.setLong(27, identity.offset)
-      statement.setTimestamp(28, Timestamp.from(identity.appendedAt))
-      statement.setString(29, outcome)
-      statement.setTimestamp(30, Timestamp.from(expiresAt))
+      bindEventReceipt(
+        statement,
+        11,
+        snapshot,
+        identity,
+        outcome,
+        expiresAt
+      )
     }
     if changed != 1 then throw new RealtimeReceiptCapacityExceeded
+
+  private def insertVehicleEventReceipt(
+      connection: Connection,
+      snapshot: FeedSnapshot[?],
+      identity: ValidatedRealtimeEventIdentity,
+      outcome: String,
+      expiresAt: Instant,
+      receiptCapacityCharges: ReceiptCapacityCharges,
+      capacityRows: Int = 1,
+      capacityBytes: Long = RealtimeReceiptLimits.RowBytes
+  ): Unit =
+    measuredDatabaseStage("realtime_receipt_insert") {
+      insertEventReceiptRow(
+        connection,
+        snapshot,
+        identity,
+        outcome,
+        expiresAt
+      )
+    }
+    val key = identity.capacityShard ->
+      RealtimeReceiptLimits.lane(snapshot.scope.capability)
+    val (previousRows, previousBytes) = receiptCapacityCharges.getOrElse(
+      key,
+      0 -> 0L
+    )
+    receiptCapacityCharges.update(
+      key,
+      Math.addExact(previousRows, capacityRows) ->
+        Math.addExact(previousBytes, capacityBytes)
+    )
+
+  private def insertEventReceiptRow(
+      connection: Connection,
+      snapshot: FeedSnapshot[?],
+      identity: ValidatedRealtimeEventIdentity,
+      outcome: String,
+      expiresAt: Instant
+  ): Unit =
+    val changed = executeUpdate(
+      connection,
+      """INSERT INTO toolycity.realtime_event_receipt
+        |  (provider_id, dataset_id, feed_id, namespace_kind, namespace_value,
+        |   scope_region_id, scope_network_id, scope_mode, scope_mode_source_code,
+        |   admission_purpose, capability, family, event_id,
+        |   logical_measurement_id, canonical_fingerprint, topic, partition_id,
+        |   offset_value, broker_timestamp, outcome, expires_at, capacity_shard)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'production', ?, ?, ?, ?, ?, ?, ?,
+        |        ?, ?, ?, ?, ?)""".stripMargin
+    ) { statement =>
+      bindEventReceipt(statement, 1, snapshot, identity, outcome, expiresAt)
+      statement.setInt(21, identity.capacityShard)
+    }
+    if changed != 1 then
+      throw new IllegalStateException("realtime event receipt was not inserted")
+
+  private def bindEventReceipt(
+      statement: PreparedStatement,
+      start: Int,
+      snapshot: FeedSnapshot[?],
+      identity: ValidatedRealtimeEventIdentity,
+      outcome: String,
+      expiresAt: Instant
+  ): Unit =
+    val (kind, value) = namespace(snapshot.scope.identityNamespace)
+    val mode = snapshot.scope.mode.map(modeCode)
+    statement.setString(start, snapshot.scope.datasetId.providerId.value)
+    statement.setString(start + 1, snapshot.scope.datasetId.value)
+    statement.setString(start + 2, snapshot.scope.feedId.value)
+    statement.setString(start + 3, kind)
+    statement.setString(start + 4, value)
+    statement.setString(
+      start + 5,
+      snapshot.scope.region.map(_.value).orNull
+    )
+    statement.setString(
+      start + 6,
+      snapshot.scope.network.map(_.value).orNull
+    )
+    statement.setString(start + 7, mode.map(_._1).orNull)
+    statement.setString(start + 8, mode.flatMap(_._2).orNull)
+    statement.setString(start + 9, capabilityCode(snapshot.scope.capability))
+    statement.setString(
+      start + 10,
+      eventFamilyCode(snapshot.scope.capability)
+    )
+    statement.setString(start + 11, identity.eventId)
+    statement.setString(start + 12, identity.logicalMeasurementId)
+    statement.setString(start + 13, identity.canonicalFingerprint)
+    statement.setString(start + 14, identity.topic)
+    statement.setInt(start + 15, identity.partition)
+    statement.setLong(start + 16, identity.offset)
+    statement.setTimestamp(start + 17, Timestamp.from(identity.appendedAt))
+    statement.setString(start + 18, outcome)
+    statement.setTimestamp(start + 19, Timestamp.from(expiresAt))
+
+  private def reserveVehicleReceiptCapacity(
+      connection: Connection,
+      charges: ReceiptCapacityCharges
+  ): Unit =
+    // Apply capacity updates after all receipt rows are written so shard locks
+    // are held only during the final, deterministic part of the batch transaction.
+    charges.toVector
+      .sortBy { case ((shardId, lane), _) => (shardId, lane.toString) }
+      .foreach { case ((shardId, lane), (rows, bytes)) =>
+        measuredDatabaseStage("realtime_receipt_capacity_batch") {
+          addReceiptCapacity(connection, shardId, rows, bytes, lane)
+        }
+      }
 
   private def processingOutcome(value: String): RealtimeProcessingOutcome =
     value match
@@ -6310,18 +6590,73 @@ final class RealtimeRepository private (
       connection: Connection,
       reservation: RealtimeStorageReservation,
       rows: Long,
+      bytes: Long,
+      storageReservationCharges: Option[StorageReservationCharges] = None
+  ): Unit =
+    storageReservationCharges match
+      case Some(charges) =>
+        accumulateStorageReservationCharge(charges, reservation, rows, bytes)
+      case None =>
+        StorageReservationGate.consume(
+          connection,
+          reservation.reservationId,
+          "realtime_history",
+          reservation.ownerId,
+          reservation.fenceEpoch,
+          rows,
+          bytes,
+          "realtime"
+        )
+
+  private def accumulateStorageReservationCharge(
+      charges: StorageReservationCharges,
+      reservation: RealtimeStorageReservation,
+      rows: Long,
       bytes: Long
   ): Unit =
-    StorageReservationGate.consume(
-      connection,
-      reservation.reservationId,
-      "realtime_history",
-      reservation.ownerId,
-      reservation.fenceEpoch,
-      rows,
-      bytes,
-      "realtime"
+    if charges == null || reservation == null || rows <= 0L || bytes <= 0L then
+      throw new IllegalArgumentException(
+        "realtime storage reservation charge is invalid"
+      )
+    val previous = charges.get(reservation.reservationId)
+    val (previousReservation, previousRows, previousBytes) = previous.getOrElse(
+      (reservation, 0L, 0L)
     )
+    if previousReservation.ownerId != reservation.ownerId ||
+      previousReservation.fenceEpoch != reservation.fenceEpoch
+    then
+      throw new IllegalStateException(
+        "realtime storage reservation identity changed within a batch"
+      )
+    charges.update(
+      reservation.reservationId,
+      (
+        reservation,
+        Math.addExact(previousRows, rows),
+        Math.addExact(previousBytes, bytes)
+      )
+    )
+
+  private def applyStorageReservationCharges(
+      connection: Connection,
+      charges: StorageReservationCharges
+  ): Unit =
+    charges.toVector
+      .sortBy(_._1.toString)
+      .foreach { case (_, (reservation, rows, bytes)) =>
+        measuredDatabaseStage("realtime_storage_reservation_charge") {
+          StorageReservationGate.consume(
+            connection,
+            reservation.reservationId,
+            "realtime_history",
+            reservation.ownerId,
+            reservation.fenceEpoch,
+            rows,
+            bytes,
+            "realtime"
+          )
+        }
+      }
 
   private def findTerminalRejection(
       connection: Connection,
@@ -7123,7 +7458,18 @@ final class RealtimeRepository private (
       increments: Vector[(String, String, String, Long)]
   ): Unit =
     if increments.isEmpty then return
-    val providerIncrements = increments.groupMapReduce(_._1)(_._4) {
+    val namespaceIncrements = increments
+      .groupMapReduce(entry => (entry._1, entry._2, entry._3))(_._4) {
+        (left, right) => Math.addExact(left, right)
+      }
+      .toVector
+      .sortBy { case ((providerId, namespaceKind, namespaceValue), _) =>
+        (providerId, namespaceKind, namespaceValue)
+      }
+      .map { case ((providerId, namespaceKind, namespaceValue), count) =>
+        (providerId, namespaceKind, namespaceValue, count)
+      }
+    val providerIncrements = namespaceIncrements.groupMapReduce(_._1)(_._4) {
       (left, right) => Math.addExact(left, right)
     }
     val globalIncrement =
@@ -7142,7 +7488,7 @@ final class RealtimeRepository private (
       ) ++ providerIncrements.toVector.sortBy(_._1).map {
         case (providerId, count) =>
           ("provider", Some(providerId), None, None, count)
-      } ++ increments.sortBy(entry => (entry._1, entry._2, entry._3)).map {
+      } ++ namespaceIncrements.map {
         case (providerId, namespaceKind, namespaceValue, count) =>
           (
             "namespace",
@@ -8050,6 +8396,7 @@ final class RealtimeRepository private (
 
 object RealtimeRepository:
   val PublicReadMaxLatestPositions: Int = 5000
+  val VehicleEventBatchLimit: Int = 16
 
   def apply(
       transactions: JdbcTransactionRunner,

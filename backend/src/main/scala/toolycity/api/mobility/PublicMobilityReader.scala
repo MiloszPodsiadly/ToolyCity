@@ -659,41 +659,44 @@ final class PublicMobilityReader private[toolycity] (
     if limit <= 0 || limit > 100 || invalidCursor then
       IO.pure(Left(ApiProblemKind.InvalidParameter))
     else
-      val prepare = vehicleReadView.region(regionId).flatMap {
-        case Left(problem)     => IO.pure(Left(problem))
-        case Right(generation) =>
-          vehicleSnapshot(regionId, bounds, limit, generation) match
-            case Left(problem)   => IO.pure(Left(problem))
-            case Right(snapshot) =>
-              val initial = ApiVehicleSseFrame
-                .event(
-                  snapshot.snapshotCursor,
-                  "snapshot",
-                  snapshot.asJson.noSpaces
-                )
-                .toOption
-                .filter(frameWithinSseBudget)
-              initial match
-                case None => IO.pure(Left(ApiProblemKind.ResponseTooLarge))
-                case Some(frame) =>
-                  IO.pure(
-                    Right(
-                      vehicleStreamBody(
-                        regionId,
-                        bounds,
-                        limit,
-                        generation,
-                        snapshot,
-                        frame
+      IO.monotonic.flatMap { requestStartedAt =>
+        val prepare = vehicleReadView.region(regionId).flatMap {
+          case Left(problem)     => IO.pure(Left(problem))
+          case Right(generation) =>
+            vehicleSnapshot(regionId, bounds, limit, generation) match
+              case Left(problem)   => IO.pure(Left(problem))
+              case Right(snapshot) =>
+                val initial = ApiVehicleSseFrame
+                  .event(
+                    snapshot.snapshotCursor,
+                    "snapshot",
+                    snapshot.asJson.noSpaces
+                  )
+                  .toOption
+                  .filter(frameWithinSseBudget)
+                initial match
+                  case None => IO.pure(Left(ApiProblemKind.ResponseTooLarge))
+                  case Some(frame) =>
+                    IO.pure(
+                      Right(
+                        vehicleStreamBody(
+                          regionId,
+                          bounds,
+                          limit,
+                          generation,
+                          snapshot,
+                          frame,
+                          requestStartedAt
+                        )
                       )
                     )
-                  )
+        }
+        PublicMobilityReader.withStreamSlot(
+          vehicleReadView.tryAcquireStream,
+          vehicleReadView.releaseStream,
+          prepare
+        )(body => body.onFinalize(vehicleReadView.releaseStream))
       }
-      PublicMobilityReader.withStreamSlot(
-        vehicleReadView.tryAcquireStream,
-        vehicleReadView.releaseStream,
-        prepare
-      )(body => body.onFinalize(vehicleReadView.releaseStream))
 
   def routeGeometry(
       regionId: RegionId,
@@ -2256,10 +2259,29 @@ final class PublicMobilityReader private[toolycity] (
       limit: Int,
       initialGeneration: PublicVehicleRegionGeneration,
       initialSnapshot: ApiVehicleSnapshot,
-      initialFrame: String
+      initialFrame: String,
+      requestStartedAt: FiniteDuration
   ): Stream[IO, String] =
-    Stream.eval(Ref.of[IO, Option[SentVehicleSnapshot]](None)).flatMap {
-      lastSent =>
+    Stream
+      .eval(
+        (
+          Ref.of[IO, Option[SentVehicleSnapshot]](None),
+          Ref.of[IO, Boolean](false)
+        ).tupled
+      )
+      .flatMap { (lastSent, firstFrameRecorded) =>
+        def recordFirstFrame: IO[Unit] =
+          firstFrameRecorded.getAndSet(true).flatMap {
+            case true  => IO.unit
+            case false =>
+              IO.monotonic.flatMap { emittedAt =>
+                IO(
+                  vehicleReadView.recordStreamFirstFrameEmitted(
+                    (emittedAt - requestStartedAt).toNanos
+                  )
+                )
+              }
+          }
         val initial = Stream
           .eval(
             initialVehicleFrame(
@@ -2269,11 +2291,13 @@ final class PublicMobilityReader private[toolycity] (
               initialFrame,
               lastSent
             )
+              .flatTap(frame => IO.whenA(frame.nonEmpty)(recordFirstFrame))
           )
           .unNone
         val updates = vehicleReadView
           .changes(regionId)
           .evalMap(_ => nextStreamFrame(regionId, bounds, limit, lastSent))
+          .evalTap(frame => IO.whenA(frame.flatten.nonEmpty)(recordFirstFrame))
           .unNoneTerminate
           .unNone
         val heartbeats = Stream
@@ -2301,7 +2325,7 @@ final class PublicMobilityReader private[toolycity] (
           )
           .unNoneTerminate
         initial ++ updates.mergeHaltBoth(heartbeats)
-    }
+      }
 
   private def initialVehicleFrame(
       regionId: RegionId,

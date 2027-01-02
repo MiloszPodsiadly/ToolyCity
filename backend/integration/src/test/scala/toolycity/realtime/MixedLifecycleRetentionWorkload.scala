@@ -183,6 +183,8 @@ private[realtime] object MixedLifecycleRetentionWorkload:
 
   private final case class RegionFixture(
       index: Int,
+      regionId: RegionId,
+      regionName: String,
       providerId: ProviderId,
       datasetId: DatasetId,
       versionId: ScheduleVersionId,
@@ -214,11 +216,12 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       observedAt: FiniteDuration
   )
 
-  private[realtime] val RegionCount = 2
+  private val RegionDefinitions = RealtimePublisherFixtures.performanceRegions
+  private[realtime] val RegionCount = RegionDefinitions.size
   private val DueTripsPerRegion = 6
   private val DueTripCount = RegionCount * DueTripsPerRegion
-  private val RetentionLifecycleCount = 6
-  private val UnmatchedObservationCount = 8
+  private val RetentionLifecycleCount = 10
+  private val UnmatchedObservationCount = 10
   private val SmallTripHistoryRows = 8
   private val HotTripHistoryRows = 48
   private val ProtectedCurrentTripId = "protected-current"
@@ -505,7 +508,10 @@ private[realtime] object MixedLifecycleRetentionWorkload:
       database: Database,
       region: RegionFixture
   ): IO[Unit] =
-    database.catalog.registerProviderMetadata(region.metadata) *>
+    database.catalog.putRegion(
+      right(Region.from(region.regionId, Some(region.regionName)))
+    ) *>
+      database.catalog.registerProviderMetadata(region.metadata) *>
       IntegrationServices.importSchedule(
         database,
         region.scheduleRequest,
@@ -1312,6 +1318,11 @@ private[realtime] object MixedLifecycleRetentionWorkload:
     }
 
   private def regionFixture(runId: String, index: Int): RegionFixture =
+    val regionDefinition = RegionDefinitions.lift(index).getOrElse(
+      throw new IllegalArgumentException("mixed workload region is invalid")
+    )
+    val regionId = regionDefinition.id
+    val regionName = regionDefinition.name
     val providerId = right(
       ProviderId.from(runId + "-region-" + index)
     )
@@ -1354,7 +1365,11 @@ private[realtime] object MixedLifecycleRetentionWorkload:
     val firstStopId = right(StopId.from(namespace, "first"))
     val lastStopId = right(StopId.from(namespace, "last"))
     val position = right(
-      GeoPosition.from(52.1, 21.1).toEither.left.map(_.head)
+      GeoPosition
+        .from(regionDefinition.latitude, regionDefinition.longitude)
+        .toEither
+        .left
+        .map(_.head)
     )
     val firstStop = right(
       Stop.from(firstStopId, Some("First"), Some(position), None, None)
@@ -1447,6 +1462,7 @@ private[realtime] object MixedLifecycleRetentionWorkload:
             datasetId,
             namespace,
             TransitCapability.VehiclePositions,
+            region = Some(regionId),
             mode = Some(TransportMode.Bus),
             purpose = AdmissionPurpose.Production
           )
@@ -1455,6 +1471,8 @@ private[realtime] object MixedLifecycleRetentionWorkload:
     )
     RegionFixture(
       index,
+      regionId,
+      regionName,
       providerId,
       datasetId,
       versionId,

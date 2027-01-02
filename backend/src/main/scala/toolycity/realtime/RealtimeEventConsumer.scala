@@ -1,12 +1,14 @@
 package toolycity.realtime
 
 import cats.effect.{IO, Ref, Resource}
+import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import fs2.{Chunk, Stream}
 import fs2.kafka.*
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
 import org.apache.kafka.clients.consumer.OffsetAndMetadata
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.errors.RetriableException
@@ -48,11 +50,16 @@ object RealtimeEventConsumer:
     .toSet
   private val MaximumPollRecords = 32
   private val MaximumCommitBatchSize = 128
+  private val VehiclePersistenceBatchDwell = 5.millis
+  private val MaximumConsumerBatchWorkers = 16
+  private val MaximumVehiclePersistenceBatchSize =
+    RealtimeRepository.VehicleEventBatchLimit
   private val OffsetCommitInterval = 500.millis
   private val MaximumRawMessageBytes = RealtimeEventV1.MaxSerializedMessageBytes
   private val CleanupInterval = 5.seconds
   private val CleanupBacklogDelay = 250.millis
   private val LagMonitoringInterval = 5.seconds
+  private val cleanupShardRotation = new AtomicInteger(0)
   private val RetryPolicy = SupervisorRetryPolicy(
     initialDelay = 1.second,
     maximumDelay = 30.seconds,
@@ -93,7 +100,19 @@ object RealtimeEventConsumer:
   private final case class ProcessedRecord(
       offset: CommittableOffset[IO],
       family: String,
-      outcome: String
+      outcome: String,
+      topic: String,
+      partition: Int
+  )
+
+  private final case class PreparedVehicleConsumerRecord(
+      record: CommittableConsumerRecord[
+        IO,
+        Array[Byte],
+        Array[Byte]
+      ],
+      snapshot: FeedSnapshot[VehicleObservation],
+      identity: RealtimeEventIdentity
   )
 
   private[realtime] final case class OffsetObservation(
@@ -176,7 +195,7 @@ object RealtimeEventConsumer:
       cleanupFiber <- Resource.make(
         superviseWorker(
           "receipt_cleanup",
-          (markReady, _, _) => cleanup(database, markReady),
+          (markReady, _, _) => cleanup(database, markReady, metrics),
           cleanupHealthy,
           logger,
           metrics,
@@ -236,31 +255,294 @@ object RealtimeEventConsumer:
       )
       .use { consumer =>
         consumer.subscribeTo(Topics.head, Topics.tail*) *>
-          consumer.partitionedStream
-            .map(
-              _.evalMap(record =>
-                processRecord(database, providerMetadataCache, record, metrics)
-              )
-            )
-            .parJoin(MaximumParallelPartitions)
-            .groupWithin(MaximumCommitBatchSize, OffsetCommitInterval)
-            .evalMap(batch =>
-              commitBatch(batch, metrics, beforeOffsetCommit) *> markReady
-            )
-            .concurrently(
-              monitorOffsets(
-                consumer,
-                offsetGapDetected,
-                metrics,
-                consumerHealthy,
-                markConnected,
-                markIdleRecovered,
-                database.ready
-              )
-            )
-            .compile
-            .drain
+          Semaphore[IO](MaximumConsumerBatchWorkers.toLong).flatMap {
+            batchPermits =>
+              val partitionRecords = consumer.partitionedStream
+                .map { partition =>
+                  partition
+                    .groupWithin(
+                      MaximumVehiclePersistenceBatchSize,
+                      VehiclePersistenceBatchDwell
+                    )
+                    .evalMap { batch =>
+                      val records = batch.toVector
+                      if records.size >= 2 && records.headOption.exists(
+                          _.record.topic == VehicleTopic
+                        )
+                      then
+                        IO.monotonic.flatMap { waitingStarted =>
+                          batchPermits.permit.use { _ =>
+                            IO.monotonic.flatMap { acquiredAt =>
+                              IO(
+                                metrics.foreach(
+                                  _.realtimeStageCompleted(
+                                    "consumer_batch_permit_wait",
+                                    (acquiredAt - waitingStarted).toNanos
+                                  )
+                                )
+                              ) *> processPartitionBatch(
+                                database,
+                                providerMetadataCache,
+                                records,
+                                metrics
+                              )
+                            }
+                          }
+                        }
+                      else
+                        processPartitionBatch(
+                          database,
+                          providerMetadataCache,
+                          records,
+                          metrics
+                        )
+                    }
+                    .flatMap(records => Stream.emits(records))
+                }
+                .parJoin(MaximumParallelPartitions)
+              partitionRecords
+                .groupWithin(MaximumCommitBatchSize, OffsetCommitInterval)
+                .evalMap(batch =>
+                  commitBatch(batch, metrics, beforeOffsetCommit) *> markReady
+                )
+                .concurrently(
+                  monitorOffsets(
+                    consumer,
+                    offsetGapDetected,
+                    metrics,
+                    consumerHealthy,
+                    markConnected,
+                    markIdleRecovered,
+                    database.ready
+                  )
+                )
+                .compile
+                .drain
+          }
       }
+
+  private def processPartitionBatch(
+      database: Database,
+      providerMetadataCache: BoundedTtlCache[ProviderId, ProviderMetadata],
+      records: Vector[
+        CommittableConsumerRecord[
+          IO,
+          Array[Byte],
+          Array[Byte]
+        ]
+      ],
+      metrics: Option[RuntimeMetrics]
+  ): IO[Vector[ProcessedRecord]] =
+    if records.size < 2 ||
+      !records.headOption.exists(_.record.topic == VehicleTopic)
+    then
+      processRecordsIndividually(
+        database,
+        providerMetadataCache,
+        records,
+        metrics
+      )
+    else
+      records
+        .traverse(prepareVehicleRecord(providerMetadataCache, _))
+        .attempt
+        .flatMap {
+          case Right(prepared) if prepared.forall(_.nonEmpty) =>
+            processVehicleBatch(
+              database,
+              providerMetadataCache,
+              prepared.flatten,
+              metrics
+            )
+          case _ =>
+            processRecordsIndividually(
+              database,
+              providerMetadataCache,
+              records,
+              metrics
+            )
+        }
+
+  private def processVehicleBatch(
+      database: Database,
+      providerMetadataCache: BoundedTtlCache[ProviderId, ProviderMetadata],
+      vehicles: Vector[PreparedVehicleConsumerRecord],
+      metrics: Option[RuntimeMetrics]
+  ): IO[Vector[ProcessedRecord]] =
+    IO.monotonic.flatMap { started =>
+      val startedAt = Instant.now()
+      database.realtime
+        .processVehicleEventsBatch(
+          vehicles.map(vehicle => vehicle.snapshot -> vehicle.identity)
+        )
+        .attempt
+        .flatMap {
+          case Left(_: RealtimePersistenceRejected) =>
+            IO.monotonic.flatMap { finished =>
+              IO(
+                metrics.foreach(
+                  _.realtimeVehicleBatchFallback(
+                    vehicles.size,
+                    (finished - started).toNanos
+                  )
+                )
+              ) *> processRecordsIndividually(
+                database,
+                providerMetadataCache,
+                vehicles.map(_.record),
+                metrics
+              )
+            }
+          case Left(error) =>
+            vehicles.traverse_(vehicle =>
+              recordBrokerQueueDelay(vehicle.record, metrics, startedAt)
+            ) *> IO(metrics.foreach { value =>
+              vehicles.foreach(_ =>
+                value.realtimeEventCompleted("vehicle", "retried")
+              )
+            }) *> IO.raiseError(error)
+          case Right(outcomes) if outcomes.size != vehicles.size =>
+            vehicles.traverse_(vehicle =>
+              recordBrokerQueueDelay(vehicle.record, metrics, startedAt)
+            ) *> IO.raiseError(
+              new IllegalStateException(
+                "vehicle persistence batch returned an incomplete outcome set"
+              )
+            )
+          case Right(outcomes) =>
+            IO.monotonic.flatMap { finished =>
+              val elapsedNanos = (finished - started).toNanos
+              vehicles.traverse_(vehicle =>
+                recordBrokerQueueDelay(vehicle.record, metrics, startedAt)
+              ) *> IO(
+                metrics.foreach(
+                  _.realtimeVehicleBatchCompleted(
+                    vehicles.size,
+                    elapsedNanos
+                  )
+                )
+              ).as(
+                vehicles.zip(outcomes).map { case (vehicle, outcome) =>
+                  ProcessedRecord(
+                    vehicle.record.offset,
+                    "vehicle",
+                    processingOutcomeLabel(outcome),
+                    vehicle.record.record.topic,
+                    vehicle.record.record.partition
+                  )
+                }
+              )
+            }
+        }
+    }
+
+  private def processRecordsIndividually(
+      database: Database,
+      providerMetadataCache: BoundedTtlCache[ProviderId, ProviderMetadata],
+      records: Vector[
+        CommittableConsumerRecord[
+          IO,
+          Array[Byte],
+          Array[Byte]
+        ]
+      ],
+      metrics: Option[RuntimeMetrics]
+  ): IO[Vector[ProcessedRecord]] =
+    records.traverse { record =>
+      processRecord(
+        database,
+        providerMetadataCache,
+        record,
+        metrics
+      )
+    }
+
+  private def prepareVehicleRecord(
+      providerMetadataCache: BoundedTtlCache[ProviderId, ProviderMetadata],
+      record: CommittableConsumerRecord[
+        IO,
+        Array[Byte],
+        Array[Byte]
+      ]
+  ): IO[Option[PreparedVehicleConsumerRecord]] =
+    val kafkaRecord = record.record
+    val appendedAt = kafkaRecord.timestamp match
+      case Timestamp.LogAppendTime(value) => Some(Instant.ofEpochMilli(value))
+      case _                              => None
+    val wireParts = wirePartsFor(
+      kafkaRecord.key,
+      kafkaRecord.headers,
+      kafkaRecord.value
+    )
+    val serializedBytes = wireParts.map(_._3).getOrElse(Long.MaxValue)
+    if kafkaRecord.topic != VehicleTopic || appendedAt.isEmpty ||
+      serializedBytes > MaximumRawMessageBytes
+    then IO.pure(None)
+    else
+      wireParts match
+        case None                            => IO.pure(None)
+        case Some((key, headers, byteCount)) =>
+          val wire = new RealtimeWireRecord(
+            key,
+            headers,
+            kafkaRecord.value,
+            byteCount
+          )
+          RealtimeEventV1.decode(wire) match
+            case Right(event)
+                if RealtimeEventPublisher.topicFor(event.family) ==
+                  VehicleTopic =>
+              event.payload match
+                case vehicle: RealtimeEventPayload.VehicleObserved =>
+                  providerMetadataCache.get(event.scope.providerId).map {
+                    case Some(metadata) =>
+                      vehicleSnapshot(event, vehicle, metadata).toOption.map {
+                        snapshot =>
+                          val position = RealtimeBrokerPosition(
+                            kafkaRecord.topic,
+                            kafkaRecord.partition,
+                            kafkaRecord.offset,
+                            appendedAt
+                          )
+                          PreparedVehicleConsumerRecord(
+                            record,
+                            snapshot,
+                            RealtimeEventIdentity(
+                              event.eventId,
+                              event.logicalMeasurementId,
+                              event.logicalEvidenceFingerprint,
+                              position
+                            )
+                          )
+                      }
+                    case None => None
+                  }
+                case _ => IO.pure(None)
+            case _ => IO.pure(None)
+
+  private def recordBrokerQueueDelay(
+      committable: CommittableConsumerRecord[
+        IO,
+        Array[Byte],
+        Array[Byte]
+      ],
+      metrics: Option[RuntimeMetrics],
+      recordedAt: Instant
+  ): IO[Unit] =
+    val appendedAt = committable.record.timestamp match
+      case Timestamp.LogAppendTime(value) => Some(Instant.ofEpochMilli(value))
+      case _                              => None
+    appendedAt.traverse_ { timestamp =>
+      val delayNanos = Math.max(
+        0L,
+        java.time.Duration.between(timestamp, recordedAt).toNanos
+      )
+      IO(
+        metrics.foreach(
+          _.realtimeStageCompleted("consumer_broker_queue", delayNanos)
+        )
+      )
+    }
 
   private def monitorOffsets(
       consumer: KafkaConsumer[IO, Array[Byte], Array[Byte]],
@@ -292,13 +574,40 @@ object RealtimeEventConsumer:
               committed,
               ending
             )
+            partitionLags = ExpectedPartitions.toVector.map { partition =>
+              val lag =
+                if !partitions.contains(partition) then None
+                else
+                  for
+                    firstAvailable <- beginning.get(partition)
+                    lastAvailable <- ending.get(partition)
+                    if firstAvailable >= 0L && lastAvailable >= firstAvailable
+                    durableNext = committed
+                      .get(partition)
+                      .flatMap(Option(_))
+                      .fold(firstAvailable)(_.offset())
+                    if durableNext >= 0L && durableNext <= lastAvailable
+                  yield lastAvailable - math.max(durableNext, firstAvailable)
+              (
+                partition.topic(),
+                partition.partition(),
+                lag
+              )
+            }
             _ <- IO(
-              metrics.foreach(
-                _.realtimeKafkaConsumerSnapshot(
+              metrics.foreach { value =>
+                value.realtimeKafkaConsumerSnapshot(
                   observation.assignedPartitions,
                   observation.lag
                 )
-              )
+                partitionLags.foreach { case (topic, partition, lag) =>
+                  value.realtimeKafkaConsumerPartitionSnapshot(
+                    topic,
+                    partition,
+                    lag
+                  )
+                }
+              }
             )
             firstGap <- offsetGapDetected.modify { previous =>
               if observation.hasGap && !previous then true -> true
@@ -452,7 +761,15 @@ object RealtimeEventConsumer:
                 )
               )
             }
-            .as(ProcessedRecord(committable.offset, family, outcome))
+            .as(
+              ProcessedRecord(
+                committable.offset,
+                family,
+                outcome,
+                record.topic,
+                record.partition
+              )
+            )
         }
         .handleErrorWith { error =>
           IO(metrics.foreach(_.realtimeEventCompleted(family, "retried"))) *>
@@ -482,6 +799,10 @@ object RealtimeEventConsumer:
                 records.foreach { record =>
                   value.realtimeEventCompleted(record.family, "consumed")
                   value.realtimeEventCompleted(record.family, record.outcome)
+                  value.realtimeKafkaPartitionEventCommitted(
+                    record.topic,
+                    record.partition
+                  )
                 }
               }
             }
@@ -823,13 +1144,17 @@ object RealtimeEventConsumer:
 
   private def cleanup(
       database: Database,
-      markReady: IO[Unit]
+      markReady: IO[Unit],
+      metrics: Option[RuntimeMetrics]
   ): IO[Unit] =
     Ref.of[IO, Option[RealtimeTypedCleanupCursor]](None).flatMap {
       typedCursor =>
         def cleanAll: IO[Boolean] =
           for
-            receipts <- (0 until RealtimeReceiptLimits.Shards).toVector
+            started <- IO.monotonic
+            receipts <- cleanupShardOrder(
+              cleanupShardRotation.getAndIncrement()
+            )
               .traverse(shard =>
                 database.realtime.cleanupReceiptShard(
                   shard,
@@ -842,6 +1167,25 @@ object RealtimeEventConsumer:
               cursor
             )
             _ <- typedCursor.set(typed.nextCursor)
+            finished <- IO.monotonic
+            now <- IO.realTimeInstant
+            oldestDueAgeSeconds = receipts
+              .flatMap(_.oldestExpiredAt)
+              .map(expiredAt =>
+                math.max(
+                  0L,
+                  java.time.Duration.between(expiredAt, now).getSeconds
+                )
+              )
+              .maxOption
+            _ = metrics.foreach(
+              _.realtimeReceiptCleanupCycleCompleted(
+                receipts.map(_.deletedRows).sum,
+                receipts.exists(_.workRemains),
+                oldestDueAgeSeconds,
+                (finished - started).toNanos
+              )
+            )
             _ <- markReady
           yield receipts.exists(_.workRemains) || typed.workRemains
 
@@ -854,6 +1198,12 @@ object RealtimeEventConsumer:
 
         loop
     }
+
+  private[realtime] def cleanupShardOrder(startShard: Int): Vector[Int] =
+    val first = Math.floorMod(startShard, RealtimeReceiptLimits.Shards)
+    Vector.tabulate(RealtimeReceiptLimits.Shards)(offset =>
+      (first + offset) % RealtimeReceiptLimits.Shards
+    )
 
   private[realtime] def superviseWorker(
       name: String,

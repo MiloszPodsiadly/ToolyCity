@@ -5,6 +5,7 @@ import munit.CatsEffectSuite
 import org.typelevel.log4cats.slf4j.Slf4jLogger
 import scala.concurrent.duration.*
 import toolycity.provider.krakow.*
+import toolycity.realtime.RealtimeEventConsumer
 
 final class RuntimeMetricsKrakowSuite extends CatsEffectSuite:
   test("Krakow provider metrics use bounded labels and retain unknown ages") {
@@ -152,6 +153,25 @@ final class RuntimeMetricsKrakowSuite extends CatsEffectSuite:
         "consumer_processing",
         75.millis.toNanos
       )
+      _ = metrics.realtimeStageCompleted(
+        "consumer_batch_permit_wait",
+        8.millis.toNanos
+      )
+      _ = metrics.realtimeVehicleBatchCompleted(3, 20.millis.toNanos)
+      _ = metrics.realtimeVehicleBatchFallback(2, 30.millis.toNanos)
+      _ = metrics.apiStreamFirstFrameEmitted(40.millis.toNanos)
+      _ = metrics.apiResponseFirstChunk("vehicles", 25.millis.toNanos)
+      _ = metrics.apiResponseBodyTerminated(
+        "vehicles",
+        60.millis.toNanos,
+        768L
+      )
+      _ = metrics.realtimeReceiptCleanupCycleCompleted(
+        deletedRows = 320,
+        workRemains = true,
+        oldestDueAgeSeconds = Some(12L),
+        elapsedNanos = 250.millis.toNanos
+      )
       _ = metrics.stageCompleted(
         "database_transaction_commit",
         20.millis.toNanos
@@ -164,6 +184,15 @@ final class RuntimeMetricsKrakowSuite extends CatsEffectSuite:
       _ = metrics.realtimeProjectionWriteFinished()
       _ = metrics.realtimeKafkaConsumerSnapshot(5, Some(12L))
       _ = metrics.realtimeKafkaOffsetGapDetected()
+      _ = metrics.realtimeKafkaPartitionEventCommitted(
+        RealtimeEventConsumer.VehicleTopic,
+        0
+      )
+      _ = metrics.realtimeKafkaConsumerPartitionSnapshot(
+        RealtimeEventConsumer.VehicleTopic,
+        0,
+        Some(7L)
+      )
       rendered <- metrics.renderedMetrics
     yield
       assert(
@@ -174,6 +203,66 @@ final class RuntimeMetricsKrakowSuite extends CatsEffectSuite:
       assert(
         rendered.contains(
           "toolycity_realtime_stage_duration_seconds_bucket{stage=\"consumer_processing\",le=\"0.1\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_stage_duration_seconds_bucket{stage=\"consumer_batch_permit_wait\",le=\"0.01\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_consumer_vehicle_batches_total 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_consumer_vehicle_batch_events_total 3"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_consumer_vehicle_batch_fallbacks_total 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_consumer_vehicle_batch_fallback_events_total 2"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_consumer_vehicle_batch_size_total{size=\"3\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_api_stream_first_frame_emission_seconds_bucket{scope=\"vehicles\",le=\"0.05\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_api_response_first_chunk_emission_seconds_count{endpoint=\"vehicles\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_api_response_body_emitted_bytes_total{endpoint=\"vehicles\"} 768"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_receipt_cleanup_deleted_rows_total 320"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_receipt_cleanup_oldest_due_age_seconds 12"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_realtime_stage_duration_seconds_count{stage=\"receipt_cleanup_sweep\"} 1"
         )
       )
       assert(
@@ -225,6 +314,16 @@ final class RuntimeMetricsKrakowSuite extends CatsEffectSuite:
         rendered.contains("toolycity_kafka_consumer_assigned_partitions 5")
       )
       assert(rendered.contains("toolycity_kafka_consumer_offset_gap 1"))
+      assert(
+        rendered.contains(
+          "toolycity_kafka_consumer_partition_events_total{topic=\"toolycity.vehicle.observed.v1\",partition=\"0\"} 1"
+        )
+      )
+      assert(
+        rendered.contains(
+          "toolycity_kafka_consumer_partition_lag_records{topic=\"toolycity.vehicle.observed.v1\",partition=\"0\"} 7"
+        )
+      )
       assert(rendered.contains("toolycity_kafka_consumer_offset_gaps_total 1"))
       assert(!rendered.contains("vehicle-opaque-id"))
   }

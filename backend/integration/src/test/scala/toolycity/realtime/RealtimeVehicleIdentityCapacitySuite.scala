@@ -254,6 +254,31 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
       )
     )
 
+  private def batchEvent(
+      value: FeedSnapshot[VehicleObservation],
+      offset: Long,
+      appendedAt: Instant
+  ): (FeedSnapshot[VehicleObservation], RealtimeEventIdentity) =
+    val event =
+      RealtimeEventV1
+        .fromSnapshot(value)
+        .toOption
+        .flatMap(_.headOption)
+        .getOrElse(
+          throw new IllegalArgumentException("event fixture is invalid")
+        )
+    value -> RealtimeEventIdentity(
+      event.eventId,
+      event.logicalMeasurementId,
+      event.logicalEvidenceFingerprint,
+      RealtimeBrokerPosition(
+        RealtimeEventConsumer.VehicleTopic,
+        0,
+        offset,
+        Some(appendedAt)
+      )
+    )
+
   private def deniedByIdentityCapacity[A](
       result: Either[Throwable, A]
   ): Boolean =
@@ -627,6 +652,87 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
           expectedRevision
         )
       yield ()
+    }
+  }
+
+  test(
+    "vehicle event batch commits together and rolls back on capacity rejection"
+  ) {
+    val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val firstBatch = Vector.tabulate(3) { index =>
+      val observedAt = now.minusSeconds(30L).plusMillis(index.toLong)
+      batchEvent(
+        snapshot(
+          RealtimePublisherFixtures.datasetId,
+          RealtimePublisherFixtures.namespace,
+          s"batch-vehicle-$index",
+          s"batch-entity-$index",
+          observedAt,
+          now
+        ),
+        index.toLong,
+        now
+      )
+    }
+    val rejectedBatch = Vector.tabulate(2) { index =>
+      val observedAt = now.minusSeconds(20L).plusMillis(index.toLong)
+      batchEvent(
+        snapshot(
+          RealtimePublisherFixtures.datasetId,
+          RealtimePublisherFixtures.namespace,
+          s"rejected-batch-vehicle-$index",
+          s"rejected-batch-entity-$index",
+          observedAt,
+          now.plusSeconds(1L)
+        ),
+        (firstBatch.size + index).toLong,
+        now.plusSeconds(1L)
+      )
+    }
+
+    IntegrationServices.postgres.use { fixture =>
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        result <- Database.resource(fixture.database).use { database =>
+          for
+            _ <- database.catalog.registerProviderMetadata(
+              RealtimePublisherFixtures.metadata
+            )
+            applied <- database.realtime.processVehicleEventsBatch(firstBatch)
+            _ <- adminStatements(
+              fixture,
+              "UPDATE toolycity.realtime_vehicle_identity_capacity " +
+                "SET capacity_limit = 4 WHERE capacity_scope = 'global'"
+            )
+            rejected <- database.realtime
+              .processVehicleEventsBatch(rejectedBatch)
+              .attempt
+            counts <- identityCounts(database)
+            durable <- database.transaction { connection =>
+              (
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_vehicle_identity"
+                ),
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_event_receipt"
+                ),
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_vehicle_observations"
+                )
+              )
+            }
+          yield (applied, rejected, counts, durable)
+        }
+      yield
+        val (applied, rejected, counts, durable) = result
+        assertEquals(applied.size, firstBatch.size)
+        assert(applied.forall(_.isInstanceOf[RealtimeProcessingOutcome.Applied]))
+        assert(deniedByIdentityCapacity(rejected))
+        assertEquals(counts, (3L, 3L, 3L, 0L))
+        assertEquals(durable, (3L, 3L, 3L))
     }
   }
 

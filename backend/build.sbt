@@ -230,7 +230,10 @@ lazy val root = (project in file("."))
           "db/migration/V36__schedule_provenance_content_identity.sql",
           "db/migration/V37__expire_obsolete_vehicle_state_references.sql",
           "db/migration/V38__bounded_retention_recovery_admission.sql",
-          "db/migration/V41__typed_realtime_scope_reconciliation.sql"
+          "db/migration/V41__typed_realtime_scope_reconciliation.sql",
+          "db/migration/V42__shared_realtime_partition_admission.sql",
+          "db/migration/V43__catalog_initialized_vehicle_identity_capacity.sql",
+          "db/migration/V44__batched_realtime_projection_acknowledgement.sql"
         )
       )
       requireEntries(domainJar, Set("toolycity/domain/ProviderMetadata.class"))

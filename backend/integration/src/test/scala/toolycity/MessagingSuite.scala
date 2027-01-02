@@ -4,6 +4,9 @@ import cats.syntax.all.*
 import cats.effect.IO
 import fs2.kafka.*
 import munit.CatsEffectSuite
+import org.apache.kafka.clients.admin.OffsetSpec
+import org.apache.kafka.common.IsolationLevel
+import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.config.ConfigResource
 import scala.jdk.CollectionConverters.*
 import scala.concurrent.duration.*
@@ -66,7 +69,7 @@ class MessagingSuite extends CatsEffectSuite:
     }
   }
 
-  test("topic initialization reports drift without changing existing topics") {
+  test("topic initialization reports structural drift without changing existing topics") {
     IntegrationServices.kafka.use { container =>
       val bootstrap = container.getBootstrapServers
       val vehicle = KafkaTopicLifecycle.specs.head.copy(partitions = 2)
@@ -100,6 +103,104 @@ class MessagingSuite extends CatsEffectSuite:
             .map(_.value()),
           Some("3600000")
         )
+      yield ()
+    }
+  }
+
+  test(
+    "topic initialization reconciles retention without resetting existing offsets or records"
+  ) {
+    IntegrationServices.kafka.use { container =>
+      val bootstrap = container.getBootstrapServers
+      val expected = KafkaTopicLifecycle.specs.head
+      val drifted = expected.copy(retentionMs = 24L * 60L * 60L * 1000L)
+      val topic = expected.name
+      val partitions = (0 until expected.partitions).map(partition =>
+        new TopicPartition(topic, partition)
+      )
+      val beforeRequest = partitions.map { partition =>
+        partition -> OffsetSpec.earliest()
+      }.toMap
+      val endRequest = partitions.map { partition =>
+        partition -> OffsetSpec.latest()
+      }.toMap
+      val producerSettings = ProducerSettings[IO, String, String]
+        .withBootstrapServers(bootstrap)
+        .withAcks(Acks.All)
+        .withCloseTimeout(2.seconds)
+      val consumerSettings = ConsumerSettings[IO, String, String]
+        .withBootstrapServers(bootstrap)
+        .withGroupId("topic-retention-reconciliation-readback")
+        .withAutoOffsetReset(AutoOffsetReset.Earliest)
+        .withEnableAutoCommit(false)
+        .withCloseTimeout(2.seconds)
+
+      for
+        _ <- Broker.admin(bootstrap).use(_.createTopic(drifted.newTopic))
+        _ <- KafkaProducer.resource(producerSettings).use { producer =>
+          producer
+            .produce(
+              ProducerRecords.one(
+                ProducerRecord(topic, "retained-key", "retained-value")
+              )
+            )
+            .flatten
+        }
+        before <- Broker.admin(bootstrap).use { admin =>
+          for
+            earliest <- admin.listOffsets(
+              beforeRequest,
+              IsolationLevel.READ_UNCOMMITTED
+            )
+            latest <- admin.listOffsets(
+              endRequest,
+              IsolationLevel.READ_UNCOMMITTED
+            )
+          yield partitions.map { partition =>
+            partition -> (
+              earliest(partition).offset(),
+              latest(partition).offset()
+            )
+          }.toMap
+        }
+        _ <- KafkaTopicLifecycle.initializeTopics(bootstrap)
+        after <- Broker.admin(bootstrap).use { admin =>
+          for
+            earliest <- admin.listOffsets(
+              beforeRequest,
+              IsolationLevel.READ_UNCOMMITTED
+            )
+            latest <- admin.listOffsets(
+              endRequest,
+              IsolationLevel.READ_UNCOMMITTED
+            )
+            configs <- admin.describeConfigs(
+              Vector(new ConfigResource(ConfigResource.Type.TOPIC, topic))
+            )
+          yield (
+            partitions.map { partition =>
+              partition -> (
+                earliest(partition).offset(),
+                latest(partition).offset()
+              )
+            }.toMap,
+            configs(new ConfigResource(ConfigResource.Type.TOPIC, topic))
+              .find(_.name() == "retention.ms")
+              .map(_.value())
+          )
+        }
+        record <- KafkaConsumer
+          .stream(consumerSettings)
+          .subscribeTo(topic)
+          .records
+          .take(1)
+          .compile
+          .lastOrError
+          .timeout(10.seconds)
+        _ = assertEquals(after._1, before)
+        _ = assertEquals(after._2, Some(expected.retentionMs.toString))
+        _ = assertEquals(record.record.key, "retained-key")
+        _ = assertEquals(record.record.value, "retained-value")
       yield ()
     }
   }
