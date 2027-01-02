@@ -4,6 +4,7 @@ import cats.effect.IO
 import java.sql.Connection
 import java.time.ZoneId
 import java.util.UUID
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import munit.CatsEffectSuite
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -267,6 +268,188 @@ class CatalogPersistenceSuite extends CatsEffectSuite:
               Some(PersistenceFailureKind.ConstraintViolation)
             )
           yield ()
+        }
+      yield ()
+    }
+  }
+
+  test(
+    "catalog snapshot uses bounded coherent reads with shared network membership"
+  ) {
+    IntegrationServices.postgres.use { fixture =>
+      val sharedNetworkId = right(NetworkId.from("catalog-shared-network"))
+      val providers = (1 to 5).toVector.map { index =>
+        val providerId = right(ProviderId.from(s"catalog-batch-$index"))
+        val regionId = right(RegionId.from(s"catalog-region-$index"))
+        val networkId = if index <= 2 then sharedNetworkId
+        else right(NetworkId.from(s"catalog-network-$index"))
+        val cityId = right(CityId.from(s"catalog-city-$index"))
+        val region = right(Region.from(regionId, Some(s"Region $index")))
+        val network = right(Network.from(networkId, Some(networkId.value)))
+        val city = right(City.from(cityId, regionId, Some(s"City $index")))
+        (
+          providerId,
+          region,
+          network,
+          city,
+          providerMetadata(providerId, regionId, networkId)
+        )
+      }
+      val migrate = IntegrationServices.migrate(fixture)
+
+      for
+        _ <- migrate
+        _ <- Database.resource(fixture.database).use { database =>
+          def register(
+              connection: Connection,
+              provider: (
+                  ProviderId,
+                  Region,
+                  Network,
+                  City,
+                  ProviderMetadata
+              )
+          ): Unit =
+            val (providerId, region, network, city, metadata) = provider
+            database.catalog.putRegion(connection, region)
+            database.catalog.putNetwork(connection, network)
+            database.catalog.putCity(connection, city)
+            database.catalog.linkNetworkCity(
+              connection,
+              right(NetworkCity.from(network.id, city.id))
+            )
+            database.catalog.registerProviderMetadata(connection, metadata)
+            database.catalog.linkProviderNetwork(
+              connection,
+              right(ProviderNetwork.from(providerId, network.id))
+            )
+
+          for
+            _ <- database
+              .transaction(connection => register(connection, providers.head))
+            firstStarted <- IO.monotonic
+            first <- database.catalog.providerCatalogSnapshotsWithQueryCount
+            firstFinished <- IO.monotonic
+            _ <- database.transaction { connection =>
+              providers.tail.foreach(register(connection, _))
+            }
+            batchStarted <- IO.monotonic
+            batch <- database.catalog.providerCatalogSnapshotsWithQueryCount
+            batchFinished <- IO.monotonic
+            _ <- IO.println(
+              s"catalog_snapshot_queries first=${first.queryCount} five=${batch.queryCount} " +
+                s"elapsed_ms=${(firstFinished - firstStarted).toMillis},${(batchFinished - batchStarted).toMillis}"
+            )
+          yield
+            assertEquals(first.snapshots.size, 1)
+            assertEquals(batch.snapshots.size, 5)
+            assertEquals(first.queryCount, batch.queryCount)
+            assert(batch.queryCount <= 16)
+            assertEquals(
+              batch.snapshots.take(2).map(_.networks.map(_.id.value)),
+              Vector.fill(2)(Vector(sharedNetworkId.value))
+            )
+            assertEquals(
+              batch.snapshots
+                .take(2)
+                .map(_.citiesByNetwork(sharedNetworkId).size),
+              Vector(2, 2)
+            )
+        }
+      yield ()
+    }
+  }
+
+  test("catalog read remains on one repeatable snapshot during mutation") {
+    IntegrationServices.postgres.use { fixture =>
+      val regionId = right(RegionId.from("catalog-consistency-region"))
+      val networkId = right(NetworkId.from("catalog-consistency-network"))
+      val providerId = right(ProviderId.from("catalog-consistency-provider"))
+      val metadata = providerMetadata(providerId, regionId, networkId)
+
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database).use { database =>
+          val afterProviderRows = new CountDownLatch(1)
+          val resumeSnapshot = new CountDownLatch(1)
+          val read = for
+            _ <- database.transaction { connection =>
+              database.catalog.putRegion(
+                connection,
+                right(Region.from(regionId, Some("Original Region")))
+              )
+              database.catalog.putNetwork(
+                connection,
+                right(Network.from(networkId, Some("Network")))
+              )
+              database.catalog.registerProviderMetadata(connection, metadata)
+              database.catalog.linkProviderNetwork(
+                connection,
+                right(ProviderNetwork.from(providerId, networkId))
+              )
+            }
+            readFiber <- database.catalog
+              .providerCatalogSnapshotsWithQueryCount(() => {
+                afterProviderRows.countDown()
+                if !resumeSnapshot.await(10, TimeUnit.SECONDS) then
+                  throw new IllegalStateException(
+                    "catalog snapshot test did not release its read barrier"
+                  )
+              })
+              .start
+            reached <- IO.blocking(
+              afterProviderRows.await(10, TimeUnit.SECONDS)
+            )
+            _ <- IO.raiseUnless(reached)(
+              new IllegalStateException(
+                "catalog snapshot did not reach its read barrier"
+              )
+            )
+            _ <- Database
+              .resource(
+                DatabaseConfig(fixture.database.target, fixture.admin, 1)
+              )
+              .use { adminDatabase =>
+                adminDatabase.transaction { connection =>
+                  Using.resource(
+                    connection.prepareStatement(
+                      "UPDATE toolycity.catalog_provider SET name = ? WHERE provider_id = ?"
+                    )
+                  ) { statement =>
+                    statement.setString(1, "Changed Provider")
+                    statement.setString(2, providerId.value)
+                    assertEquals(statement.executeUpdate(), 1)
+                  }
+                  Using.resource(
+                    connection.prepareStatement(
+                      "UPDATE toolycity.catalog_dataset SET name = ? WHERE provider_id = ? AND dataset_id = ?"
+                    )
+                  ) { statement =>
+                    statement.setString(1, "Changed Dataset")
+                    statement.setString(2, providerId.value)
+                    statement.setString(3, "Dataset.007")
+                    assertEquals(statement.executeUpdate(), 1)
+                  }
+                }
+              }
+            _ <- IO.blocking(resumeSnapshot.countDown())
+            snapshot <- readFiber.joinWithNever
+            changed <- database.catalog.providerMetadata(providerId)
+          yield
+            val stored = snapshot.snapshots.head.metadata
+            assertEquals(stored.name, Some("Provider A"))
+            assertEquals(
+              stored.datasets.find(_.id.value == "Dataset.007").flatMap(_.name),
+              Some("Primary")
+            )
+            assertEquals(changed.flatMap(_.name), Some("Changed Provider"))
+            assertEquals(
+              changed.flatMap(
+                _.datasets.find(_.id.value == "Dataset.007").flatMap(_.name)
+              ),
+              Some("Changed Dataset")
+            )
+          read.guarantee(IO.blocking(resumeSnapshot.countDown()).void)
         }
       yield ()
     }

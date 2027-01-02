@@ -42,7 +42,7 @@ object RealtimeProjectionWorker:
   private val MarkerTtlSeconds = RealtimeReceiptLimits.snapshotRetentionSeconds
   private val EqualRevisionPayloadExpiryToleranceMillis = 1000L
   private val MarkerRefreshWindowMillis = 120000L
-  private val ReconciliationPageSize = 256
+  private val ReconciliationPageSize = 64
   private val ReconciliationPageInterval = 250.millis
   private val ReconciliationInterval = 1.minute
   private val OwnershipCheckInterval = 1.second

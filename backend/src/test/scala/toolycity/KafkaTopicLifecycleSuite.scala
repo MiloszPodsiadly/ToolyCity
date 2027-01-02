@@ -59,6 +59,36 @@ final class KafkaTopicLifecycleSuite extends FunSuite:
     )
   }
 
+  test("topic startup allows retention increases but refuses decreases") {
+    val vehicle = KafkaTopicLifecycle.specs.head
+    val lowerExisting = Map(
+      "retention.ms" -> "1800000",
+      "retention.bytes" -> (32L * 1024L * 1024L).toString
+    )
+    val longerExisting = lowerExisting.updated("retention.ms", "86400000")
+    val unlimitedExisting = lowerExisting.updated("retention.bytes", "-1")
+
+    assertEquals(
+      KafkaTopicLifecycle.retentionShrinkFailure(vehicle, lowerExisting),
+      None
+    )
+    assert(
+      KafkaTopicLifecycle
+        .retentionShrinkFailure(vehicle, longerExisting)
+        .exists(_.contains("retention.ms"))
+    )
+    assert(
+      KafkaTopicLifecycle
+        .retentionShrinkFailure(vehicle, unlimitedExisting)
+        .exists(_.contains("retention.bytes"))
+    )
+    assert(
+      KafkaTopicLifecycle
+        .retentionShrinkFailure(vehicle, Map.empty)
+        .exists(_.contains("unverifiable"))
+    )
+  }
+
   test("topic replication factor is an explicit bounded deployment choice") {
     val tripled = KafkaTopicLifecycle.specsFor(3.toShort)
     assert(tripled.forall(_.replicationFactor == 3.toShort))

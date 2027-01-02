@@ -3,7 +3,12 @@ package toolycity
 import cats.effect.IO
 import cats.syntax.all.*
 import java.util.concurrent.TimeUnit
-import org.apache.kafka.clients.admin.{ConfigEntry, NewTopic, TopicDescription}
+import org.apache.kafka.clients.admin.{
+  AlterConfigOp,
+  ConfigEntry,
+  NewTopic,
+  TopicDescription
+}
 import org.apache.kafka.common.config.ConfigResource
 import org.apache.kafka.common.errors.UnknownTopicOrPartitionException
 import scala.concurrent.duration.*
@@ -51,6 +56,17 @@ private[toolycity] object KafkaTopicLifecycle:
   private val BrokerMessageLimitBytes = 1024 * 1024
   private val MaxTopicCount = 8
   private val MaxPartitionCount = 16
+  private val ReconciliableConfigKeys = Set(
+    "retention.ms",
+    "retention.bytes",
+    "segment.bytes",
+    "segment.ms",
+    "compression.type"
+  )
+  private val RetentionLimits = Vector(
+    "retention.ms" -> ((spec: KafkaTopicSpec) => spec.retentionMs),
+    "retention.bytes" -> ((spec: KafkaTopicSpec) => spec.retentionBytes)
+  )
 
   private val baseSpecs: Vector[KafkaTopicSpec] = Vector(
     KafkaTopicSpec(
@@ -100,6 +116,28 @@ private[toolycity] object KafkaTopicLifecycle:
 
   val specs: Vector[KafkaTopicSpec] = specsFor(1.toShort)
   val topicNames: Set[String] = specs.map(_.name).toSet
+
+  private[toolycity] def retentionShrinkFailure(
+      spec: KafkaTopicSpec,
+      current: Map[String, String]
+  ): Option[String] =
+    RetentionLimits.iterator
+      .flatMap { case (key, expected) =>
+        current
+          .get(key)
+          .filter(_ != null)
+          .flatMap(value => Try(value.toLong).toOption) match
+          case None =>
+            Some(s"Kafka topic ${spec.name} has unverifiable $key")
+          case Some(actual) if actual < 0L || actual > expected(spec) =>
+            Some(
+              s"Kafka topic ${spec.name} $key decrease requires explicit administration"
+            )
+          case Some(_) => None
+      }
+      .take(1)
+      .toVector
+      .headOption
 
   def estimatedFootprintBytes(
       values: Vector[KafkaTopicSpec]
@@ -205,7 +243,8 @@ private[toolycity] object KafkaTopicLifecycle:
 
   private def verifyOnce(
       admin: fs2.kafka.KafkaAdminClient[IO],
-      plan: Vector[KafkaTopicSpec]
+      plan: Vector[KafkaTopicSpec],
+      allowReconciliation: Boolean = true
   ): IO[Unit] =
     val resources =
       plan.map(spec => new ConfigResource(ConfigResource.Type.TOPIC, spec.name))
@@ -228,21 +267,74 @@ private[toolycity] object KafkaTopicLifecycle:
         else IO.unit
       failures = plan.flatMap { spec =>
         val resource = new ConfigResource(ConfigResource.Type.TOPIC, spec.name)
+        val validationKeys =
+          if allowReconciliation then
+            spec.configs.keySet -- ReconciliableConfigKeys
+          else spec.configs.keySet
         incompatibility(
           spec,
           descriptions.get(spec.name),
-          configs.get(resource)
+          configs.get(resource),
+          validationKeys
         )
+      }
+      retentionShrink = plan.flatMap { spec =>
+        val resource = new ConfigResource(ConfigResource.Type.TOPIC, spec.name)
+        val current = configs
+          .get(resource)
+          .toVector
+          .flatten
+          .map(entry => entry.name() -> entry.value())
+          .toMap
+        retentionShrinkFailure(spec, current)
       }
       _ <- failures.headOption.traverse_ { failure =>
         IO.raiseError(new KafkaTopicLifecycleFailure(failure))
       }
+      _ <- retentionShrink.headOption.traverse_ { failure =>
+        IO.raiseError(new KafkaTopicLifecycleFailure(failure))
+      }
+      updates = plan.flatMap { spec =>
+        val resource = new ConfigResource(ConfigResource.Type.TOPIC, spec.name)
+        val current = configs
+          .get(resource)
+          .toVector
+          .flatten
+          .map(entry => entry.name() -> entry.value())
+          .toMap
+        // Reconcile only mutable settings represented in the bounded plan.
+        val operations = ReconciliableConfigKeys.toVector.sorted.flatMap {
+          key =>
+            spec.configs
+              .get(key)
+              .filter(value => current.get(key).forall(_ != value))
+              .map(value =>
+                new AlterConfigOp(
+                  new ConfigEntry(key, value),
+                  AlterConfigOp.OpType.SET
+                )
+              )
+        }
+        Option.when(operations.nonEmpty)(resource -> operations)
+      }.toMap
+      _ <-
+        if updates.isEmpty then IO.unit
+        else if allowReconciliation then
+          admin.alterConfigs(updates) *>
+            verifyOnce(admin, plan, allowReconciliation = false)
+        else
+          IO.raiseError(
+            new KafkaTopicLifecycleFailure(
+              "Kafka topic retention or segment configuration did not converge"
+            )
+          )
     yield ()
 
   private def incompatibility(
       spec: KafkaTopicSpec,
       description: Option[TopicDescription],
-      config: Option[List[ConfigEntry]]
+      config: Option[List[ConfigEntry]],
+      validationKeys: Set[String]
   ): Option[String] =
     if description.isEmpty then
       Some(s"Kafka topic ${spec.name} is missing after initialization")
@@ -259,9 +351,8 @@ private[toolycity] object KafkaTopicLifecycle:
       val actual = config.toVector.flatten
         .map(entry => entry.name() -> entry.value())
         .toMap
-      val mismatched = spec.configs.keys.filter(key =>
-        actual.get(key) != spec.configs.get(key)
-      )
-      mismatched.headOption.map(key =>
-        s"Kafka topic ${spec.name} has incompatible $key configuration"
-      )
+      validationKeys.toVector.sorted
+        .find(key => actual.get(key) != spec.configs.get(key))
+        .map(key =>
+          s"Kafka topic ${spec.name} has incompatible $key configuration"
+        )

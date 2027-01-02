@@ -229,7 +229,14 @@ lazy val root = (project in file("."))
           "db/migration/V35__schedule_source_provenance.sql",
           "db/migration/V36__schedule_provenance_content_identity.sql",
           "db/migration/V37__expire_obsolete_vehicle_state_references.sql",
-          "db/migration/V38__bounded_retention_recovery_admission.sql"
+          "db/migration/V38__bounded_retention_recovery_admission.sql",
+          "db/migration/V41__typed_realtime_scope_reconciliation.sql",
+          "db/migration/V42__shared_realtime_partition_admission.sql",
+          "db/migration/V43__catalog_initialized_vehicle_identity_capacity.sql",
+          "db/migration/V44__batched_realtime_projection_acknowledgement.sql",
+          "db/migration/V45__separate_realtime_receipt_shard_identity.sql",
+          "db/migration/V46__batch_realtime_advisory_lock_acquisition.sql",
+          "db/migration/V47__set_based_realtime_projection_acknowledgement.sql"
         )
       )
       requireEntries(domainJar, Set("toolycity/domain/ProviderMetadata.class"))
@@ -287,6 +294,10 @@ lazy val root = (project in file("."))
       "org.http4s" %% "http4s-ember-server" % http4sVersion,
       "org.http4s" %% "http4s-dsl" % http4sVersion,
       "org.http4s" %% "http4s-circe" % http4sVersion,
+      "com.softwaremill.sttp.tapir" %% "tapir-http4s-server" % "1.14.5",
+      "com.softwaremill.sttp.tapir" %% "tapir-json-circe" % "1.14.5",
+      "com.softwaremill.sttp.tapir" %% "tapir-openapi-docs" % "1.14.5",
+      "com.softwaremill.sttp.apispec" %% "openapi-circe" % "0.12.1",
       "io.circe" %% "circe-core" % "0.14.17",
       "is.cir" %% "ciris" % "3.15.2",
       "org.typelevel" %% "log4cats-slf4j" % "2.8.0",

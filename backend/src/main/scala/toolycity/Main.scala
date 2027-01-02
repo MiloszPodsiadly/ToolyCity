@@ -2,6 +2,7 @@ package toolycity
 
 import cats.effect.{ExitCode, IO, IOApp, Resource}
 import cats.syntax.all.*
+import org.http4s.HttpRoutes
 import org.http4s.ember.server.EmberServerBuilder
 import org.http4s.server.Server
 import org.typelevel.log4cats.slf4j.Slf4jLogger
@@ -24,11 +25,69 @@ import toolycity.realtime.{
   TripLifecycleWorker
 }
 import toolycity.provider.warsaw.WarsawGpsProvider
+import toolycity.api.ApiFoundation
+import toolycity.api.catalog.{
+  ProductRegionCatalog,
+  ProviderCatalogEntry,
+  ProviderRuntimeEvidence,
+  ProviderRuntimeState,
+  PublicCatalogService,
+  PublicReadPolicy
+}
+import toolycity.provider.warsaw.{
+  WarsawGpsFeed,
+  WarsawGpsProviderCatalog,
+  WarsawProviderCatalog
+}
+import toolycity.provider.krakow.KrakowProviderCatalog
+import toolycity.realtime.ProviderIngestionFeedState
+
+private[toolycity] final case class RuntimeDependencies(
+    database: Database,
+    healthChecks: Map[Dependency, IO[Boolean]],
+    publicCatalog: PublicCatalogService
+)
+
+private final case class ServerDependencies(
+    healthChecks: Map[Dependency, IO[Boolean]],
+    apiRoutes: HttpRoutes[IO]
+)
 
 object Main extends IOApp:
   def server(
       config: AppConfig,
       dependencies: RuntimeMetrics => Resource[IO, Map[Dependency, IO[Boolean]]]
+  ): Resource[IO, Server] =
+    serverWithDependencies(
+      config,
+      metrics =>
+        dependencies(metrics).map(checks =>
+          ServerDependencies(checks, HttpRoutes.empty[IO])
+        )
+    )
+
+  def applicationServer(
+      config: AppConfig,
+      dependencies: RuntimeMetrics => Resource[IO, RuntimeDependencies]
+  ): Resource[IO, Server] =
+    serverWithDependencies(
+      config,
+      metrics =>
+        dependencies(metrics).flatMap { runtime =>
+          ApiFoundation
+            .withCatalog(
+              runtime.database,
+              runtime.publicCatalog,
+              config.apiGateway,
+              Some(metrics)
+            )
+            .map(routes => ServerDependencies(runtime.healthChecks, routes))
+        }
+    )
+
+  private def serverWithDependencies(
+      config: AppConfig,
+      dependencies: RuntimeMetrics => Resource[IO, ServerDependencies]
   ): Resource[IO, Server] =
     val logger = Slf4jLogger.getLoggerFromName[IO]("toolycity")
 
@@ -38,10 +97,10 @@ object Main extends IOApp:
       )
       probes <- Resource.eval(ProbeSnapshot.create(config.health.maxSampleAge))
       metrics <- Resource.eval(RuntimeMetrics.create(logger, probes))
-      checks <- dependencies(metrics)
+      runtime <- dependencies(metrics)
       ready <- Health.monitorUsingSnapshot(
         config.health,
-        checks,
+        runtime.healthChecks,
         probes,
         metrics.probes
       )
@@ -52,7 +111,12 @@ object Main extends IOApp:
         .withPort(config.http.port)
         .withShutdownTimeout(config.http.shutdownTimeout)
         .withHttpApp(
-          (Health.routes(ready, Some(metrics)) <+> metrics.routes).orNotFound
+          (
+            Health.routes(
+              ready,
+              Some(metrics)
+            ) <+> metrics.routes <+> runtime.apiRoutes
+          ).orNotFound
         )
         .build
     yield server
@@ -65,8 +129,9 @@ object Main extends IOApp:
         messaging <- MessagingConfig.load
         warsawGps <- WarsawGpsRuntimeConfig.load
         warsawStaticSchedule <- WarsawStaticScheduleRuntimeConfig.load
+        publicReadPolicy <- PublicReadPolicy.load
         _ <- validateRuntimeDeadlines(config, database)
-        code <- server(
+        code <- applicationServer(
           config,
           metrics =>
             dependencies(
@@ -74,7 +139,8 @@ object Main extends IOApp:
               messaging,
               metrics,
               warsawGps,
-              warsawStaticSchedule
+              warsawStaticSchedule,
+              publicReadPolicy
             )
         ).useForever
       yield code
@@ -236,8 +302,9 @@ object Main extends IOApp:
       metrics: RuntimeMetrics,
       warsawGps: WarsawGpsRuntimeConfig = WarsawGpsRuntimeConfig.disabled,
       warsawStaticSchedule: WarsawStaticScheduleRuntimeConfig =
-        WarsawStaticScheduleRuntimeConfig.disabled
-  ): Resource[IO, Map[Dependency, IO[Boolean]]] =
+        WarsawStaticScheduleRuntimeConfig.disabled,
+      publicReadPolicy: PublicReadPolicy = PublicReadPolicy.disabled
+  ): Resource[IO, RuntimeDependencies] =
     for
       pool <- Database.resource(database, metrics, metrics)
       kafka <- Broker.admin(messaging.broker.toString)
@@ -295,7 +362,7 @@ object Main extends IOApp:
           "toolycity.provider.warsaw-static-schedule"
         )
       )
-      _ <- warsawGpsRuntime(
+      gpsRuntime <- warsawGpsRuntime(
         pool,
         messaging,
         metrics,
@@ -303,18 +370,37 @@ object Main extends IOApp:
         realtime.fold(IO.pure(false))(_.healthy),
         projector.fold(IO.pure(false))(_.healthy)
       )
-    yield Map(
-      Dependency.Postgres -> pool.ready,
-      Dependency.Kafka -> kafka.describeCluster.nodes.map(_.nonEmpty),
-      Dependency.Redis -> redis.ping.map(_ == "PONG"),
-      Dependency.RealtimeConsumer -> realtime.fold(IO.pure(false))(_.healthy),
-      Dependency.RealtimeProjection -> projector.fold(IO.pure(false))(
-        _.healthy
+      publicCatalog <- PublicCatalogService.resource(
+        pool,
+        publicCatalogCandidates,
+        publicReadPolicy,
+        providerRuntimeEvidence(
+          staticSchedule,
+          gpsRuntime,
+          warsawGps,
+          messaging.realtimeProcessingEnabled
+        ),
+        ProductRegionCatalog.all,
+        Some(metrics)
+      )
+    yield RuntimeDependencies(
+      pool,
+      Map(
+        Dependency.Postgres -> pool.ready,
+        Dependency.Kafka -> kafka.describeCluster.nodes.map(_.nonEmpty),
+        Dependency.Redis -> redis.ping.map(_ == "PONG"),
+        Dependency.RealtimeConsumer -> realtime.fold(IO.pure(false))(
+          _.healthy
+        ),
+        Dependency.RealtimeProjection -> projector.fold(IO.pure(false))(
+          _.healthy
+        ),
+        Dependency.RealtimeTripLifecycle -> tripLifecycle
+          .fold(IO.pure(false))(_.healthy),
+        Dependency.RetentionWorker -> retention.healthy,
+        Dependency.WarsawStaticSchedule -> staticSchedule.healthy
       ),
-      Dependency.RealtimeTripLifecycle -> tripLifecycle
-        .fold(IO.pure(false))(_.healthy),
-      Dependency.RetentionWorker -> retention.healthy,
-      Dependency.WarsawStaticSchedule -> staticSchedule.healthy
+      publicCatalog
     )
 
   private def warsawGpsRuntime(
@@ -324,7 +410,7 @@ object Main extends IOApp:
       config: WarsawGpsRuntimeConfig,
       consumerReady: IO[Boolean],
       projectionReady: IO[Boolean]
-  ): Resource[IO, Unit] =
+  ): Resource[IO, Option[ProviderIngestionRuntime]] =
     val logger = Slf4jLogger.getLoggerFromName[IO]("toolycity.provider.warsaw")
     def awaitPipelineReadiness: IO[Unit] =
       (consumerReady, projectionReady).mapN(_ && _).flatMap {
@@ -332,48 +418,60 @@ object Main extends IOApp:
         case false => IO.sleep(1.second) *> awaitPipelineReadiness
       }
     if !config.enabled then
-      Resource.eval(
-        IO.delay(metrics.warsawProviderOperationalState("disabled")) *>
-          logger.info("Warsaw GPS provider status=disabled")
-      )
+      Resource
+        .eval(
+          IO.delay(metrics.warsawProviderOperationalState("disabled")) *>
+            logger.info("Warsaw GPS provider status=disabled")
+        )
+        .as(None)
     else if !config.ready then
-      Resource.eval(
-        IO.delay(
-          metrics.warsawProviderOperationalState("awaiting_authorization")
-        ) *>
-          logger.warn(
-            s"Warsaw GPS provider status=awaiting_authorization blockers=${config.activationBlockers.mkString(",")}"
-          )
-      )
+      Resource
+        .eval(
+          IO.delay(
+            metrics.warsawProviderOperationalState("awaiting_authorization")
+          ) *>
+            logger.warn(
+              s"Warsaw GPS provider status=awaiting_authorization blockers=${config.activationBlockers.mkString(",")}"
+            )
+        )
+        .as(None)
     else if !messaging.realtimeProcessingEnabled then
-      Resource.eval(
-        IO.delay(metrics.warsawProviderOperationalState("pipeline_disabled")) *>
-          logger.warn(
-            "Warsaw GPS provider status=blocked reason=realtime_pipeline_disabled"
-          )
-      )
+      Resource
+        .eval(
+          IO.delay(
+            metrics.warsawProviderOperationalState("pipeline_disabled")
+          ) *>
+            logger.warn(
+              "Warsaw GPS provider status=blocked reason=realtime_pipeline_disabled"
+            )
+        )
+        .as(None)
     else
       config.activeApiKey match
         case None =>
-          Resource.eval(
-            IO.delay(
-              metrics.warsawProviderOperationalState("awaiting_authorization")
-            ) *>
-              logger.warn(
-                "Warsaw GPS provider status=awaiting_authorization blockers=api_key_missing_or_invalid"
-              )
-          )
+          Resource
+            .eval(
+              IO.delay(
+                metrics.warsawProviderOperationalState("awaiting_authorization")
+              ) *>
+                logger.warn(
+                  "Warsaw GPS provider status=awaiting_authorization blockers=api_key_missing_or_invalid"
+                )
+            )
+            .as(None)
         case Some(apiKey) =>
           database.providerIngestionOwnership.flatMap {
             case false =>
-              Resource.eval(
-                IO.delay(
-                  metrics.warsawProviderOperationalState("owned_elsewhere")
-                ) *>
-                  logger.warn(
-                    "Warsaw GPS provider status=owned_by_another_runtime"
-                  )
-              )
+              Resource
+                .eval(
+                  IO.delay(
+                    metrics.warsawProviderOperationalState("owned_elsewhere")
+                  ) *>
+                    logger.warn(
+                      "Warsaw GPS provider status=owned_by_another_runtime"
+                    )
+                )
+                .as(None)
             case true =>
               for
                 _ <- Resource.eval(
@@ -415,7 +513,7 @@ object Main extends IOApp:
                       s"trip_matching=unresolved feeds=${config.enabledFeeds.map(_.suffix).sorted.mkString(",")}"
                   )
                 )
-                _ <- ProviderIngestionRuntime.resourceWithStatus(
+                runtime <- ProviderIngestionRuntime.resourceWithStatus(
                   feeds,
                   publisher.publish,
                   logger,
@@ -428,8 +526,119 @@ object Main extends IOApp:
                 _ <- Resource.eval(
                   IO.delay(metrics.warsawProviderOperationalState("running"))
                 )
-              yield ()
+              yield Some(runtime)
           }
+
+  private def publicCatalogCandidates: Vector[ProviderCatalogEntry] =
+    Vector(
+      ProviderCatalogEntry(
+        WarsawProviderCatalog.metadata,
+        registered = false,
+        Vector(WarsawProviderCatalog.network),
+        Map(
+          WarsawProviderCatalog.networkId -> Vector(WarsawProviderCatalog.city)
+        )
+      ),
+      ProviderCatalogEntry(
+        WarsawGpsProviderCatalog.metadata,
+        registered = false,
+        Vector(WarsawProviderCatalog.network),
+        Map(
+          WarsawProviderCatalog.networkId -> Vector(WarsawProviderCatalog.city)
+        )
+      ),
+      ProviderCatalogEntry(
+        KrakowProviderCatalog.metadata,
+        registered = false,
+        Vector(KrakowProviderCatalog.network),
+        Map(
+          KrakowProviderCatalog.networkId -> Vector(KrakowProviderCatalog.city)
+        )
+      )
+    )
+
+  private def providerRuntimeEvidence(
+      staticSchedule: WarsawStaticScheduleRefreshService,
+      gpsRuntime: Option[ProviderIngestionRuntime],
+      gpsConfig: WarsawGpsRuntimeConfig,
+      realtimeEnabled: Boolean
+  ): IO[Vector[ProviderRuntimeEvidence]] =
+    for
+      staticStatus <- staticSchedule.status
+      gpsStatuses <- gpsRuntime.fold(
+        IO.pure(
+          Map.empty[String, toolycity.realtime.ProviderIngestionFeedStatus]
+        )
+      )(_.feedStatuses)
+    yield
+      val staticState = staticStatus.state match
+        case WarsawStaticScheduleState.Disabled => ProviderRuntimeState.Disabled
+        case WarsawStaticScheduleState.AuthorizationBlocked =>
+          ProviderRuntimeState.AuthorizationBlocked
+        case WarsawStaticScheduleState.OwnedElsewhere =>
+          if staticStatus.ready then ProviderRuntimeState.Starting
+          else ProviderRuntimeState.Unavailable
+        case WarsawStaticScheduleState.Starting |
+            WarsawStaticScheduleState.Fetching =>
+          ProviderRuntimeState.Starting
+        case WarsawStaticScheduleState.Backoff |
+            WarsawStaticScheduleState.Deferred =>
+          ProviderRuntimeState.Degraded
+        case WarsawStaticScheduleState.Unchanged |
+            WarsawStaticScheduleState.Imported =>
+          ProviderRuntimeState.Healthy
+        case WarsawStaticScheduleState.InvalidContent |
+            WarsawStaticScheduleState.BudgetRefused =>
+          if staticStatus.ready then ProviderRuntimeState.Degraded
+          else ProviderRuntimeState.Unavailable
+      val staticEvidence = ProviderRuntimeEvidence(
+        WarsawProviderCatalog.providerId,
+        WarsawProviderCatalog.staticFeedId,
+        staticState,
+        staticStatus.ready,
+        None,
+        staticStatus.lastSuccessAt,
+        None,
+        Duration.Zero
+      )
+      val gpsEvidence = WarsawGpsFeed.values.toVector.map { feed =>
+        val runtime = gpsStatuses.get(s"warsaw-${feed.suffix}")
+        val fallbackState =
+          if !gpsConfig.enabled || !realtimeEnabled then
+            ProviderRuntimeState.Disabled
+          else if !gpsConfig.ready then
+            ProviderRuntimeState.AuthorizationBlocked
+          else if gpsRuntime.isEmpty then ProviderRuntimeState.Unavailable
+          else ProviderRuntimeState.Starting
+        val state = runtime.fold(fallbackState) { current =>
+          current.state match
+            case ProviderIngestionFeedState.Starting |
+                ProviderIngestionFeedState.WaitingForReadiness |
+                ProviderIngestionFeedState.Polling =>
+              ProviderRuntimeState.Starting
+            case ProviderIngestionFeedState.Published |
+                ProviderIngestionFeedState.Unchanged =>
+              ProviderRuntimeState.Healthy
+            case ProviderIngestionFeedState.Backoff =>
+              ProviderRuntimeState.Degraded
+            case ProviderIngestionFeedState.Blocked =>
+              ProviderRuntimeState.Unavailable
+        }
+        val lastCompletePublication = runtime.flatMap(
+          _.lastCompletePublication
+        )
+        ProviderRuntimeEvidence(
+          WarsawGpsProviderCatalog.providerId,
+          feed.feedId,
+          state,
+          lastCompletePublication.nonEmpty,
+          None,
+          lastCompletePublication.map(_.validatedAt),
+          lastCompletePublication.flatMap(_.sourceObservedAt),
+          (gpsConfig.pollIntervalSeconds.seconds) * 3
+        )
+      }
+      staticEvidence +: gpsEvidence
 
   private def validateRuntimeDeadlines(
       config: AppConfig,

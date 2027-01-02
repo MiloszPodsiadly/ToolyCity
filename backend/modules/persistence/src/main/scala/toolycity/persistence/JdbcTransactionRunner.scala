@@ -274,7 +274,15 @@ final class JdbcTransactionRunner private (
                 IO.delay(recordPoolSnapshot())
               )
           )
-          .use(connection => IO.blocking(runTransaction(connection, work)))
+          .use(connection =>
+            IO.blocking(
+              runTransactionWithRetry(
+                connection,
+                work,
+                JdbcTransactionRunner.TransactionConflictRetries
+              )
+            )
+          )
       }
       operation.guaranteeCase { outcome =>
         IO.monotonic.flatMap { finished =>
@@ -295,10 +303,40 @@ final class JdbcTransactionRunner private (
       }
     }
 
+  private def runTransactionWithRetry[A](
+      connection: Connection,
+      work: Connection => A,
+      retriesRemaining: Int
+  ): A =
+    try runTransaction(connection, work)
+    catch
+      case error: PersistenceError
+          if error.kind == PersistenceFailureKind.TransactionConflict &&
+            retriesRemaining > 0 =>
+        runTransactionWithRetry(connection, work, retriesRemaining - 1)
+
   /** Runs bounded, read-only evidence work without changing write transactions.
     */
   def readTransaction[A](
       timeout: FiniteDuration
+  )(work: Connection => A): IO[A] =
+    readTransaction(timeout, None)(work)
+
+  /** Runs bounded read-only evidence work from one repeatable PostgreSQL
+    * snapshot. The isolation level is set before the transaction begins so
+    * authorization checks and returned rows observe the same database state.
+    */
+  def readTransaction[A](
+      timeout: FiniteDuration,
+      isolationLevel: Int
+  )(work: Connection => A): IO[A] =
+    if isolationLevel != Connection.TRANSACTION_REPEATABLE_READ then
+      IO.raiseError(JdbcTransactionRunner.readDeadlineExceeded())
+    else readTransaction(timeout, Some(isolationLevel))(work)
+
+  private def readTransaction[A](
+      timeout: FiniteDuration,
+      isolationLevel: Option[Int]
   )(work: Connection => A): IO[A] =
     if timeout <= Duration.Zero || work == null then
       IO.raiseError(JdbcTransactionRunner.readDeadlineExceeded())
@@ -327,7 +365,13 @@ final class JdbcTransactionRunner private (
               else
                 val context = new JdbcTransactionRunner.ReadOperationContext
                 IO.interruptibleMany(
-                  runReadTransaction(connection, remaining, context, work)
+                  runReadTransaction(
+                    connection,
+                    remaining,
+                    context,
+                    isolationLevel,
+                    work
+                  )
                 ).onCancel(
                   IO.blocking(context.cancel()).handleError(_ => ())
                 )
@@ -444,6 +488,7 @@ final class JdbcTransactionRunner private (
       connection: Connection,
       timeout: FiniteDuration,
       context: JdbcTransactionRunner.ReadOperationContext,
+      isolationLevel: Option[Int],
       work: Connection => A
   ): A =
     var originalState: Option[ReadConnectionState] = None
@@ -463,6 +508,8 @@ final class JdbcTransactionRunner private (
         ForkJoinPool.commonPool(),
         JdbcTransactionRunner.networkTimeoutMillis(timeout)
       )
+      connection.setReadOnly(true)
+      isolationLevel.foreach(connection.setTransactionIsolation)
       connection.setAutoCommit(false)
       transactionStarted = true
       deadlineNanos = System.nanoTime() + timeout.toNanos
@@ -551,6 +598,7 @@ private final case class ReadConnectionState(
 object JdbcTransactionRunner:
   private val AdvisoryLockConnections = 2
   private val AdvisoryLockWait = 5.seconds
+  private[persistence] val TransactionConflictRetries = 2
   private val activeReadDeadline = new ThreadLocal[java.lang.Long]
   private val activeReadContext = new ThreadLocal[ReadOperationContext]
 
@@ -581,10 +629,10 @@ object JdbcTransactionRunner:
       if previousContext == null then activeReadContext.remove()
       else activeReadContext.set(previousContext)
 
-  private[persistence] def registerReadStatement(statement: Statement): Unit =
+  private[toolycity] def registerReadStatement(statement: Statement): Unit =
     Option(activeReadContext.get()).foreach(_.register(statement))
 
-  private[persistence] def clearReadStatement(statement: Statement): Unit =
+  private[toolycity] def clearReadStatement(statement: Statement): Unit =
     Option(activeReadContext.get()).foreach(_.clear(statement))
 
   private[persistence] def applyReadDeadline(connection: Connection): Unit =

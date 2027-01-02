@@ -3,6 +3,7 @@ package toolycity
 import cats.effect.{IO, Resource}
 import org.flywaydb.core.Flyway
 import java.sql.Connection
+import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 import scala.util.control.NonFatal
 import toolycity.persistence.CatalogRepository
@@ -22,6 +23,7 @@ private[toolycity] final case class RealtimeProjectionOwnership(
 final class Database private (
     transactions: JdbcTransactionRunner,
     timeoutSeconds: Int,
+    val maxPoolSize: Int,
     persistenceTelemetry: PersistenceTelemetry,
     val storageAdmission: StorageAdmissionController
 ):
@@ -36,6 +38,12 @@ final class Database private (
 
   private[toolycity] def transaction[A](work: Connection => A): IO[A] =
     transactions.transaction(work)
+
+  private[toolycity] def readTransaction[A](
+      timeout: FiniteDuration,
+      isolationLevel: Int
+  )(work: Connection => A): IO[A] =
+    transactions.readTransaction(timeout, isolationLevel)(work)
 
   private[toolycity] def realtimeProjectionOwnership
       : Resource[IO, Option[RealtimeProjectionOwnership]] =
@@ -83,6 +91,38 @@ final class Database private (
              |  EXISTS (
              |    SELECT 1 FROM ${DatabaseContract.schemaName}.flyway_schema_history
              |    WHERE version = ? AND success
+             |  ),
+             |  EXISTS (
+             |    SELECT 1
+             |    FROM ${DatabaseContract.schemaName}.realtime_vehicle_identity_capacity
+             |    WHERE capacity_scope = 'global'
+             |      AND provider_id IS NULL
+             |      AND namespace_kind IS NULL
+             |      AND namespace_value IS NULL
+             |  ),
+             |  NOT EXISTS (
+             |    SELECT 1
+             |    FROM ${DatabaseContract.schemaName}.catalog_provider AS provider
+             |    WHERE NOT EXISTS (
+             |      SELECT 1
+             |      FROM ${DatabaseContract.schemaName}.realtime_vehicle_identity_capacity AS capacity
+             |      WHERE capacity.capacity_scope = 'provider'
+             |        AND capacity.provider_id = provider.provider_id
+             |        AND capacity.namespace_kind IS NULL
+             |        AND capacity.namespace_value IS NULL
+             |    )
+             |  ),
+             |  NOT EXISTS (
+             |    SELECT 1
+             |    FROM ${DatabaseContract.schemaName}.catalog_feed_identity_scope AS identity_scope
+             |    WHERE NOT EXISTS (
+             |      SELECT 1
+             |      FROM ${DatabaseContract.schemaName}.realtime_vehicle_identity_capacity AS capacity
+             |      WHERE capacity.capacity_scope = 'namespace'
+             |        AND capacity.provider_id = identity_scope.provider_id
+             |        AND capacity.namespace_kind = identity_scope.namespace_kind
+             |        AND capacity.namespace_value = identity_scope.namespace_value
+             |    )
              |  )""".stripMargin
         )
       )
@@ -94,7 +134,10 @@ final class Database private (
       Option(result.getString(2)).exists(
         DatabaseContract.supportsPostgisVersion
       ) &&
-      result.getBoolean(3)
+      result.getBoolean(3) &&
+      result.getBoolean(4) &&
+      result.getBoolean(5) &&
+      result.getBoolean(6)
     }.get
   }.handleError(_ => false)
 
@@ -122,6 +165,7 @@ object Database:
             new Database(
               transactions,
               target.timeoutSeconds,
+              config.maxPoolSize,
               persistenceTelemetry,
               storageAdmission
             )

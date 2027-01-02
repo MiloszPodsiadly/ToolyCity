@@ -612,6 +612,67 @@ class StorageAdmissionPersistenceSuite extends CatsEffectSuite:
     }
   }
 
+  test("pooled leases refund only known durable consumption") {
+    IntegrationServices.postgres.use { fixture =>
+      for
+        metrics <- IntegrationServices.runtimeMetrics
+        _ <- IntegrationServices.migrate(fixture)
+        _ <- Database.resource(fixture.database, metrics, metrics).use { db =>
+          val lane = "toolycity.vehicle.observed.v1:0"
+          def consumeOne: IO[Unit] =
+            db.storageAdmission
+              .reservePooled(13L, 73728L, lane)
+              .use { reservation =>
+                db.transaction { connection =>
+                  StorageReservationGate.consume(
+                    connection,
+                    reservation.reservationId,
+                    "realtime_history",
+                    reservation.ownerId,
+                    reservation.fenceEpoch,
+                    rows = 1L,
+                    bytes = 1000L,
+                    phase = "realtime"
+                  )
+                } *> reservation.commit(1L, 1000L)
+              }
+          for
+            _ <- (1 to 75).toList.traverse_(_ => consumeOne)
+            reservationCount <- scalarLong(
+              db,
+              "SELECT count(*) FROM toolycity.storage_reservation WHERE operation_kind = 'realtime_history'"
+            )
+            consumedRows <- scalarLong(
+              db,
+              "SELECT sum(consumed_rows) FROM toolycity.storage_reservation WHERE operation_kind = 'realtime_history'"
+            )
+            consumedBytes <- scalarLong(
+              db,
+              "SELECT sum(consumed_bytes) FROM toolycity.storage_reservation WHERE operation_kind = 'realtime_history'"
+            )
+            _ = assertEquals(reservationCount, 1L)
+            _ = assertEquals(consumedRows, 75L)
+            _ = assertEquals(consumedBytes, 75000L)
+            _ <- (1 to 70).toList.traverse_ { _ =>
+              db.storageAdmission
+                .reservePooled(
+                  13L,
+                  73728L,
+                  "toolycity.vehicle.observed.v1:1"
+                )
+                .use(_.commit(0L, 0L))
+            }
+            reservationCountAfterUnknown <- scalarLong(
+              db,
+              "SELECT count(*) FROM toolycity.storage_reservation WHERE operation_kind = 'realtime_history'"
+            )
+            _ = assertEquals(reservationCountAfterUnknown, 3L)
+          yield ()
+        }
+      yield ()
+    }
+  }
+
   test("shared pool replenishment does not block unrelated pool leases") {
     IntegrationServices.postgres.use { fixture =>
       for

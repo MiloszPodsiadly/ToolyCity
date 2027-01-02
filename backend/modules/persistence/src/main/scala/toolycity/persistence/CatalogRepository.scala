@@ -3,12 +3,69 @@ package toolycity.persistence
 import cats.effect.IO
 import java.sql.{Connection, PreparedStatement, ResultSet, Types}
 import java.time.ZoneId
+import scala.concurrent.duration.*
 import scala.util.Using
 import toolycity.domain.*
+
+final case class ProviderCatalogSnapshot(
+    metadata: ProviderMetadata,
+    networks: Vector[Network],
+    citiesByNetwork: Map[NetworkId, Vector[City]]
+)
+
+private[toolycity] final case class ProviderCatalogSnapshotRead(
+    snapshots: Vector[ProviderCatalogSnapshot],
+    queryCount: Int
+)
 
 final class CatalogRepository private (
     transactions: JdbcTransactionRunner
 ):
+  private val MaximumListedProviders = 64
+  private val MaximumNetworksPerProvider = 64
+  private val MaximumCitiesPerNetwork = 256
+  private val MaximumListedCities = 4096
+  private val MaximumDatasetsPerProvider = 64
+  private val MaximumFeedsPerProvider = 64
+  private val MaximumScopesPerFeed = 64
+  private val MaximumDatasetsPerScope = 64
+  private val MaximumCapabilitiesPerFeed = 7
+  private val MaximumListedCatalogRows = 16384
+  private val CatalogReadTimeout = 2.seconds
+
+  private final case class DatasetRow(
+      providerId: ProviderId,
+      id: DatasetId,
+      name: Option[String],
+      format: SourceFormat,
+      timeZone: Option[ZoneId]
+  )
+
+  private final case class FeedRow(
+      providerId: ProviderId,
+      id: FeedId,
+      kind: FeedKind,
+      format: SourceFormat,
+      semantics: FeedUpdateSemantics
+  )
+
+  private final case class ScopeRow(
+      providerId: ProviderId,
+      feedId: FeedId,
+      scopeId: Long,
+      namespaceKind: String,
+      namespaceValue: String
+  )
+
+  private final case class CapabilityRow(
+      providerId: ProviderId,
+      feedId: FeedId,
+      capabilityCode: String,
+      support: CapabilitySupport,
+      regionCoverageKind: String,
+      modeCoverageKind: String
+  )
+
   private[toolycity] def putRegion(region: Region): IO[Unit] =
     transactions.transaction(connection => putRegion(connection, region))
 
@@ -201,6 +258,525 @@ final class CatalogRepository private (
       providerMetadata(connection, providerId)
     )
 
+  def providerCatalogSnapshots: IO[Vector[ProviderCatalogSnapshot]] =
+    providerCatalogSnapshotsWithQueryCount.map(_.snapshots)
+
+  private[toolycity] def providerCatalogSnapshotsWithQueryCount
+      : IO[ProviderCatalogSnapshotRead] =
+    providerCatalogSnapshotsWithQueryCount(() => ())
+
+  private[toolycity] def providerCatalogSnapshotsWithQueryCount(
+      afterProviderRows: () => Unit
+  ): IO[ProviderCatalogSnapshotRead] =
+    if afterProviderRows == null then
+      IO.raiseError(
+        new IllegalArgumentException("catalog read hook is missing")
+      )
+    else
+      transactions.readTransaction(
+        CatalogReadTimeout,
+        Connection.TRANSACTION_REPEATABLE_READ
+      )(connection =>
+        readProviderCatalogSnapshots(connection, afterProviderRows)
+      )
+
+  private def readProviderCatalogSnapshots(
+      connection: Connection,
+      afterProviderRows: () => Unit
+  ): ProviderCatalogSnapshotRead =
+    var queryCount = 0
+    def rows[A](
+        sql: String
+    )(bind: PreparedStatement => Unit)(decode: ResultSet => A): Vector[A] =
+      queryCount += 1
+      query(connection, sql)(bind)(decode)
+
+    val providerRows = rows(
+      """SELECT provider_id, name, certification, operational_state,
+        |  region_coverage_kind, network_coverage_kind
+        |FROM toolycity.catalog_provider ORDER BY provider_id LIMIT ?""".stripMargin
+    )(_.setInt(1, MaximumListedProviders + 1)) { result =>
+      validProviderId(result.getString(1)) -> ProviderRow(
+        optional(result, 2),
+        result.getString(3),
+        result.getString(4),
+        result.getString(5),
+        result.getString(6)
+      )
+    }
+    if providerRows.size > MaximumListedProviders then
+      throw CatalogDataInvalid()
+    afterProviderRows()
+    val providerIds = providerRows.map(_._1)
+    val providerValues = providerIds.map(_.value)
+    if providerValues.isEmpty then
+      ProviderCatalogSnapshotRead(Vector.empty, queryCount)
+    else
+      val providerPlaceholders = providerValues.map(_ => "?").mkString(",")
+      def bindProviders(statement: PreparedStatement): Unit =
+        providerValues.zipWithIndex.foreach { case (value, index) =>
+          statement.setString(index + 1, value)
+        }
+      def providerRowsFor[A](
+          select: String,
+          maximum: Int
+      )(decode: ResultSet => A): Vector[A] =
+        val result = rows(
+          s"$select LIMIT ?"
+        ) { statement =>
+          bindProviders(statement)
+          statement.setInt(providerValues.size + 1, maximum + 1)
+        }(decode)
+        if result.size > maximum then throw CatalogDataInvalid()
+        result
+
+      val regionCoverageRows = providerRowsFor(
+        s"""SELECT provider_id, region_id
+           |FROM toolycity.catalog_provider_region_coverage
+           |WHERE provider_id IN ($providerPlaceholders)
+           |ORDER BY provider_id, region_id""".stripMargin,
+        MaximumListedCatalogRows
+      )(result => result.getString(1) -> result.getString(2))
+      val networkCoverageRows = providerRowsFor(
+        s"""SELECT provider_id, network_id
+           |FROM toolycity.catalog_provider_network_coverage
+           |WHERE provider_id IN ($providerPlaceholders)
+           |ORDER BY provider_id, network_id""".stripMargin,
+        MaximumListedCatalogRows
+      )(result => result.getString(1) -> result.getString(2))
+      val datasetRows = providerRowsFor(
+        s"""SELECT provider_id, dataset_id, name, source_format,
+           |  source_format_code, time_zone
+           |FROM toolycity.catalog_dataset
+           |WHERE provider_id IN ($providerPlaceholders)
+           |ORDER BY provider_id, dataset_id""".stripMargin,
+        MaximumListedCatalogRows
+      ) { result =>
+        val providerId = validProviderId(result.getString(1))
+        val timeZone = optional(result, 6).map { value =>
+          try ZoneId.of(value)
+          catch
+            case _: java.time.DateTimeException => throw CatalogDataInvalid()
+        }
+        DatasetRow(
+          providerId,
+          valid(DatasetId.from(providerId, result.getString(2))),
+          optional(result, 3),
+          decodeSourceFormat(result.getString(4), optional(result, 5)),
+          timeZone
+        )
+      }
+      val companionRows = providerRowsFor(
+        s"""SELECT provider_id, dataset_id, companion_dataset_id
+           |FROM toolycity.catalog_dataset_companion
+           |WHERE provider_id IN ($providerPlaceholders)
+           |ORDER BY provider_id, dataset_id, companion_dataset_id""".stripMargin,
+        MaximumListedCatalogRows
+      )(result =>
+        (
+          result.getString(1),
+          result.getString(2),
+          result.getString(3)
+        )
+      )
+      val feedRows = providerRowsFor(
+        s"""SELECT provider_id, feed_id, feed_kind, feed_kind_code,
+           |  source_format, source_format_code, update_semantics,
+           |  delta_removal_support
+           |FROM toolycity.catalog_feed
+           |WHERE provider_id IN ($providerPlaceholders)
+           |ORDER BY provider_id, feed_id""".stripMargin,
+        MaximumListedCatalogRows
+      ) { result =>
+        val providerId = validProviderId(result.getString(1))
+        val feedId = valid(FeedId.from(providerId, result.getString(2)))
+        FeedRow(
+          providerId,
+          feedId,
+          decodeFeedKind(result.getString(3), optional(result, 4)),
+          decodeSourceFormat(result.getString(5), optional(result, 6)),
+          decodeUpdateSemantics(result.getString(7), optional(result, 8))
+        )
+      }
+      val scopeRows = providerRowsFor(
+        s"""SELECT provider_id, feed_id, scope_id, namespace_kind,
+           |  namespace_value
+           |FROM toolycity.catalog_feed_identity_scope
+           |WHERE provider_id IN ($providerPlaceholders)
+           |ORDER BY provider_id, feed_id, scope_id""".stripMargin,
+        MaximumListedCatalogRows
+      ) { result =>
+        val providerId = validProviderId(result.getString(1))
+        ScopeRow(
+          providerId,
+          valid(FeedId.from(providerId, result.getString(2))),
+          result.getLong(3),
+          result.getString(4),
+          result.getString(5)
+        )
+      }
+      val scopeDatasetRows = providerRowsFor(
+        s"""SELECT provider_id, feed_id, scope_id, dataset_id
+           |FROM toolycity.catalog_feed_identity_scope_dataset
+           |WHERE provider_id IN ($providerPlaceholders)
+           |ORDER BY provider_id, feed_id, scope_id, dataset_id""".stripMargin,
+        MaximumListedCatalogRows
+      ) { result =>
+        val providerId = validProviderId(result.getString(1))
+        (
+          result.getString(1),
+          result.getString(2),
+          result.getLong(3),
+          valid(DatasetId.from(providerId, result.getString(4)))
+        )
+      }
+      val scopeRoleRows = providerRowsFor(
+        s"""SELECT provider_id, feed_id, scope_id, reference_role
+           |FROM toolycity.catalog_feed_identity_scope_role
+           |WHERE provider_id IN ($providerPlaceholders)
+           |ORDER BY provider_id, feed_id, scope_id, reference_role""".stripMargin,
+        MaximumListedCatalogRows
+      )(result =>
+        (
+          result.getString(1),
+          result.getString(2),
+          result.getLong(3),
+          decodeReferenceRole(result.getString(4))
+        )
+      )
+      val capabilityRows = providerRowsFor(
+        s"""SELECT provider_id, feed_id, capability, support,
+           |  region_coverage_kind, mode_coverage_kind
+           |FROM toolycity.catalog_feed_capability
+           |WHERE provider_id IN ($providerPlaceholders)
+           |ORDER BY provider_id, feed_id, capability""".stripMargin,
+        MaximumListedCatalogRows
+      ) { result =>
+        val providerId = validProviderId(result.getString(1))
+        CapabilityRow(
+          providerId,
+          valid(FeedId.from(providerId, result.getString(2))),
+          result.getString(3),
+          decodeCapabilitySupport(result.getString(4)),
+          result.getString(5),
+          result.getString(6)
+        )
+      }
+      val capabilityRegionRows = providerRowsFor(
+        s"""SELECT provider_id, feed_id, capability, region_id
+           |FROM toolycity.catalog_feed_capability_region
+           |WHERE provider_id IN ($providerPlaceholders)
+           |ORDER BY provider_id, feed_id, capability, region_id""".stripMargin,
+        MaximumListedCatalogRows
+      )(result =>
+        (
+          result.getString(1),
+          result.getString(2),
+          result.getString(3),
+          result.getString(4)
+        )
+      )
+      val capabilityModeRows = providerRowsFor(
+        s"""SELECT provider_id, feed_id, capability, mode, mode_source_code
+           |FROM toolycity.catalog_feed_capability_mode
+           |WHERE provider_id IN ($providerPlaceholders)
+           |ORDER BY provider_id, feed_id, capability, mode, mode_source_code""".stripMargin,
+        MaximumListedCatalogRows
+      )(result =>
+        (
+          result.getString(1),
+          result.getString(2),
+          result.getString(3),
+          result.getString(4),
+          optional(result, 5)
+        )
+      )
+
+      def grouped[A, K](values: Vector[A])(key: A => K): Map[K, Vector[A]] =
+        values.groupMap(key)(identity)
+      val regionsByProvider =
+        grouped(regionCoverageRows)(_._1).view.mapValues(_.map(_._2)).toMap
+      val networksCoverageByProvider =
+        grouped(networkCoverageRows)(_._1).view.mapValues(_.map(_._2)).toMap
+      val datasetsByProvider = grouped(datasetRows)(_.providerId)
+      val companionsByDataset = grouped(companionRows)(row =>
+        (row._1, row._2)
+      ).view.mapValues(_.map(_._3)).toMap
+      val feedsByProvider = grouped(feedRows)(_.providerId)
+      val scopesByFeed = grouped(scopeRows)(row => (row.providerId, row.feedId))
+      val scopeDatasets = grouped(scopeDatasetRows)(row =>
+        (row._1, row._2, row._3)
+      ).view.mapValues(_.map(_._4)).toMap
+      val scopeRoles = grouped(scopeRoleRows)(row =>
+        (row._1, row._2, row._3)
+      ).view.mapValues(_.map(_._4)).toMap
+      val capabilityRegions = grouped(capabilityRegionRows)(row =>
+        (row._1, row._2, row._3)
+      ).view.mapValues(_.map(_._4)).toMap
+      val capabilityModes = grouped(capabilityModeRows)(row =>
+        (row._1, row._2, row._3)
+      ).view.mapValues(_.map(row => row._4 -> row._5)).toMap
+      val capabilitiesByFeed = grouped(capabilityRows)(row =>
+        (row.providerId, row.feedId)
+      ).view.mapValues { declarations =>
+        if declarations.size > MaximumCapabilitiesPerFeed then
+          throw CatalogDataInvalid()
+        declarations.map { declaration =>
+          val values = (
+            declaration.providerId.value,
+            declaration.feedId.value,
+            declaration.capabilityCode
+          )
+          val regionValues = capabilityRegions.getOrElse(
+            values,
+            Vector.empty
+          )
+          val modeValues = capabilityModes.getOrElse(values, Vector.empty)
+          if regionValues.size > MaximumListedProviders ||
+            modeValues.size > MaximumListedProviders
+          then throw CatalogDataInvalid()
+          valid(
+            CapabilityDeclaration.from(
+              decodeCapability(declaration.capabilityCode),
+              declaration.support,
+              decodeCoverage(declaration.regionCoverageKind, regionValues)(
+                regionId
+              ),
+              decodeModeCoverage(declaration.modeCoverageKind, modeValues)
+            )
+          )
+        }
+      }.toMap
+
+      val metadataByProvider = providerRows.map { case (providerId, row) =>
+        val provider = providerId.value
+        val regionValues = regionsByProvider.getOrElse(provider, Vector.empty)
+        val networkValues = networksCoverageByProvider.getOrElse(
+          provider,
+          Vector.empty
+        )
+        if regionValues.size > MaximumListedProviders ||
+          networkValues.size > MaximumNetworksPerProvider
+        then throw CatalogDataInvalid()
+        val coverage = valid(
+          ProviderCoverage.from(
+            decodeCoverage(row.regionCoverageKind, regionValues)(regionId),
+            decodeCoverage(row.networkCoverageKind, networkValues)(networkId)
+          )
+        )
+        val providerDatasets = datasetsByProvider.getOrElse(
+          providerId,
+          Vector.empty
+        )
+        if providerDatasets.size > MaximumDatasetsPerProvider then
+          throw CatalogDataInvalid()
+        val datasets = providerDatasets.map { dataset =>
+          val companionIds = companionsByDataset
+            .getOrElse((provider, dataset.id.value), Vector.empty)
+            .map(value => valid(DatasetId.from(providerId, value)))
+          DatasetDescriptor
+            .from(
+              dataset.id,
+              dataset.name,
+              dataset.format,
+              dataset.timeZone,
+              companionIds.toSet
+            )
+            .fold(_ => throw CatalogDataInvalid(), identity)
+        }
+        val providerFeeds = feedsByProvider.getOrElse(providerId, Vector.empty)
+        if providerFeeds.size > MaximumFeedsPerProvider then
+          throw CatalogDataInvalid()
+        val feeds = providerFeeds.map { feed =>
+          val scopeValues = scopesByFeed.getOrElse(
+            providerId -> feed.id,
+            Vector.empty
+          )
+          if scopeValues.size > MaximumScopesPerFeed then
+            throw CatalogDataInvalid()
+          val scopes = scopeValues.map { scope =>
+            val namespace = scope.namespaceKind match
+              case "dataset" =>
+                valid(DatasetId.from(providerId, scope.namespaceValue))
+              case "identity_authority" =>
+                valid(
+                  IdentityAuthorityId.from(providerId, scope.namespaceValue)
+                )
+              case _ => throw CatalogDataInvalid()
+            val scopeKey = (provider, feed.id.value, scope.scopeId)
+            val datasetIds = scopeDatasets.getOrElse(scopeKey, Vector.empty)
+            val roles = scopeRoles.getOrElse(scopeKey, Vector.empty)
+            if datasetIds.size > MaximumDatasetsPerScope || roles.size > 7 then
+              throw CatalogDataInvalid()
+            valid(
+              FeedIdentityScope.from(
+                namespace,
+                datasetIds.toSet,
+                roles.toSet
+              )
+            )
+          }
+          val declarations = capabilitiesByFeed.getOrElse(
+            providerId -> feed.id,
+            Vector.empty
+          )
+          FeedDescriptor
+            .from(
+              feed.id,
+              feed.kind,
+              feed.format,
+              scopes,
+              declarations,
+              feed.semantics
+            )
+            .fold(_ => throw CatalogDataInvalid(), identity)
+        }
+        val metadata = ProviderMetadata
+          .from(
+            providerId,
+            row.name,
+            coverage,
+            datasets,
+            feeds,
+            decodeCertification(row.certification),
+            decodeOperationalState(row.operationalState)
+          )
+          .fold(_ => throw CatalogDataInvalid(), identity)
+        providerId -> metadata
+      }.toMap
+      val networkRows = rows(
+        s"""SELECT bounded.provider_id, network.network_id, network.name
+           |FROM (
+           |  SELECT provider_id, network_id,
+           |    row_number() OVER (PARTITION BY provider_id ORDER BY network_id) AS ordinal
+           |  FROM toolycity.catalog_provider_network
+           |  WHERE provider_id IN ($providerPlaceholders)
+           |) AS bounded
+           |JOIN toolycity.catalog_network AS network USING (network_id)
+           |WHERE bounded.ordinal <= ?
+           |ORDER BY bounded.provider_id, network.network_id""".stripMargin
+      ) { statement =>
+        bindProviders(statement)
+        statement.setInt(
+          providerValues.size + 1,
+          MaximumNetworksPerProvider + 1
+        )
+      } { result =>
+        val providerId = validProviderId(result.getString(1))
+        val network = valid(
+          Network.from(
+            valid(networkId(result.getString(2))),
+            optional(result, 3)
+          )
+        )
+        providerId -> network
+      }
+      val networksByProvider =
+        grouped(networkRows)(_._1).view.mapValues(_.map(_._2)).toMap
+      if networksByProvider.values.exists(_.size > MaximumNetworksPerProvider)
+      then throw CatalogDataInvalid()
+      val networkIds = networkRows.map(_._2.id.value).distinct
+      val cityRows =
+        if networkIds.isEmpty then Vector.empty
+        else
+          val networkPlaceholders = networkIds.map(_ => "?").mkString(",")
+          rows(
+            s"""SELECT membership.network_id, city.city_id, city.region_id,
+               |  city.name
+               |FROM toolycity.catalog_network_city AS membership
+               |JOIN toolycity.catalog_city AS city USING (city_id)
+               |WHERE membership.network_id IN ($networkPlaceholders)
+               |ORDER BY membership.network_id, city.city_id LIMIT ?""".stripMargin
+          ) { statement =>
+            networkIds.zipWithIndex.foreach { case (value, index) =>
+              statement.setString(index + 1, value)
+            }
+            statement.setInt(networkIds.size + 1, MaximumListedCities + 1)
+          } { result =>
+            val network = valid(networkId(result.getString(1)))
+            val region = valid(regionId(result.getString(3)))
+            val city = valid(
+              City.from(
+                valid(cityId(result.getString(2))),
+                region,
+                optional(result, 4)
+              )
+            )
+            network -> city
+          }
+      if cityRows.size > MaximumListedCities then throw CatalogDataInvalid()
+      val citiesByNetwork =
+        grouped(cityRows)(_._1).view.mapValues(_.map(_._2)).toMap
+      if citiesByNetwork.values.exists(_.size > MaximumCitiesPerNetwork) then
+        throw CatalogDataInvalid()
+
+      var cityCount = 0
+      val snapshots = providerRows.map { case (providerId, _) =>
+        val networks = networksByProvider.getOrElse(providerId, Vector.empty)
+        val providerCities = networks.map { network =>
+          val cities = citiesByNetwork.getOrElse(network.id, Vector.empty)
+          cityCount += cities.size
+          if cityCount > MaximumListedCities then throw CatalogDataInvalid()
+          network.id -> cities
+        }.toMap
+        ProviderCatalogSnapshot(
+          metadataByProvider.getOrElse(providerId, throw CatalogDataInvalid()),
+          networks,
+          providerCities
+        )
+      }
+      ProviderCatalogSnapshotRead(snapshots, queryCount)
+
+  private def boundedNetworksForProvider(
+      connection: Connection,
+      id: ProviderId
+  ): Vector[Network] =
+    val networks = query(
+      connection,
+      """SELECT network.network_id, network.name
+        |FROM toolycity.catalog_provider_network AS membership
+        |JOIN toolycity.catalog_network AS network USING (network_id)
+        |WHERE membership.provider_id = ? ORDER BY network.network_id LIMIT ?""".stripMargin
+    ) { statement =>
+      statement.setString(1, id.value)
+      statement.setInt(2, MaximumNetworksPerProvider + 1)
+    } { result =>
+      valid(
+        Network.from(
+          valid(networkId(result.getString(1))),
+          optional(result, 2)
+        )
+      )
+    }
+    if networks.size > MaximumNetworksPerProvider then
+      throw CatalogDataInvalid()
+    networks
+
+  private def boundedCitiesInNetwork(
+      connection: Connection,
+      id: NetworkId
+  ): Vector[City] =
+    val cities = query(
+      connection,
+      """SELECT city.city_id, city.region_id, city.name
+        |FROM toolycity.catalog_network_city AS membership
+        |JOIN toolycity.catalog_city AS city USING (city_id)
+        |WHERE membership.network_id = ? ORDER BY city.city_id LIMIT ?""".stripMargin
+    ) { statement =>
+      statement.setString(1, id.value)
+      statement.setInt(2, MaximumCitiesPerNetwork + 1)
+    } { result =>
+      valid(
+        City.from(
+          valid(cityId(result.getString(1))),
+          valid(regionId(result.getString(2))),
+          optional(result, 3)
+        )
+      )
+    }
+    if cities.size > MaximumCitiesPerNetwork then throw CatalogDataInvalid()
+    cities
+
   def reauthorizeRealtimeSnapshot(
       snapshot: FeedSnapshot[?]
   ): IO[Either[DomainError, FeedSnapshot[?]]] =
@@ -222,6 +798,10 @@ final class CatalogRepository private (
       connection: Connection,
       metadata: ProviderMetadata
   ): Unit =
+    val identityCapacityAvailable = query(
+      connection,
+      "SELECT to_regclass('toolycity.realtime_vehicle_identity_capacity') IS NOT NULL"
+    )(_ => ())(_.getBoolean(1)).headOption.getOrElse(false)
     val provider = metadata.providerId.value
     val regionCoverage = coverageParts(metadata.coverage.regions)(_.value)
     val networkCoverage = coverageParts(metadata.coverage.networks)(_.value)
@@ -238,6 +818,15 @@ final class CatalogRepository private (
       statement.setString(5, regionCoverage.kind)
       statement.setString(6, networkCoverage.kind)
     }
+    if identityCapacityAvailable then
+      execute(
+        connection,
+        """INSERT INTO toolycity.realtime_vehicle_identity_capacity
+          |  (capacity_scope, provider_id, retained_identities)
+          |VALUES ('provider', ?, 0)
+          |ON CONFLICT ON CONSTRAINT realtime_vehicle_identity_capacity_scope_unique
+          |DO NOTHING""".stripMargin
+      )(_.setString(1, provider))
 
     insertStrings(
       connection,
@@ -307,7 +896,13 @@ final class CatalogRepository private (
         setOptionalString(statement, 8, removalSupport)
       }
       feed.scopes.foreach(scope =>
-        insertScope(connection, provider, feed.id.value, scope)
+        insertScope(
+          connection,
+          provider,
+          feed.id.value,
+          scope,
+          identityCapacityAvailable
+        )
       )
       feed.capabilities.foreach(declaration =>
         insertCapability(connection, provider, feed.id.value, declaration)
@@ -318,7 +913,8 @@ final class CatalogRepository private (
       connection: Connection,
       provider: String,
       feedId: String,
-      scope: FeedIdentityScope
+      scope: FeedIdentityScope,
+      identityCapacityAvailable: Boolean
   ): Unit =
     val namespace = scope.namespace
     val (namespaceKind, datasetNamespaceId, authorityNamespaceId) =
@@ -344,6 +940,20 @@ final class CatalogRepository private (
       datasetNamespaceId,
       authorityNamespaceId
     )
+    if identityCapacityAvailable then
+      execute(
+        connection,
+        """INSERT INTO toolycity.realtime_vehicle_identity_capacity
+          |  (capacity_scope, provider_id, namespace_kind, namespace_value,
+          |   retained_identities)
+          |VALUES ('namespace', ?, ?, ?, 0)
+          |ON CONFLICT ON CONSTRAINT realtime_vehicle_identity_capacity_scope_unique
+          |DO NOTHING""".stripMargin
+      ) { statement =>
+        statement.setString(1, provider)
+        statement.setString(2, namespaceKind)
+        statement.setString(3, namespace.value)
+      }
     insertStrings(
       connection,
       """INSERT INTO toolycity.catalog_feed_identity_scope_dataset

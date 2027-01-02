@@ -4,6 +4,52 @@ import java.time.Instant
 import toolycity.domain.*
 
 object RealtimePublisherFixtures:
+  private[realtime] final case class PerformanceRegion(
+      id: RegionId,
+      networkId: NetworkId,
+      name: String,
+      latitude: Double,
+      longitude: Double
+  )
+
+  private[realtime] val performanceRegions = Vector(
+    PerformanceRegion(
+      right(RegionId.from("warsaw")),
+      right(NetworkId.from("performance-warsaw")),
+      "Warszawa",
+      52.2297,
+      21.0122
+    ),
+    PerformanceRegion(
+      right(RegionId.from("krakow")),
+      right(NetworkId.from("performance-krakow")),
+      "Kraków",
+      50.0647,
+      19.9450
+    ),
+    PerformanceRegion(
+      right(RegionId.from("gdansk")),
+      right(NetworkId.from("performance-gdansk")),
+      "Gdańsk",
+      54.3520,
+      18.6466
+    ),
+    PerformanceRegion(
+      right(RegionId.from("poznan")),
+      right(NetworkId.from("performance-poznan")),
+      "Poznań",
+      52.4064,
+      16.9252
+    ),
+    PerformanceRegion(
+      right(RegionId.from("gzm")),
+      right(NetworkId.from("performance-gzm")),
+      "Katowice / GZM",
+      50.2649,
+      19.0238
+    )
+  )
+
   private val publishedAt = Instant.parse("2026-12-20T10:00:00Z")
   private val receivedAt = Instant.parse("2026-12-20T10:00:01Z")
 
@@ -102,7 +148,9 @@ object RealtimePublisherFixtures:
 
   private def scope(
       capability: TransitCapability,
-      mode: Option[TransportMode] = None
+      mode: Option[TransportMode] = None,
+      region: Option[RegionId] = None,
+      network: Option[NetworkId] = None
   ): FeedSnapshotScope =
     val feedId = capability match
       case TransitCapability.VehiclePositions => vehicleFeed
@@ -115,6 +163,8 @@ object RealtimePublisherFixtures:
         datasetId,
         namespace,
         capability,
+        region = region,
+        network = network,
         mode = mode,
         purpose = AdmissionPurpose.Production
       )
@@ -205,9 +255,16 @@ object RealtimePublisherFixtures:
       receivedAt: Instant,
       mode: Option[TransportMode] = None,
       vehicleValue: String = "vehicle-001",
-      entityValue: String = "vehicle-entity-001"
+      entityValue: String = "vehicle-entity-001",
+      region: Option[RegionId] = None,
+      network: Option[NetworkId] = None
   ): FeedSnapshot[VehicleObservation] =
-    val currentScope = scope(TransitCapability.VehiclePositions, mode)
+    val currentScope = scope(
+      TransitCapability.VehiclePositions,
+      mode,
+      region,
+      network
+    )
     val observationInfo = right(
       ObservationMetadata.from(
         source(vehicleFeed),
@@ -218,8 +275,12 @@ object RealtimePublisherFixtures:
         receivedAt
       )
     )
+    val (latitude, longitude) = region
+      .flatMap(id => performanceRegions.find(_.id == id))
+      .map(value => value.latitude -> value.longitude)
+      .getOrElse(52.25 -> 21.01)
     val position = GeoPosition
-      .from(52.25, 21.01)
+      .from(latitude, longitude)
       .toEither
       .fold(
         errors => throw new IllegalArgumentException(errors.head.message),
@@ -271,9 +332,15 @@ object RealtimePublisherFixtures:
       snapshotPublishedAt: Instant,
       snapshotReceivedAt: Instant,
       entityValue: String = "trip-entity-001",
-      updateMode: SnapshotUpdateMode = SnapshotUpdateMode.Full
+      updateMode: SnapshotUpdateMode = SnapshotUpdateMode.Full,
+      region: Option[RegionId] = None,
+      network: Option[NetworkId] = None
   ): FeedSnapshot[TripUpdate] =
-    val currentScope = scope(TransitCapability.TripUpdates)
+    val currentScope = scope(
+      TransitCapability.TripUpdates,
+      region = region,
+      network = network
+    )
     val sourceReference = right(
       SourceTripReference.from(
         namespace,
@@ -392,7 +459,49 @@ object RealtimePublisherFixtures:
       entityValue: String = "alert-entity-001",
       updateMode: SnapshotUpdateMode = SnapshotUpdateMode.Full
   ): FeedSnapshot[ServiceAlert] =
-    val currentScope = scope(TransitCapability.ServiceAlerts)
+    alertSnapshotForScopeAt(
+      scope(TransitCapability.ServiceAlerts),
+      snapshotPublishedAt,
+      snapshotReceivedAt,
+      entityValue,
+      "Stop disruption",
+      updateMode
+    )
+
+  def alertScope(
+      region: RegionId,
+      network: NetworkId,
+      mode: Option[TransportMode]
+  ): FeedSnapshotScope =
+    alertScope(region, Some(network), mode)
+
+  def alertScope(
+      region: RegionId,
+      network: Option[NetworkId],
+      mode: Option[TransportMode]
+  ): FeedSnapshotScope =
+    val admitted = right(
+      metadata.admitSourceScope(
+        alertFeed,
+        datasetId,
+        namespace,
+        TransitCapability.ServiceAlerts,
+        region = Some(region),
+        network = network,
+        mode = mode,
+        purpose = AdmissionPurpose.Production
+      )
+    )
+    right(FeedSnapshotScope.from(admitted))
+
+  def alertSnapshotForScopeAt(
+      currentScope: FeedSnapshotScope,
+      snapshotPublishedAt: Instant,
+      snapshotReceivedAt: Instant,
+      entityValue: String = "alert-entity-001",
+      text: String = "Stop disruption",
+      updateMode: SnapshotUpdateMode = SnapshotUpdateMode.Full
+  ): FeedSnapshot[ServiceAlert] =
     val alert = right(
       ServiceAlert.from(
         observationMetadata(
@@ -410,7 +519,7 @@ object RealtimePublisherFixtures:
             )
           )
         ),
-        Vector(right(LocalizedText.from(Some("en"), "Stop disruption"))),
+        Vector(right(LocalizedText.from(Some("en"), text))),
         Some(AlertCause.Other("fixture")),
         Some(AlertEffect.StopMoved),
         None,

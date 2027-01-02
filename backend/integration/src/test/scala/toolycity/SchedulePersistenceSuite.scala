@@ -5,8 +5,23 @@ import cats.syntax.all.*
 import java.sql.{Connection, PreparedStatement}
 import java.time.{DayOfWeek, Instant, LocalDate, ZoneId}
 import munit.CatsEffectSuite
+import org.http4s.{Method, Request, Status, Uri}
+import org.http4s.circe.CirceEntityDecoder.*
 import scala.concurrent.duration.*
 import scala.util.Using
+import toolycity.api.{ApiEnvelope, ApiFoundation, ApiProblem}
+import toolycity.api.catalog.{
+  ProductCity,
+  ProductNetwork,
+  ProductRegion,
+  ProviderCatalogEntry,
+  ProviderRuntimeEvidence,
+  ProviderRuntimeState,
+  PublicCatalogService,
+  PublicReadPolicy,
+  PublicReadScope
+}
+import toolycity.api.mobility.{ApiRouteGeometry, ApiRoutePage, ApiStopPage}
 import toolycity.domain.*
 import toolycity.persistence.{PersistenceError, PersistenceFailureKind}
 import toolycity.provider.{ScheduleRecord, ScheduleRequest}
@@ -134,7 +149,7 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
         Route.from(
           routeId,
           Some("Central route"),
-          None,
+          Some("T1"),
           TransportMode.Other("CITY-TRAM"),
           Some(right(DirectionId.from(namespace, "eastbound"))),
           Some(agencyId)
@@ -143,6 +158,16 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
       val v2RouteId = right(RouteId.from(namespace, "route-v2"))
       val v2Route = right(
         Route.from(v2RouteId, None, Some("R2"), TransportMode.Unknown, None)
+      )
+      val noTripsRouteId = right(RouteId.from(namespace, "route-without-trips"))
+      val noTripsRoute = right(
+        Route.from(
+          noTripsRouteId,
+          Some("Harbor route"),
+          Some("H7"),
+          TransportMode.Bus,
+          None
+        )
       )
       val areaId = right(StopAreaId.from(namespace, "area-01"))
       val position =
@@ -285,11 +310,21 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
           secondShapeId,
           v1,
           Vector(
-            right(ShapePoint.from(right(ShapeSequence.from(1)), position, None))
+            right(
+              ShapePoint.from(right(ShapeSequence.from(1)), position, None)
+            ),
+            right(
+              ShapePoint.from(
+                right(ShapeSequence.from(2)),
+                secondShapePosition,
+                None
+              )
+            )
           )
         )
       )
       val tripId = right(TripId.from(namespace, "trip-v1"))
+      val nextDayTripId = right(TripId.from(namespace, "trip-next-day"))
       val serviceTime1 = right(ServiceTime.parse("24:10:00"))
       val serviceTime2 = right(ServiceTime.parse("24:20:00"))
       val serviceTime3 = right(ServiceTime.parse("25:10:00"))
@@ -345,6 +380,89 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
           Some(shapeId),
           stopTimes,
           Vector(frequency),
+          Some(warsaw)
+        )
+      )
+      def orderingTrip(rawId: String, rawTime: String): Trip =
+        right(
+          Trip.from(
+            right(TripId.from(namespace, rawId)),
+            v1,
+            routeId,
+            serviceId,
+            None,
+            Some(rawId),
+            Some(shapeId),
+            Vector(
+              right(
+                StopTime.from(
+                  right(StopSequence.from(1)),
+                  secondStopId,
+                  Some(right(ServiceTime.parse(rawTime))),
+                  Some(right(ServiceTime.parse(rawTime))),
+                  Some(TimepointPrecision.Exact)
+                )
+              )
+            ),
+            Vector.empty,
+            Some(warsaw)
+          )
+        )
+      val latePreviousServiceDayTrip =
+        orderingTrip("trip-late-prev", "25:00:00")
+      val earlyCurrentServiceDayTrip =
+        orderingTrip("trip-early-current", "00:05:00")
+      val nextDayTrip = right(
+        Trip.from(
+          nextDayTripId,
+          v1,
+          routeId,
+          serviceId,
+          None,
+          Some("Next day"),
+          Some(shapeId),
+          Vector(
+            right(
+              StopTime.from(
+                right(StopSequence.from(10)),
+                stopId,
+                Some(right(ServiceTime.parse("00:30:00"))),
+                Some(right(ServiceTime.parse("00:30:00"))),
+                Some(TimepointPrecision.Exact)
+              )
+            )
+          ),
+          Vector.empty,
+          Some(warsaw)
+        )
+      )
+      val westbound = right(DirectionId.from(namespace, "westbound"))
+      val northbound = right(DirectionId.from(namespace, "northbound"))
+      val variantTrip = right(
+        Trip.from(
+          right(TripId.from(namespace, "trip-westbound")),
+          v1,
+          routeId,
+          serviceId,
+          Some(westbound),
+          Some("East - Central"),
+          Some(secondShapeId),
+          stopTimes,
+          Vector.empty,
+          Some(warsaw)
+        )
+      )
+      val missingShapeTrip = right(
+        Trip.from(
+          right(TripId.from(namespace, "trip-missing-shape")),
+          v1,
+          routeId,
+          serviceId,
+          Some(northbound),
+          Some("North - Central"),
+          None,
+          stopTimes,
+          Vector.empty,
           Some(warsaw)
         )
       )
@@ -456,6 +574,7 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
                 ScheduleRecord.AgencyValue(agency),
                 ScheduleRecord.OperatorValue(operator),
                 ScheduleRecord.RouteValue(route),
+                ScheduleRecord.RouteValue(noTripsRoute),
                 ScheduleRecord.StopAreaValue(area),
                 ScheduleRecord.StopValue(stop),
                 ScheduleRecord.StopValue(secondStop),
@@ -465,7 +584,12 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
                 ScheduleRecord.CalendarValue(calendar1),
                 ScheduleRecord.ShapeValue(shape1),
                 ScheduleRecord.ShapeValue(shape2),
-                ScheduleRecord.TripValue(trip)
+                ScheduleRecord.TripValue(trip),
+                ScheduleRecord.TripValue(latePreviousServiceDayTrip),
+                ScheduleRecord.TripValue(earlyCurrentServiceDayTrip),
+                ScheduleRecord.TripValue(nextDayTrip),
+                ScheduleRecord.TripValue(variantTrip),
+                ScheduleRecord.TripValue(missingShapeTrip)
               )
             )
             _ <- IntegrationServices.importSchedule(
@@ -525,6 +649,282 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
                   |WHERE provider_id = ?""".stripMargin
               )(_.setString(1, providerId.value))
             }
+            publicServiceDate = LocalDate.parse("2026-12-25")
+            _ <- db.scheduleImports.activate(v1, publicServiceDate)
+            activeForPublicDate <- db.scheduleImports.activeVersion(
+              datasetId,
+              publicServiceDate
+            )
+            publicViewport = right(
+              BoundingBox.from(
+                right(Latitude.from(52.2297)),
+                right(Longitude.from(21.0122)),
+                right(Latitude.from(52.2300)),
+                right(Longitude.from(21.0123))
+              )
+            )
+            publicFirst <- db.schedules.publicStopsInViewport(
+              Vector(datasetId),
+              publicServiceDate,
+              publicViewport,
+              None,
+              2
+            )
+            _ = assertEquals(
+              publicFirst.activeVersions,
+              activeForPublicDate.toVector
+            )
+            _ = assertEquals(
+              publicFirst.stops.map(_.stop.id),
+              Vector(edgeStopId, nearStopId)
+            )
+            _ = assert(publicFirst.hasMore)
+            publicSecond <- db.schedules.publicStopsInViewport(
+              Vector(datasetId),
+              publicServiceDate,
+              publicViewport,
+              publicFirst.stops.lastOption.map(row =>
+                toolycity.persistence.StopPageKey(
+                  row.versionId.datasetId.providerId,
+                  row.versionId.datasetId,
+                  row.stop.id
+                )
+              ),
+              2
+            )
+            _ = assertEquals(publicSecond.stops.map(_.stop.id), Vector(stopId))
+            _ = assert(!publicSecond.hasMore)
+            publicNearby <- db.schedules.publicNearbyStops(
+              Vector(datasetId),
+              publicServiceDate,
+              position,
+              right(NearbyRadius.fromMetres(40.0)),
+              None,
+              10
+            )
+            _ = assertEquals(
+              publicNearby.stops.map(_.stop.id),
+              Vector(edgeStopId, nearStopId, stopId)
+            )
+            publicRouteFirst <- db.schedules.publicRoutes(
+              Vector(datasetId),
+              publicServiceDate,
+              None,
+              1
+            )
+            _ = assertEquals(publicRouteFirst.activeVersions, Vector(v1))
+            missingDatasetRoutePage <- db.schedules.publicRoutes(
+              Vector(datasetId, otherDatasetId),
+              publicServiceDate,
+              None,
+              10
+            )
+            _ = assertEquals(missingDatasetRoutePage.activeVersions, Vector(v1))
+            missingDatasetStopPage <- db.schedules.publicStopsInViewport(
+              Vector(datasetId, otherDatasetId),
+              publicServiceDate,
+              publicViewport,
+              None,
+              10
+            )
+            _ = assertEquals(missingDatasetStopPage.activeVersions, Vector(v1))
+            _ = assertEquals(
+              publicRouteFirst.routes.map(_.route.id),
+              Vector(routeId)
+            )
+            _ = assert(publicRouteFirst.hasMore)
+            publicRouteSecond <- db.schedules.publicRoutes(
+              Vector(datasetId),
+              publicServiceDate,
+              publicRouteFirst.routes.lastOption.map(row =>
+                toolycity.persistence.RoutePageKey(
+                  row.versionId.datasetId.providerId,
+                  row.versionId.datasetId,
+                  row.route.id
+                )
+              ),
+              1
+            )
+            _ = assertEquals(
+              publicRouteSecond.routes.map(_.route.id),
+              Vector(noTripsRouteId)
+            )
+            _ = assert(!publicRouteSecond.hasMore)
+            publicGeometry <- db.schedules.publicRouteGeometry(
+              datasetId,
+              publicServiceDate,
+              routeId,
+              None,
+              None
+            )
+            _ = assert(
+              publicGeometry.routeExists && !publicGeometry.hasMoreVariants
+            )
+            _ = assertEquals(publicGeometry.variants.size, 3)
+            _ = assertEquals(
+              publicGeometry.variants.map(_.shapeId),
+              Vector(Some(shapeId.value), None, Some(secondShapeId.value))
+            )
+            _ = assert(
+              publicGeometry.variants
+                .find(_.shapeId.contains(shapeId.value))
+                .exists(_.points.size == 2)
+            )
+            _ = assert(
+              publicGeometry.variants
+                .find(_.shapeId.isEmpty)
+                .exists(_.points.isEmpty)
+            )
+            missingSelectedGeometry <- db.schedules.publicRouteGeometry(
+              datasetId,
+              publicServiceDate,
+              routeId,
+              Some(northbound.value),
+              None
+            )
+            _ = assertEquals(
+              missingSelectedGeometry.variants.map(_.shapeId),
+              Vector(None)
+            )
+            invalidRouteGeometry <- db.schedules.publicRouteGeometry(
+              datasetId,
+              publicServiceDate,
+              right(RouteId.from(namespace, "unknown-route")),
+              None,
+              None
+            )
+            _ = assert(!invalidRouteGeometry.routeExists)
+            christmasDepartures <- db.schedules.publicDepartures(
+              Vector(
+                toolycity.persistence.DepartureServiceWindow(
+                  datasetId,
+                  stopId,
+                  publicServiceDate,
+                  86400L,
+                  93600L
+                )
+              ),
+              10
+            )
+            _ = assertEquals(christmasDepartures.departures, Vector.empty)
+            boxingDayDepartures <- db.schedules.publicDepartures(
+              Vector(
+                toolycity.persistence.DepartureServiceWindow(
+                  datasetId,
+                  stopId,
+                  LocalDate.parse("2026-12-26"),
+                  86400L,
+                  93600L
+                )
+              ),
+              10
+            )
+            _ = assertEquals(
+              boxingDayDepartures.activeVersions,
+              Vector(LocalDate.parse("2026-12-26") -> v1)
+            )
+            _ = assertEquals(boxingDayDepartures.departures.size, 6)
+            boxingFrequencyDepartures = boxingDayDepartures.departures.filter(
+              _.frequencySemantics.nonEmpty
+            )
+            _ = assert(
+              boxingFrequencyDepartures.forall(
+                _.frequencySemantics.contains("exact_headway_schedule")
+              )
+            )
+            _ = assertEquals(
+              boxingFrequencyDepartures.map(_.departureSeconds.render),
+              Vector("24:00:00", "24:10:00")
+            )
+            acrossMidnight <- db.schedules.publicDepartures(
+              Vector(
+                toolycity.persistence.DepartureServiceWindow(
+                  datasetId,
+                  stopId,
+                  LocalDate.parse("2026-12-26"),
+                  86400L,
+                  93600L
+                ),
+                toolycity.persistence.DepartureServiceWindow(
+                  datasetId,
+                  stopId,
+                  LocalDate.parse("2026-12-27"),
+                  0L,
+                  7200L
+                )
+              ),
+              1
+            )
+            _ = assertEquals(
+              acrossMidnight.activeVersions.map(_._1),
+              Vector(
+                LocalDate.parse("2026-12-26"),
+                LocalDate.parse("2026-12-27")
+              )
+            )
+            _ = assertEquals(
+              acrossMidnight.departures.headOption.map(value =>
+                value.serviceDate -> value.departureSeconds.render
+              ),
+              Some(LocalDate.parse("2026-12-26") -> "24:00:00")
+            )
+            _ = assert(acrossMidnight.hasMore)
+            correctlyOrderedCandidates <- db.schedules.publicDepartures(
+              Vector(
+                toolycity.persistence.DepartureServiceWindow(
+                  datasetId,
+                  secondStopId,
+                  LocalDate.parse("2026-12-26"),
+                  90000L,
+                  90000L
+                ),
+                toolycity.persistence.DepartureServiceWindow(
+                  datasetId,
+                  secondStopId,
+                  LocalDate.parse("2026-12-27"),
+                  300L,
+                  300L
+                )
+              ),
+              1
+            )
+            _ = assert(correctlyOrderedCandidates.hasMore)
+            _ = assert(
+              correctlyOrderedCandidates.departures.exists(value =>
+                value.tripId.value == "trip-late-prev" &&
+                  value.departureSeconds.render == "25:00:00"
+              )
+            )
+            _ = assert(
+              correctlyOrderedCandidates.departures.exists(value =>
+                value.tripId.value == "trip-early-current" &&
+                  value.departureSeconds.render == "0:05:00"
+              ),
+              correctlyOrderedCandidates.departures
+                .map(value =>
+                  s"${value.serviceDate}:${value.tripId.value}:${value.departureSeconds.render}"
+                )
+                .mkString(",")
+            )
+            _ = assertEquals(
+              correctlyOrderedCandidates.departures
+                .filter(value =>
+                  value.tripId.value == "trip-late-prev" ||
+                    value.tripId.value == "trip-early-current"
+                )
+                .sortBy { value =>
+                  val serviceDay = right(
+                    ServiceDay.from(
+                      right(ServiceDate.from(value.serviceDate)),
+                      warsaw
+                    )
+                  )
+                  right(serviceDay.instantFor(value.departureSeconds))
+                }
+                .headOption
+                .map(_.tripId.value),
+              Some("trip-early-current")
+            )
             storedVersion <- db.schedules.findVersion(v1)
             _ = assertEquals(storedVersion.flatMap(_.timeZone), Some(warsaw))
             _ = assertEquals(
@@ -653,7 +1053,7 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
                 (4326, 2, 2, 21.0122, 52.2297, 21.0222, 52.2307)
               )
               assert(
-                !hasLineGeometry(
+                hasLineGeometry(
                   connection,
                   providerId.value,
                   datasetId.value,
@@ -751,6 +1151,7 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
                 .instantFor(resolvedStopTime)
                 .fold(error => fail(error.message), identity)
             )
+            _ <- verifyStaticHttpRoutes(db)
           yield ()
         }
         _ <- Database.resource(database).use { db =>
@@ -779,6 +1180,496 @@ class SchedulePersistenceSuite extends CatsEffectSuite:
     }
   }
 
+  private def verifyStaticHttpRoutes(database: Database): IO[Unit] =
+    val providerId = right(ProviderId.from("schedule-http"))
+    val datasetId = right(DatasetId.from(providerId, "public-fixture"))
+    val feedId = right(FeedId.from(providerId, "static-feed"))
+    val namespace = SourceNamespace.forDataset(datasetId)
+    val regionId = right(RegionId.from("schedule-http-region"))
+    val networkId = right(NetworkId.from("schedule-http-network"))
+    val cityId = right(CityId.from("schedule-http-city"))
+    val network = right(Network.from(networkId, Some("HTTP fixture network")))
+    val city = right(City.from(cityId, regionId, Some("HTTP fixture city")))
+    val region = right(Region.from(regionId, Some("HTTP fixture region")))
+    val timeZone = ZoneId.of("Europe/Warsaw")
+    val providerCoverage = right(
+      ProviderCoverage.from(
+        DeclaredCoverage.ProviderWide,
+        DeclaredCoverage.ProviderWide
+      )
+    )
+    val dataset = right(
+      DatasetDescriptor.from(
+        datasetId,
+        Some("HTTP fixture schedule"),
+        SourceFormat.GtfsSchedule,
+        Some(timeZone),
+        Set.empty
+      )
+    )
+    val staticCapability = right(
+      CapabilityDeclaration.from(
+        TransitCapability.StaticSchedule,
+        CapabilitySupport.Supported,
+        DeclaredCoverage.ProviderWide,
+        DeclaredCoverage.ProviderWide
+      )
+    )
+    val geometryCapability = right(
+      CapabilityDeclaration.from(
+        TransitCapability.RouteGeometry,
+        CapabilitySupport.Supported,
+        DeclaredCoverage.ProviderWide,
+        DeclaredCoverage.ProviderWide
+      )
+    )
+    val identityScope = right(
+      FeedIdentityScope.from(namespace, Set(datasetId))
+    )
+    val feed = right(
+      FeedDescriptor.from(
+        feedId,
+        FeedKind.StaticSchedule,
+        SourceFormat.GtfsSchedule,
+        Vector(identityScope),
+        Vector(staticCapability, geometryCapability),
+        FeedUpdateSemantics.NotApplicable
+      )
+    )
+    val metadata = right(
+      ProviderMetadata.from(
+        providerId,
+        Some("HTTP fixture provider"),
+        providerCoverage,
+        Vector(dataset),
+        Vector(feed),
+        ProviderCertification.Verified,
+        ProviderOperationalState.Healthy
+      )
+    )
+    val request = right(
+      ScheduleRequest.from(metadata, feedId, datasetId, namespace)
+    )
+    val versionId = right(ScheduleVersionId.from(datasetId, "http-v1"))
+    val period = right(
+      EffectivePeriod.from(
+        LocalDate.parse("2020-01-01"),
+        LocalDate.parse("2099-12-31")
+      )
+    )
+    val publishedAt = Instant.parse("2026-12-01T10:00:00Z")
+    val version = right(
+      ScheduleVersion.from(
+        versionId,
+        Some("http-fixture-v1"),
+        Some(publishedAt),
+        Some(publishedAt),
+        Some(period),
+        Some(timeZone)
+      )
+    )
+    val stopIds = Vector(
+      right(StopId.from(namespace, "stop-a")),
+      right(StopId.from(namespace, "stop-b"))
+    )
+    val routeIds = Vector(
+      right(RouteId.from(namespace, "route-a")),
+      right(RouteId.from(namespace, "route-b"))
+    )
+    val routes = routeIds.map(id =>
+      ScheduleRecord.RouteValue(
+        right(
+          Route.from(
+            id,
+            Some(id.value),
+            Some(id.value),
+            TransportMode.Bus,
+            None,
+            None
+          )
+        )
+      )
+    )
+    val shapeId = right(ShapeId.from(namespace, "shape-a"))
+    val directionId = right(DirectionId.from(namespace, "northbound"))
+    val serviceId = right(ServiceId.from(namespace, "service-a"))
+    val tripId = right(TripId.from(namespace, "trip-a"))
+    val servicePeriod = right(
+      WeeklyService.from(
+        right(ServiceDate.from(LocalDate.parse("2020-01-01"))),
+        right(ServiceDate.from(LocalDate.parse("2099-12-31"))),
+        Set(
+          DayOfWeek.MONDAY,
+          DayOfWeek.TUESDAY,
+          DayOfWeek.WEDNESDAY,
+          DayOfWeek.THURSDAY,
+          DayOfWeek.FRIDAY,
+          DayOfWeek.SATURDAY,
+          DayOfWeek.SUNDAY
+        )
+      )
+    )
+    val serviceCalendar = right(
+      ServiceCalendar.from(
+        versionId,
+        serviceId,
+        Some(servicePeriod),
+        Vector.empty
+      )
+    )
+    val shapePoints = Vector(
+      (1L, 52.2297, 21.0122),
+      (2L, 52.2300, 21.0130)
+    ).map { (sequence, latitude, longitude) =>
+      right(
+        ShapePoint.from(
+          right(ShapeSequence.from(sequence)),
+          right(
+            GeoPosition.from(latitude, longitude).toEither.left.map(_.head)
+          ),
+          None
+        )
+      )
+    }
+    val routeShape = right(RouteShape.from(shapeId, versionId, shapePoints))
+    val firstStopTime = right(
+      ServiceTime.parse("09:00:00")
+    )
+    val secondStopTime = right(ServiceTime.parse("09:05:00"))
+    val tripStopTimes = Vector(
+      (stopIds(0), 1L, firstStopTime),
+      (stopIds(1), 2L, secondStopTime)
+    ).map { (stopId, sequence, time) =>
+      right(
+        StopTime.from(
+          right(StopSequence.from(sequence)),
+          stopId,
+          Some(time),
+          Some(time),
+          Some(TimepointPrecision.Exact)
+        )
+      )
+    }
+    val trip = right(
+      Trip.from(
+        tripId,
+        versionId,
+        routeIds.head,
+        serviceId,
+        Some(directionId),
+        Some("Northbound"),
+        Some(shapeId),
+        tripStopTimes,
+        Vector.empty,
+        Some(timeZone)
+      )
+    )
+    val geometryRecords = Vector(
+      ScheduleRecord.CalendarValue(serviceCalendar),
+      ScheduleRecord.ShapeValue(routeShape),
+      ScheduleRecord.TripValue(trip)
+    )
+    val firstPosition = right(
+      GeoPosition.from(52.2297, 21.0122).toEither.left.map(_.head)
+    )
+    val secondPosition = right(
+      GeoPosition.from(52.2300, 21.0130).toEither.left.map(_.head)
+    )
+    val stops =
+      Vector(firstPosition, secondPosition).zip(stopIds).map { (position, id) =>
+        ScheduleRecord.StopValue(
+          right(
+            Stop.from(
+              id,
+              Some(id.value),
+              Some(position),
+              None,
+              Some(AccessibilityStatus.Unknown)
+            )
+          )
+        )
+      }
+    val scopes = Vector(
+      TransitCapability.StaticSchedule,
+      TransitCapability.RouteGeometry
+    ).map(capability =>
+      PublicReadScope
+        .from(
+          providerId,
+          datasetId,
+          feedId,
+          namespace,
+          capability,
+          regionId,
+          networkId
+        )
+        .fold(message => fail(message), identity)
+    )
+    val policy = PublicReadPolicy
+      .from(scopes)
+      .fold(message => fail(message), identity)
+    val entry = ProviderCatalogEntry(
+      metadata,
+      registered = true,
+      Vector(network),
+      Map(networkId -> Vector(city)),
+      Some("Synthetic HTTP schedule")
+    )
+    val productRegion = ProductRegion(
+      regionId,
+      "HTTP fixture region",
+      "city",
+      "implemented",
+      Vector(
+        ProductNetwork(
+          networkId,
+          "HTTP fixture network",
+          "catalogued",
+          Vector(ProductCity(cityId, "HTTP fixture city"))
+        )
+      )
+    )
+    val currentServiceDate = LocalDate.now(timeZone)
+
+    for
+      _ <- database.transaction { connection =>
+        database.catalog.putRegion(connection, region)
+        database.catalog.putCity(connection, city)
+        database.catalog.putNetwork(connection, network)
+        database.catalog.linkNetworkCity(
+          connection,
+          right(NetworkCity.from(networkId, cityId))
+        )
+        database.catalog.registerProviderMetadata(connection, metadata)
+        database.catalog.linkProviderNetwork(
+          connection,
+          right(ProviderNetwork.from(providerId, networkId))
+        )
+      }
+      _ <- IntegrationServices.importSchedule(
+        database,
+        request,
+        version,
+        routes ++ stops ++ geometryRecords
+      )
+      _ <- database.scheduleImports.activate(versionId, currentServiceDate)
+      runtimeEvidence <- IO.realTimeInstant.map { now =>
+        Vector(
+          ProviderRuntimeEvidence(
+            providerId,
+            feedId,
+            ProviderRuntimeState.Healthy,
+            available = true,
+            Some(now),
+            Some(now),
+            Some(now),
+            1.hour
+          )
+        )
+      }
+      _ <- PublicCatalogService
+        .resource(
+          database,
+          Vector(entry),
+          policy,
+          IO.pure(runtimeEvidence),
+          productRegions = Vector(productRegion)
+        )
+        .use { catalog =>
+          ApiFoundation
+            .withCatalog(
+              database,
+              catalog,
+              ApiGatewayConfig.defaults,
+              None,
+              () => "schedule-api-test"
+            )
+            .use { publicRoutes =>
+              val http = publicRoutes.orNotFound
+              val stopsUri = Uri
+                .unsafeFromString(s"/api/v1/regions/${regionId.value}/stops")
+                .withQueryParam("bbox", "21.0110,52.2290,21.0140,52.2310")
+                .withQueryParam("limit", "1")
+              val routesUri = Uri
+                .unsafeFromString(s"/api/v1/regions/${regionId.value}/routes")
+                .withQueryParam("limit", "1")
+
+              for
+                scopesResult <- catalog.capabilityScopes(
+                  regionId,
+                  TransitCapability.StaticSchedule
+                )
+                scopes = scopesResult.toOption.flatten.getOrElse(
+                  fail(s"static schedule scope unavailable: $scopesResult")
+                )
+                _ = assertEquals(scopes.expectedScopes.size, 1)
+                _ = assertEquals(scopes.scopes.size, 1)
+                _ = assert(scopes.scopes.head.exclusiveDatasetCapabilityScope)
+                geometryScopesResult <- catalog.capabilityScopes(
+                  regionId,
+                  TransitCapability.RouteGeometry
+                )
+                geometryScopes = geometryScopesResult.toOption.flatten
+                  .getOrElse(
+                    fail(
+                      s"route geometry scope unavailable: $geometryScopesResult"
+                    )
+                  )
+                _ = assertEquals(geometryScopes.expectedScopes.size, 1)
+                _ = assertEquals(geometryScopes.scopes.size, 1)
+                _ = assert(
+                  geometryScopes.scopes.head.exclusiveDatasetCapabilityScope
+                )
+                repositoryGeometry <- database.schedules.publicRouteGeometry(
+                  datasetId,
+                  currentServiceDate,
+                  routeIds.head,
+                  None,
+                  None
+                )
+                _ = assert(repositoryGeometry.routeExists)
+                _ = assertEquals(repositoryGeometry.variants.size, 1)
+                stopsResponse <- http.run(Request[IO](Method.GET, stopsUri))
+                _ = assertEquals(stopsResponse.status, Status.Ok)
+                firstStopPage <- stopsResponse.as[ApiEnvelope[ApiStopPage]]
+                _ = assertEquals(firstStopPage.data.stops.size, 1)
+                stopCursor <- IO.fromOption(firstStopPage.data.nextCursor)(
+                  new AssertionError(
+                    "the bounded stop page has no continuation"
+                  )
+                )
+                nextStopResponse <- http.run(
+                  Request[IO](
+                    Method.GET,
+                    stopsUri.withQueryParam("cursor", stopCursor)
+                  )
+                )
+                _ = assertEquals(nextStopResponse.status, Status.Ok)
+                nextStopPage <- nextStopResponse.as[ApiEnvelope[ApiStopPage]]
+                _ = assertEquals(nextStopPage.data.stops.size, 1)
+                _ = assertNotEquals(
+                  firstStopPage.data.stops.head.id,
+                  nextStopPage.data.stops.head.id
+                )
+                routesResponse <- http.run(Request[IO](Method.GET, routesUri))
+                _ = assertEquals(routesResponse.status, Status.Ok)
+                firstRoutePage <- routesResponse.as[ApiEnvelope[ApiRoutePage]]
+                _ = assertEquals(firstRoutePage.data.routes.size, 1)
+                routeCursor <- IO.fromOption(firstRoutePage.data.nextCursor)(
+                  new AssertionError(
+                    "the bounded route page has no continuation"
+                  )
+                )
+                nextRouteResponse <- http.run(
+                  Request[IO](
+                    Method.GET,
+                    routesUri.withQueryParam("cursor", routeCursor)
+                  )
+                )
+                _ = assertEquals(nextRouteResponse.status, Status.Ok)
+                nextRoutePage <- nextRouteResponse.as[ApiEnvelope[ApiRoutePage]]
+                _ = assertEquals(nextRoutePage.data.routes.size, 1)
+                _ = assertNotEquals(
+                  firstRoutePage.data.routes.head.id,
+                  nextRoutePage.data.routes.head.id
+                )
+                geometryResponse <- http.run(
+                  Request[IO](
+                    Method.GET,
+                    Uri.unsafeFromString(
+                      s"/api/v1/regions/${regionId.value}/routes/${firstRoutePage.data.routes.head.id}/geometry"
+                    )
+                  )
+                )
+                geometryProblem <-
+                  if geometryResponse.status == Status.Ok then IO.pure(None)
+                  else geometryResponse.as[ApiProblem].map(Some(_))
+                _ = assertEquals(
+                  geometryResponse.status,
+                  Status.Ok,
+                  geometryProblem.toString
+                )
+                geometryPage <- geometryResponse
+                  .as[ApiEnvelope[ApiRouteGeometry]]
+                geometryVariant <- IO.fromOption(
+                  geometryPage.data.variants.find(_.shapeId.nonEmpty)
+                )(
+                  new AssertionError("the active route has no public shape ID")
+                )
+                _ = assert(geometryVariant.directionId.nonEmpty)
+                selectedGeometryResponse <- http.run(
+                  Request[
+                    IO
+                  ](
+                    Method.GET,
+                    Uri
+                      .unsafeFromString(
+                        s"/api/v1/regions/${regionId.value}/routes/${geometryPage.data.routeId}/geometry"
+                      )
+                      .withQueryParam(
+                        "direction",
+                        geometryVariant.directionId.get
+                      )
+                      .withQueryParam("shape", geometryVariant.shapeId.get)
+                  )
+                )
+                _ = assertEquals(selectedGeometryResponse.status, Status.Ok)
+                selectedGeometry <- selectedGeometryResponse
+                  .as[ApiEnvelope[ApiRouteGeometry]]
+                _ = assertEquals(
+                  selectedGeometry.data.variants,
+                  Vector(geometryVariant)
+                )
+                foreignDataset = right(
+                  DatasetId.from(providerId, "foreign-schedule")
+                )
+                foreignShape = toolycity.api.mobility.PublicScopedId
+                  .encode(
+                    providerId,
+                    foreignDataset,
+                    "shape-a"
+                  )
+                  .fold(message => fail(message), identity)
+                foreignGeometryResponse <- http.run(
+                  Request[IO](
+                    Method.GET,
+                    Uri
+                      .unsafeFromString(
+                        s"/api/v1/regions/${regionId.value}/routes/${geometryPage.data.routeId}/geometry"
+                      )
+                      .withQueryParam("shape", foreignShape)
+                  )
+                )
+                foreignGeometryProblem <- foreignGeometryResponse.as[ApiProblem]
+                _ = assertEquals(
+                  foreignGeometryResponse.status,
+                  Status.BadRequest
+                )
+                _ = assertEquals(
+                  foreignGeometryProblem.code,
+                  "invalid_parameter"
+                )
+                stopId = firstStopPage.data.stops.head.id
+                departuresResponse <- http.run(
+                  Request[IO](
+                    Method.GET,
+                    Uri
+                      .unsafeFromString(
+                        s"/api/v1/regions/${regionId.value}/stops/$stopId/departures"
+                      )
+                      .withQueryParam("from", "2026-12-30T09:00:00Z")
+                  )
+                )
+                departuresProblem <- departuresResponse.as[ApiProblem]
+                _ = assertEquals(
+                  departuresResponse.status,
+                  Status.UnprocessableEntity
+                )
+                _ = assertEquals(departuresProblem.code, "unsupported_request")
+              yield ()
+            }
+        }
+    yield ()
   private def assertForeignKeyNegatives(
       database: DatabaseConfig,
       provider: String,

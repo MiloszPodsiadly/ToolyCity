@@ -51,6 +51,21 @@ final case class RealtimeTypedCurrentState(
     expiresAt: Instant
 )
 
+final case class RealtimeTypedFeedState(
+    lastSnapshotReceivedAt: Instant,
+    lastSnapshotPublishedAt: Option[Instant],
+    lastGenerationId: String,
+    updateMode: String,
+    completeness: String,
+    retainedRows: Int,
+    scopeAmbiguous: Boolean = false
+)
+
+final case class RealtimeTypedCurrentSnapshotPage(
+    feedState: Option[RealtimeTypedFeedState],
+    values: Vector[RealtimeTypedCurrentState]
+)
+
 final case class RealtimeSnapshotWriteResult(
     storedEntities: Int,
     changedEntities: Int,
@@ -185,6 +200,13 @@ object RealtimeReceiptLimits:
       case RealtimeReceiptCapacityLane.ServiceAlert => ServiceAlertRowsPerShard
       case RealtimeReceiptCapacityLane.TerminalRejection =>
         TerminalRejectionRowsPerShard
+
+  def laneCode(lane: RealtimeReceiptCapacityLane): String =
+    lane match
+      case RealtimeReceiptCapacityLane.Vehicle           => "vehicle_positions"
+      case RealtimeReceiptCapacityLane.TripUpdate        => "trip_updates"
+      case RealtimeReceiptCapacityLane.ServiceAlert      => "service_alerts"
+      case RealtimeReceiptCapacityLane.TerminalRejection => "terminal_rejection"
 
   def laneColumn(lane: RealtimeReceiptCapacityLane): String =
     lane match

@@ -546,7 +546,11 @@ final class StorageAdmissionController private (
       }
     }
 
-  private def releaseSharedLease(reservationId: UUID): IO[Unit] =
+  private def releaseSharedLease(
+      reservationId: UUID,
+      unusedRows: Long,
+      unusedBytes: Long
+  ): IO[Unit] =
     withTimedMutex(sharedPoolMutex, "storage_shared_pool_mutex_wait") {
       sharedPools.get.flatMap { pools =>
         pools.indexWhere(_.reservation.reservationId == reservationId) match
@@ -560,11 +564,31 @@ final class StorageAdmissionController private (
                 )
               )
             else
-              val updated = pool.copy(activeLeases = pool.activeLeases - 1)
-              sharedPools.update(_.updated(index, updated)) *>
-                (if updated.activeLeases == 0 then
-                   pool.changed.complete(()).void
-                 else IO.unit)
+              val remainingRows =
+                if pool.valid then Math.addExact(pool.remainingRows, unusedRows)
+                else pool.remainingRows
+              val remainingBytes =
+                if pool.valid then
+                  Math.addExact(pool.remainingBytes, unusedBytes)
+                else pool.remainingBytes
+              if remainingRows > sharedPoolRows ||
+                remainingBytes > sharedPoolBytes
+              then
+                IO.raiseError(
+                  new IllegalStateException(
+                    "shared storage lease refund exceeded its pool"
+                  )
+                )
+              else
+                val updated = pool.copy(
+                  remainingRows = remainingRows,
+                  remainingBytes = remainingBytes,
+                  activeLeases = pool.activeLeases - 1
+                )
+                sharedPools.update(_.updated(index, updated)) *>
+                  (if updated.activeLeases == 0 then
+                     pool.changed.complete(()).void
+                   else IO.unit)
       }
     }
 
@@ -629,7 +653,9 @@ final class StorageAdmissionController private (
       leasedRows: Long,
       leasedBytes: Long
   ) extends RealtimeStorageReservation:
-    private val released = new AtomicBoolean(false)
+    private var released = false
+    private var completionRecorded = false
+    private var committedUsage: Option[(Long, Long)] = None
 
     val reservationId: UUID = underlying.reservationId
     val ownerId: String = underlying.ownerId
@@ -640,12 +666,34 @@ final class StorageAdmissionController private (
     def commit(rows: Long, bytes: Long): IO[Unit] =
       if rows < 0L || bytes < 0L || rows > leasedRows || bytes > leasedBytes
       then IO.raiseError(rejected("storage reservation completion is invalid"))
-      else IO.unit
+      else
+        IO.delay {
+          synchronized {
+            if released then
+              throw rejected("storage reservation has already been released")
+            if completionRecorded then
+              throw rejected(
+                "storage reservation completion was already recorded"
+              )
+            completionRecorded = true
+            if rows > 0L || bytes > 0L then committedUsage = Some(rows -> bytes)
+          }
+        }
 
     def release: IO[Unit] = IO.defer {
-      if released.compareAndSet(false, true) then
-        releaseSharedLease(reservationId)
-      else IO.unit
+      val refund = synchronized {
+        if released then None
+        else
+          released = true
+          Some(
+            committedUsage.fold((0L, 0L)) { (rows, bytes) =>
+              (leasedRows - rows, leasedBytes - bytes)
+            }
+          )
+      }
+      refund.traverse_ { (rows, bytes) =>
+        releaseSharedLease(reservationId, rows, bytes)
+      }
     }
 
   def admitKafkaRetention(maximumRetainedBytes: Long): IO[Unit] =
@@ -658,7 +706,6 @@ final class StorageAdmissionController private (
             .transaction { connection =>
               lockState(connection)
               expireReservations(connection)
-              cleanupTerminalReservations(connection)
               refreshMeasurement(connection, measurement)
               val currentBudget = loadBudget(connection)
               val consumed = stateConsumedBytes(connection)
@@ -698,6 +745,12 @@ final class StorageAdmissionController private (
         lockState(connection)
         refreshMeasurement(connection, measurement)
       }
+    }
+
+  private[toolycity] def cleanupTerminalReservations: IO[Unit] =
+    transactions.transaction { connection =>
+      lockState(connection)
+      cleanupTerminalReservations(connection)
     }
 
   private def coalesceKafkaAdmission(

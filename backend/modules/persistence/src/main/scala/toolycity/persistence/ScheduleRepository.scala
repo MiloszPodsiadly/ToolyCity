@@ -3,7 +3,7 @@ package toolycity.persistence
 import cats.effect.IO
 import java.sql.{Connection, PreparedStatement, ResultSet, Types}
 import java.time.{DayOfWeek, Instant, LocalDate, ZoneId, ZoneOffset}
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.*
 import scala.util.Using
 import toolycity.domain.*
 
@@ -12,10 +12,97 @@ final case class SpatialStopPage(
     nextAfter: Option[StopId]
 )
 
+final case class StopPageKey(
+    providerId: ProviderId,
+    datasetId: DatasetId,
+    stopId: StopId
+)
+
+final case class VersionedScheduleStop(
+    versionId: ScheduleVersionId,
+    stop: Stop
+)
+
+final case class MultiVersionSpatialStopPage(
+    activeVersions: Vector[ScheduleVersionId],
+    stops: Vector[VersionedScheduleStop],
+    hasMore: Boolean
+)
+
+final case class RoutePageKey(
+    providerId: ProviderId,
+    datasetId: DatasetId,
+    routeId: RouteId
+)
+
+final case class VersionedScheduleRoute(
+    versionId: ScheduleVersionId,
+    route: Route,
+    agencyName: Option[String],
+    publishedAt: Option[Instant]
+)
+
+final case class MultiVersionRoutePage(
+    activeVersions: Vector[ScheduleVersionId],
+    routes: Vector[VersionedScheduleRoute],
+    hasMore: Boolean
+)
+
+final case class PublicRouteShapeVariant(
+    directionId: Option[String],
+    shapeId: Option[String],
+    points: Vector[GeoPosition],
+    tooManyPoints: Boolean
+)
+
+final case class PublicRouteGeometry(
+    versionId: Option[ScheduleVersionId],
+    routeExists: Boolean,
+    variants: Vector[PublicRouteShapeVariant],
+    hasMoreVariants: Boolean,
+    publishedAt: Option[Instant] = None
+)
+
+final case class DepartureServiceWindow(
+    datasetId: DatasetId,
+    stopId: StopId,
+    serviceDate: LocalDate,
+    fromServiceSeconds: Long,
+    throughServiceSeconds: Long
+)
+
+final case class PublicScheduleDeparture(
+    versionId: ScheduleVersionId,
+    serviceDate: LocalDate,
+    tripId: TripId,
+    routeId: RouteId,
+    directionId: Option[String],
+    headsign: Option[String],
+    stopSequence: Long,
+    frequencyWindowSequence: Option[Long],
+    departureSeconds: ServiceTime,
+    frequencyEndSeconds: Option[ServiceTime],
+    frequencyHeadwaySeconds: Option[Long],
+    frequencySemantics: Option[String],
+    pickupRule: String,
+    routeName: Option[String],
+    routeShortName: Option[String],
+    routeMode: TransportMode,
+    publishedAt: Option[Instant]
+)
+
+final case class MultiVersionDeparturePage(
+    activeVersions: Vector[(LocalDate, ScheduleVersionId)],
+    departures: Vector[PublicScheduleDeparture],
+    hasMore: Boolean
+)
+
 final class ScheduleRepository private (
     transactions: JdbcTransactionRunner,
     catalog: CatalogRepository
 ):
+  private val PublicReadDeadline = 2.seconds
+
   private[persistence] def putVersion(version: ScheduleVersion): IO[Unit] =
     transactions.transaction(connection => putVersion(connection, version))
 
@@ -540,6 +627,708 @@ final class ScheduleRepository private (
         statement.setDouble(index, center.longitude.value)
         statement.setDouble(index + 1, center.latitude.value)
         statement.setDouble(index + 2, radius.metres)
+      }
+
+  /** Resolves all date-effective active versions and reads a deterministic
+    * multi-dataset stop page under one repeatable-read snapshot. The result
+    * carries every active version, including datasets with no matching stops,
+    * so callers can bind and validate an opaque continuation cursor.
+    */
+  def publicStopsInViewport(
+      datasetIds: Vector[DatasetId],
+      serviceDate: LocalDate,
+      viewport: BoundingBox,
+      after: Option[StopPageKey],
+      limit: Int
+  ): IO[MultiVersionSpatialStopPage] =
+    publicSpatialStops(
+      datasetIds,
+      serviceDate,
+      after,
+      limit,
+      viewport,
+      None
+    )
+
+  /** Nearby results are radius matches ordered by the stable scoped stop key,
+    * not nearest-first. This preserves deterministic keyset pagination without
+    * sorting an unbounded radius result in memory.
+    */
+  def publicNearbyStops(
+      datasetIds: Vector[DatasetId],
+      serviceDate: LocalDate,
+      center: GeoPosition,
+      radius: NearbyRadius,
+      after: Option[StopPageKey],
+      limit: Int
+  ): IO[MultiVersionSpatialStopPage] =
+    publicSpatialStops(
+      datasetIds,
+      serviceDate,
+      after,
+      limit,
+      null,
+      Some(center -> radius)
+    )
+
+  private def publicSpatialStops(
+      datasetIds: Vector[DatasetId],
+      serviceDate: LocalDate,
+      after: Option[StopPageKey],
+      limit: Int,
+      viewport: BoundingBox,
+      nearby: Option[(GeoPosition, NearbyRadius)]
+  ): IO[MultiVersionSpatialStopPage] =
+    val invalidAfter = after.exists(key =>
+      key == null || key.providerId.asInstanceOf[AnyRef] == null ||
+        key.datasetId.asInstanceOf[AnyRef] == null ||
+        key.stopId.asInstanceOf[AnyRef] == null ||
+        key.providerId != key.datasetId.providerId ||
+        key.stopId.namespace != SourceNamespace.forDataset(key.datasetId)
+    )
+    if datasetIds == null || datasetIds.isEmpty || datasetIds.size > 16 ||
+      datasetIds.exists(
+        _ == null
+      ) || datasetIds.distinct.size != datasetIds.size ||
+      serviceDate == null || after == null || invalidAfter ||
+      limit <= 0 || limit > ScheduleRepository.MaxSpatialResults ||
+      (nearby.isEmpty && viewport == null) || nearby.exists {
+        (center, radius) =>
+          center == null || radius == null
+      }
+    then IO.raiseError(ScheduleDataInvalid())
+    else if after.exists(key => !datasetIds.contains(key.datasetId))
+    then IO.raiseError(ScheduleDataInvalid())
+    else
+      transactions.readTransaction(
+        PublicReadDeadline,
+        Connection.TRANSACTION_REPEATABLE_READ
+      ) { connection =>
+        val activeVersions = query(
+          connection,
+          activeVersionsSql(datasetIds)
+        ) { statement =>
+          bindDatasets(statement, datasetIds)
+          val dateIndex = datasetIds.size * 2 + 1
+          statement.setObject(dateIndex, serviceDate)
+          statement.setObject(dateIndex + 1, serviceDate)
+          statement.setObject(dateIndex + 2, serviceDate)
+        } { result =>
+          val provider = valid(ProviderId.from(result.getString(1)))
+          val dataset = valid(DatasetId.from(provider, result.getString(2)))
+          valid(ScheduleVersionId.from(dataset, result.getString(3)))
+        }
+        if activeVersions.isEmpty then
+          MultiVersionSpatialStopPage(Vector.empty, Vector.empty, false)
+        else
+          val scopePredicate = activeVersions
+            .map(_ =>
+              "(version.provider_id = ? AND version.dataset_id = ? AND version.version_id = ?)"
+            )
+            .mkString("(", " OR ", ")")
+          val keyPredicate =
+            "(?::text IS NULL OR (version.provider_id COLLATE \"C\", version.dataset_id COLLATE \"C\", stop.stop_id COLLATE \"C\") > (?::text COLLATE \"C\", ?::text COLLATE \"C\", ?::text COLLATE \"C\"))"
+          val spatialPredicate = nearby match
+            case None =>
+              "stop.position && ST_MakeEnvelope(?, ?, ?, ?, 4326) AND ST_Intersects(stop.position, ST_MakeEnvelope(?, ?, ?, ?, 4326))"
+            case Some(_) =>
+              "stop.position IS NOT NULL AND ST_DWithin(stop.position::geography, ST_SetSRID(ST_MakePoint(?, ?), 4326)::geography, ?)"
+          val queryText =
+            s"""SELECT stop.stop_id, stop.name, stop.latitude, stop.longitude,
+               |  stop.parent_area_id, stop.wheelchair_boarding,
+               |  stop.wheelchair_boarding_code,
+               |  version.provider_id, version.dataset_id, version.version_id
+               |FROM toolycity.schedule_version_readable AS version
+               |JOIN toolycity.schedule_stop_readable AS stop
+               |  USING (provider_id, dataset_id, version_id)
+               |WHERE $scopePredicate AND $keyPredicate AND $spatialPredicate
+               |ORDER BY version.provider_id COLLATE "C", version.dataset_id COLLATE "C",
+               |  stop.stop_id COLLATE "C"
+               |LIMIT ?""".stripMargin
+          val rows = query(connection, queryText) { statement =>
+            var index = 1
+            activeVersions.foreach { version =>
+              statement.setString(index, version.datasetId.providerId.value)
+              statement.setString(index + 1, version.datasetId.value)
+              statement.setString(index + 2, version.value)
+              index += 3
+            }
+            statement.setString(index, after.map(_.providerId.value).orNull)
+            statement.setString(index + 1, after.map(_.providerId.value).orNull)
+            statement.setString(index + 2, after.map(_.datasetId.value).orNull)
+            statement.setString(index + 3, after.map(_.stopId.value).orNull)
+            index += 4
+            nearby match
+              case None =>
+                val viewportValue = viewport
+                (0 until 2).foreach { offset =>
+                  statement.setDouble(
+                    index + offset * 4,
+                    viewportValue.west.value
+                  )
+                  statement.setDouble(
+                    index + offset * 4 + 1,
+                    viewportValue.south.value
+                  )
+                  statement.setDouble(
+                    index + offset * 4 + 2,
+                    viewportValue.east.value
+                  )
+                  statement.setDouble(
+                    index + offset * 4 + 3,
+                    viewportValue.north.value
+                  )
+                }
+                index += 8
+              case Some((center, radius)) =>
+                statement.setDouble(index, center.longitude.value)
+                statement.setDouble(index + 1, center.latitude.value)
+                statement.setDouble(index + 2, radius.metres)
+                index += 3
+            statement.setInt(index, limit + 1)
+          } { result =>
+            val provider = valid(ProviderId.from(result.getString(8)))
+            val dataset = valid(DatasetId.from(provider, result.getString(9)))
+            val versionId =
+              valid(ScheduleVersionId.from(dataset, result.getString(10)))
+            VersionedScheduleStop(versionId, decodeStop(versionId, result))
+          }
+          MultiVersionSpatialStopPage(
+            activeVersions,
+            rows.take(limit),
+            rows.size > limit
+          )
+      }
+
+  private def activeVersionsSql(datasetIds: Vector[DatasetId]): String =
+    val datasetPredicate = datasetIds
+      .map(_ => "(version.provider_id = ? AND version.dataset_id = ?)")
+      .mkString("(", " OR ", ")")
+    s"""SELECT DISTINCT ON (
+       |  version.provider_id COLLATE "C", version.dataset_id COLLATE "C"
+       |)
+       |  version.provider_id, version.dataset_id, version.version_id
+       |FROM toolycity.schedule_version_readable AS version
+       |WHERE $datasetPredicate
+       |  AND version.visibility_state IN ('active', 'superseded')
+       |  AND version.activated_for_service_date <= ?
+       |  AND version.effective_start <= ? AND version.effective_end >= ?
+       |ORDER BY version.provider_id COLLATE "C", version.dataset_id COLLATE "C",
+       |  version.activation_revision DESC, version.version_id COLLATE "C" DESC""".stripMargin
+
+  private def bindDatasets(
+      statement: PreparedStatement,
+      datasetIds: Vector[DatasetId]
+  ): Unit =
+    datasetIds.zipWithIndex.foreach { (datasetId, offset) =>
+      statement.setString(offset * 2 + 1, datasetId.providerId.value)
+      statement.setString(offset * 2 + 2, datasetId.value)
+    }
+
+  def publicRoutes(
+      datasetIds: Vector[DatasetId],
+      serviceDate: LocalDate,
+      after: Option[RoutePageKey],
+      limit: Int
+  ): IO[MultiVersionRoutePage] =
+    val invalidAfter = after.exists(key =>
+      key == null || key.providerId.asInstanceOf[AnyRef] == null ||
+        key.datasetId.asInstanceOf[AnyRef] == null ||
+        key.routeId.asInstanceOf[AnyRef] == null ||
+        key.providerId != key.datasetId.providerId ||
+        key.routeId.namespace != SourceNamespace.forDataset(key.datasetId)
+    )
+    if datasetIds == null || datasetIds.isEmpty || datasetIds.size > 16 ||
+      datasetIds.exists(
+        _ == null
+      ) || datasetIds.distinct.size != datasetIds.size ||
+      serviceDate == null || after == null || invalidAfter || limit <= 0 ||
+      limit > ScheduleRepository.MaxSpatialResults ||
+      after.exists(key => !datasetIds.contains(key.datasetId))
+    then IO.raiseError(ScheduleDataInvalid())
+    else
+      transactions.readTransaction(
+        PublicReadDeadline,
+        Connection.TRANSACTION_REPEATABLE_READ
+      ) { connection =>
+        val activeVersions = query(
+          connection,
+          activeVersionsSql(datasetIds)
+        ) { statement =>
+          bindDatasets(statement, datasetIds)
+          val dateIndex = datasetIds.size * 2 + 1
+          statement.setObject(dateIndex, serviceDate)
+          statement.setObject(dateIndex + 1, serviceDate)
+          statement.setObject(dateIndex + 2, serviceDate)
+        } { result =>
+          val provider = valid(ProviderId.from(result.getString(1)))
+          val dataset = valid(DatasetId.from(provider, result.getString(2)))
+          valid(ScheduleVersionId.from(dataset, result.getString(3)))
+        }
+        if activeVersions.isEmpty then
+          MultiVersionRoutePage(Vector.empty, Vector.empty, false)
+        else
+          val versionPredicate = activeVersions
+            .map(_ =>
+              "(version.provider_id = ? AND version.dataset_id = ? AND version.version_id = ?)"
+            )
+            .mkString("(", " OR ", ")")
+          val rows = query(
+            connection,
+            s"""SELECT route.route_id, route.name, route.short_name,
+              |  route.mode, route.mode_source_code, route.direction_id,
+              |  route.agency_id, agency.name, version.published_at,
+              |  version.provider_id, version.dataset_id, version.version_id
+              |FROM toolycity.schedule_version_readable AS version
+              |JOIN toolycity.schedule_route_readable AS route
+              |  USING (provider_id, dataset_id, version_id)
+              |LEFT JOIN toolycity.schedule_agency_readable AS agency
+              |  ON agency.provider_id = route.provider_id
+              | AND agency.dataset_id = route.dataset_id
+              | AND agency.version_id = route.version_id
+              | AND agency.agency_id = route.agency_id
+              |WHERE $versionPredicate
+              |  AND (?::text IS NULL OR
+              |    (version.provider_id COLLATE "C", version.dataset_id COLLATE "C", route.route_id COLLATE "C") >
+              |    (?::text COLLATE "C", ?::text COLLATE "C", ?::text COLLATE "C"))
+              |ORDER BY version.provider_id COLLATE "C", version.dataset_id COLLATE "C",
+              |  route.route_id COLLATE "C"
+              |LIMIT ?""".stripMargin
+          ) { statement =>
+            var index = 1
+            activeVersions.foreach { version =>
+              statement.setString(index, version.datasetId.providerId.value)
+              statement.setString(index + 1, version.datasetId.value)
+              statement.setString(index + 2, version.value)
+              index += 3
+            }
+            statement.setString(index, after.map(_.providerId.value).orNull)
+            statement.setString(index + 1, after.map(_.providerId.value).orNull)
+            statement.setString(index + 2, after.map(_.datasetId.value).orNull)
+            statement.setString(index + 3, after.map(_.routeId.value).orNull)
+            statement.setInt(index + 4, limit + 1)
+          } { result =>
+            val provider = valid(ProviderId.from(result.getString(10)))
+            val dataset = valid(DatasetId.from(provider, result.getString(11)))
+            val versionId =
+              valid(ScheduleVersionId.from(dataset, result.getString(12)))
+            val namespace = SourceNamespace.forDataset(dataset)
+            val routeId = valid(RouteId.from(namespace, result.getString(1)))
+            val directionId = optional(result, 6).map(value =>
+              valid(DirectionId.from(namespace, value))
+            )
+            val agencyId = optional(result, 7).map(value =>
+              valid(AgencyId.from(namespace, value))
+            )
+            val route = valid(
+              Route.from(
+                routeId,
+                optional(result, 2),
+                optional(result, 3),
+                decodeMode(result.getString(4), optional(result, 5)),
+                directionId,
+                agencyId
+              )
+            )
+            VersionedScheduleRoute(
+              versionId,
+              route,
+              optional(result, 8),
+              Option(result.getTimestamp(9)).map(_.toInstant)
+            )
+          }
+          MultiVersionRoutePage(
+            activeVersions,
+            rows.take(limit),
+            rows.size > limit
+          )
+      }
+
+  def publicRouteGeometry(
+      datasetId: DatasetId,
+      serviceDate: LocalDate,
+      routeId: RouteId,
+      directionId: Option[String],
+      shapeId: Option[String],
+      maximumVariants: Int = ScheduleRepository.MaxPublicRouteVariants,
+      maximumPointsPerVariant: Int = ScheduleRepository.MaxPublicRoutePoints
+  ): IO[PublicRouteGeometry] =
+    if datasetId == null || serviceDate == null ||
+      routeId.asInstanceOf[AnyRef] == null ||
+      routeId.namespace != SourceNamespace.forDataset(datasetId) ||
+      directionId == null || shapeId == null ||
+      directionId.exists(value => value == null || value.length > 256) ||
+      shapeId.exists(value => value == null || value.length > 256) ||
+      maximumVariants <= 0 || maximumVariants > ScheduleRepository.MaxPublicRouteVariants ||
+      maximumPointsPerVariant <= 0 || maximumPointsPerVariant > ScheduleRepository.MaxPublicRoutePoints
+    then IO.raiseError(ScheduleDataInvalid())
+    else
+      transactions.readTransaction(
+        PublicReadDeadline,
+        Connection.TRANSACTION_REPEATABLE_READ
+      ) { connection =>
+        val activeVersions = query(
+          connection,
+          activeVersionsSql(Vector(datasetId))
+        ) { statement =>
+          bindDatasets(statement, Vector(datasetId))
+          statement.setObject(3, serviceDate)
+          statement.setObject(4, serviceDate)
+          statement.setObject(5, serviceDate)
+        } { result =>
+          valid(ScheduleVersionId.from(datasetId, result.getString(3)))
+        }
+        activeVersions.headOption match
+          case None => PublicRouteGeometry(None, false, Vector.empty, false)
+          case Some(versionId) =>
+            val publishedAtRows = query(
+              connection,
+              """SELECT published_at FROM toolycity.schedule_version_readable
+                |WHERE provider_id = ? AND dataset_id = ? AND version_id = ?""".stripMargin
+            ) { statement =>
+              bindVersion(statement, versionId)
+            }(result => Option(result.getTimestamp(1)).map(_.toInstant))
+            val publishedAt = publishedAtRows.headOption.flatten
+            val routeExists = query(
+              connection,
+              """SELECT 1 FROM toolycity.schedule_route_readable
+                |WHERE provider_id = ? AND dataset_id = ? AND version_id = ? AND route_id = ?""".stripMargin
+            ) { statement =>
+              bindVersion(statement, versionId)
+              statement.setString(4, routeId.value)
+            }(_.getInt(1)).nonEmpty
+            if !routeExists then
+              PublicRouteGeometry(Some(versionId), false, Vector.empty, false)
+            else
+              val variants = query(
+                connection,
+                """SELECT DISTINCT direction_id, shape_id
+                  |FROM toolycity.schedule_trip_readable
+                  |WHERE provider_id = ? AND dataset_id = ? AND version_id = ? AND route_id = ?
+                  |  AND (?::text IS NULL OR direction_id = ?)
+                  |  AND (?::text IS NULL OR shape_id = ?)
+                  |ORDER BY direction_id NULLS FIRST, shape_id NULLS FIRST
+                  |LIMIT ?""".stripMargin
+              ) { statement =>
+                bindVersion(statement, versionId)
+                statement.setString(4, routeId.value)
+                statement.setString(5, directionId.orNull)
+                statement.setString(6, directionId.orNull)
+                statement.setString(7, shapeId.orNull)
+                statement.setString(8, shapeId.orNull)
+                statement.setInt(9, maximumVariants + 1)
+              } { result =>
+                (optional(result, 1), optional(result, 2))
+              }
+              val hasMore = variants.size > maximumVariants
+              val boundedVariants = variants.take(maximumVariants)
+              val ids = boundedVariants.flatMap(_._2).distinct
+              val points =
+                if ids.isEmpty then Vector.empty
+                else
+                  query(
+                    connection,
+                    """SELECT shape_id, sequence, latitude, longitude, point_count
+                      |FROM (
+                      |  SELECT shape_id, sequence, latitude, longitude,
+                      |    count(*) OVER (PARTITION BY shape_id) AS point_count,
+                      |    row_number() OVER (PARTITION BY shape_id ORDER BY sequence) AS point_number
+                      |  FROM toolycity.schedule_shape_point_readable
+                      |  WHERE provider_id = ? AND dataset_id = ? AND version_id = ?
+                      |    AND shape_id = ANY (?)
+                      |) AS bounded
+                      |WHERE point_number <= ?
+                      |ORDER BY shape_id COLLATE "C", sequence""".stripMargin
+                  ) { statement =>
+                    bindVersion(statement, versionId)
+                    statement.setArray(
+                      4,
+                      connection.createArrayOf("text", ids.toArray[AnyRef])
+                    )
+                    statement.setInt(5, maximumPointsPerVariant + 1)
+                  } { result =>
+                    val position = valid(
+                      GeoPosition
+                        .from(result.getDouble(3), result.getDouble(4))
+                        .toEither
+                        .fold(errors => Left(errors.head), Right(_))
+                    )
+                    (
+                      result.getString(1),
+                      result.getLong(2),
+                      position,
+                      result.getLong(5)
+                    )
+                  }
+              val byShape = points.groupBy(_._1)
+              val decoded = boundedVariants.map { (direction, shape) =>
+                val shapePoints = shape.toVector.flatMap(id =>
+                  byShape.getOrElse(id, Vector.empty).sortBy(_._2).map(_._3)
+                )
+                val tooMany = shape.exists(id =>
+                  byShape
+                    .getOrElse(id, Vector.empty)
+                    .headOption
+                    .exists(_._4 > maximumPointsPerVariant)
+                )
+                PublicRouteShapeVariant(direction, shape, shapePoints, tooMany)
+              }
+              PublicRouteGeometry(
+                Some(versionId),
+                true,
+                decoded,
+                hasMore,
+                publishedAt
+              )
+      }
+
+  def publicDepartures(
+      windows: Vector[DepartureServiceWindow],
+      limit: Int
+  ): IO[MultiVersionDeparturePage] =
+    val invalidWindows = windows == null || windows.isEmpty ||
+      windows.size > 64 || windows.exists(window =>
+        window == null || window.datasetId.asInstanceOf[AnyRef] == null ||
+          window.stopId.asInstanceOf[AnyRef] == null ||
+          window.stopId.namespace != SourceNamespace.forDataset(
+            window.datasetId
+          ) ||
+          window.serviceDate == null || window.fromServiceSeconds < 0 ||
+          window.throughServiceSeconds < window.fromServiceSeconds
+      ) || windows
+        .map(window => (window.datasetId, window.serviceDate))
+        .distinct
+        .size != windows.size
+    if invalidWindows || limit <= 0 || limit > 100 then
+      IO.raiseError(ScheduleDataInvalid())
+    else
+      val valuesSql = Vector
+        .fill(windows.size)(
+          "(?, ?, ?, ?, ?, ?)"
+        )
+        .mkString(", ")
+      val requestedCte =
+        s"""WITH requested(provider_id, dataset_id, stop_id, service_date, from_seconds, through_seconds) AS (
+           |  VALUES $valuesSql
+           |)""".stripMargin
+      def bindWindows(statement: PreparedStatement): Unit =
+        windows.zipWithIndex.foreach { (window, offset) =>
+          val index = offset * 6 + 1
+          statement.setString(index, window.datasetId.providerId.value)
+          statement.setString(index + 1, window.datasetId.value)
+          statement.setString(index + 2, window.stopId.value)
+          statement.setObject(index + 3, window.serviceDate)
+          statement.setLong(index + 4, window.fromServiceSeconds)
+          statement.setLong(index + 5, window.throughServiceSeconds)
+        }
+      transactions.readTransaction(
+        PublicReadDeadline,
+        Connection.TRANSACTION_REPEATABLE_READ
+      ) { connection =>
+        val activeVersions = query(
+          connection,
+          s"""$requestedCte
+             |SELECT DISTINCT ON (requested.provider_id COLLATE "C", requested.dataset_id COLLATE "C", requested.service_date)
+             |  requested.service_date, version.provider_id, version.dataset_id, version.version_id
+             |FROM requested
+             |JOIN toolycity.schedule_version_readable AS version
+             |  USING (provider_id, dataset_id)
+             |WHERE version.visibility_state IN ('active', 'superseded')
+             |  AND version.activated_for_service_date <= requested.service_date
+             |  AND version.effective_start <= requested.service_date
+             |  AND version.effective_end >= requested.service_date
+             |ORDER BY requested.provider_id COLLATE "C", requested.dataset_id COLLATE "C",
+             |  requested.service_date, version.activation_revision DESC,
+             |  version.version_id COLLATE "C" DESC""".stripMargin
+        )(bindWindows) { result =>
+          val serviceDate = result.getObject(1, classOf[LocalDate])
+          val provider = valid(ProviderId.from(result.getString(2)))
+          val dataset = valid(DatasetId.from(provider, result.getString(3)))
+          (
+            serviceDate,
+            valid(ScheduleVersionId.from(dataset, result.getString(4)))
+          )
+        }
+        if activeVersions.isEmpty then
+          MultiVersionDeparturePage(Vector.empty, Vector.empty, false)
+        else
+          val rows = query(
+            connection,
+            s"""$requestedCte,
+               |active AS (
+               |  SELECT DISTINCT ON (requested.provider_id COLLATE "C", requested.dataset_id COLLATE "C", requested.service_date)
+               |    requested.*, version.version_id, version.published_at
+               |  FROM requested
+               |  JOIN toolycity.schedule_version_readable AS version
+               |    USING (provider_id, dataset_id)
+               |  WHERE version.visibility_state IN ('active', 'superseded')
+               |    AND version.activated_for_service_date <= requested.service_date
+               |    AND version.effective_start <= requested.service_date
+               |    AND version.effective_end >= requested.service_date
+               |  ORDER BY requested.provider_id COLLATE "C", requested.dataset_id COLLATE "C",
+               |    requested.service_date, version.activation_revision DESC,
+               |    version.version_id COLLATE "C" DESC
+               |),
+               |regular_departures AS (
+               |  SELECT active.provider_id, active.dataset_id, active.version_id,
+               |    active.service_date, trip.trip_id, trip.route_id, trip.direction_id,
+               |    trip.headsign, stop_time.sequence, NULL::bigint AS frequency_sequence,
+               |    COALESCE(stop_time.departure_seconds, stop_time.arrival_seconds) AS departure_seconds,
+               |    NULL::bigint AS frequency_end_seconds, NULL::bigint AS headway_seconds,
+               |    NULL::text AS frequency_semantics,
+               |    COALESCE(stop_time.pickup_rule, 'regular') AS pickup_rule,
+               |    route.name AS route_name, route.short_name AS route_short_name,
+               |    route.mode, route.mode_source_code, active.published_at
+               |  FROM active
+               |  JOIN toolycity.schedule_stop_time_readable AS stop_time
+               |    USING (provider_id, dataset_id, version_id)
+               |  JOIN toolycity.schedule_trip_readable AS trip
+               |    USING (provider_id, dataset_id, version_id, trip_id)
+               |  JOIN toolycity.schedule_route_readable AS route
+               |    ON route.provider_id = trip.provider_id AND route.dataset_id = trip.dataset_id
+               |   AND route.version_id = trip.version_id AND route.route_id = trip.route_id
+               |  JOIN toolycity.schedule_service_calendar_readable AS calendar
+               |    ON calendar.provider_id = trip.provider_id AND calendar.dataset_id = trip.dataset_id
+               |   AND calendar.version_id = trip.version_id AND calendar.service_id = trip.service_id
+               |  LEFT JOIN toolycity.schedule_calendar_weekly_readable AS weekly
+               |    ON weekly.provider_id = calendar.provider_id AND weekly.dataset_id = calendar.dataset_id
+               |   AND weekly.version_id = calendar.version_id AND weekly.service_id = calendar.service_id
+               |  LEFT JOIN toolycity.schedule_calendar_exception_readable AS exception
+               |    ON exception.provider_id = calendar.provider_id AND exception.dataset_id = calendar.dataset_id
+               |   AND exception.version_id = calendar.version_id AND exception.service_id = calendar.service_id
+               |   AND exception.service_date = active.service_date
+               |  WHERE stop_time.stop_id = active.stop_id
+               |    AND COALESCE(stop_time.departure_seconds, stop_time.arrival_seconds)
+               |      BETWEEN active.from_seconds AND active.through_seconds
+               |    AND stop_time.pickup_rule IS DISTINCT FROM 'not_available'
+               |    AND (exception.exception_kind = 'added' OR
+               |      (exception.exception_kind IS NULL AND weekly.start_date <= active.service_date
+               |       AND weekly.end_date >= active.service_date AND
+               |       CASE EXTRACT(ISODOW FROM active.service_date)::integer
+               |         WHEN 1 THEN weekly.monday WHEN 2 THEN weekly.tuesday
+               |         WHEN 3 THEN weekly.wednesday WHEN 4 THEN weekly.thursday
+               |         WHEN 5 THEN weekly.friday WHEN 6 THEN weekly.saturday
+               |         ELSE weekly.sunday END))
+               |    AND NOT EXISTS (
+               |      SELECT 1 FROM toolycity.schedule_frequency_window_readable AS frequency
+               |      WHERE frequency.provider_id = trip.provider_id AND frequency.dataset_id = trip.dataset_id
+               |        AND frequency.version_id = trip.version_id AND frequency.trip_id = trip.trip_id)
+               |),
+               |frequency_departures AS (
+               |  SELECT active.provider_id, active.dataset_id, active.version_id,
+               |    active.service_date, trip.trip_id, trip.route_id, trip.direction_id,
+               |    trip.headsign, stop_time.sequence, frequency.window_sequence AS frequency_sequence,
+               |    frequency.start_seconds + COALESCE(stop_time.departure_seconds, stop_time.arrival_seconds) - first_stop.start_seconds AS departure_seconds,
+               |    frequency.end_seconds + COALESCE(stop_time.departure_seconds, stop_time.arrival_seconds) - first_stop.start_seconds AS frequency_end_seconds,
+               |    frequency.headway_seconds, frequency.semantics AS frequency_semantics,
+               |    COALESCE(stop_time.pickup_rule, 'regular') AS pickup_rule,
+               |    route.name AS route_name, route.short_name AS route_short_name,
+               |    route.mode, route.mode_source_code, active.published_at
+               |  FROM active
+               |  JOIN toolycity.schedule_stop_time_readable AS stop_time
+               |    USING (provider_id, dataset_id, version_id)
+               |  JOIN toolycity.schedule_trip_readable AS trip
+               |    USING (provider_id, dataset_id, version_id, trip_id)
+               |  JOIN toolycity.schedule_route_readable AS route
+               |    ON route.provider_id = trip.provider_id AND route.dataset_id = trip.dataset_id
+               |   AND route.version_id = trip.version_id AND route.route_id = trip.route_id
+               |  JOIN toolycity.schedule_service_calendar_readable AS calendar
+               |    ON calendar.provider_id = trip.provider_id AND calendar.dataset_id = trip.dataset_id
+               |   AND calendar.version_id = trip.version_id AND calendar.service_id = trip.service_id
+               |  LEFT JOIN toolycity.schedule_calendar_weekly_readable AS weekly
+               |    ON weekly.provider_id = calendar.provider_id AND weekly.dataset_id = calendar.dataset_id
+               |   AND weekly.version_id = calendar.version_id AND weekly.service_id = calendar.service_id
+               |  LEFT JOIN toolycity.schedule_calendar_exception_readable AS exception
+               |    ON exception.provider_id = calendar.provider_id AND exception.dataset_id = calendar.dataset_id
+               |   AND exception.version_id = calendar.version_id AND exception.service_id = calendar.service_id
+               |   AND exception.service_date = active.service_date
+               |  JOIN toolycity.schedule_frequency_window_readable AS frequency
+               |    ON frequency.provider_id = trip.provider_id AND frequency.dataset_id = trip.dataset_id
+               |   AND frequency.version_id = trip.version_id AND frequency.trip_id = trip.trip_id
+               |  JOIN LATERAL (
+               |    SELECT COALESCE(first_time.departure_seconds, first_time.arrival_seconds) AS start_seconds
+               |    FROM toolycity.schedule_stop_time_readable AS first_time
+               |    WHERE first_time.provider_id = trip.provider_id AND first_time.dataset_id = trip.dataset_id
+               |      AND first_time.version_id = trip.version_id AND first_time.trip_id = trip.trip_id
+               |      AND COALESCE(first_time.departure_seconds, first_time.arrival_seconds) IS NOT NULL
+               |    ORDER BY first_time.sequence LIMIT 1
+               |  ) AS first_stop ON true
+               |  WHERE stop_time.stop_id = active.stop_id
+               |    AND COALESCE(stop_time.departure_seconds, stop_time.arrival_seconds) IS NOT NULL
+               |    AND stop_time.pickup_rule IS DISTINCT FROM 'not_available'
+               |    AND frequency.end_seconds + COALESCE(stop_time.departure_seconds, stop_time.arrival_seconds) - first_stop.start_seconds > active.from_seconds
+               |    AND frequency.start_seconds + COALESCE(stop_time.departure_seconds, stop_time.arrival_seconds) - first_stop.start_seconds <= active.through_seconds
+               |    AND (exception.exception_kind = 'added' OR
+               |      (exception.exception_kind IS NULL AND weekly.start_date <= active.service_date
+               |       AND weekly.end_date >= active.service_date AND
+               |       CASE EXTRACT(ISODOW FROM active.service_date)::integer
+               |         WHEN 1 THEN weekly.monday WHEN 2 THEN weekly.tuesday
+               |         WHEN 3 THEN weekly.wednesday WHEN 4 THEN weekly.thursday
+               |         WHEN 5 THEN weekly.friday WHEN 6 THEN weekly.saturday
+               |         ELSE weekly.sunday END))
+               |),
+               |candidates AS (
+               |  SELECT * FROM regular_departures
+               |  UNION ALL
+               |  SELECT * FROM frequency_departures
+               |),
+               |ranked AS (
+               |  SELECT candidates.*,
+               |    ROW_NUMBER() OVER (
+               |      PARTITION BY provider_id, dataset_id, service_date
+               |      ORDER BY departure_seconds, trip_id COLLATE "C", sequence,
+               |        frequency_sequence NULLS FIRST
+               |    ) AS candidate_rank
+               |  FROM candidates
+               |)
+               |SELECT provider_id, dataset_id, version_id, service_date, trip_id, route_id,
+               |  direction_id, headsign, sequence, frequency_sequence, departure_seconds,
+               |  frequency_end_seconds, headway_seconds, frequency_semantics, pickup_rule,
+               |  route_name, route_short_name, mode, mode_source_code, published_at
+               |FROM ranked
+               |WHERE candidate_rank <= ?
+               |ORDER BY service_date, departure_seconds, provider_id COLLATE "C",
+               |  dataset_id COLLATE "C", trip_id COLLATE "C", sequence,
+               |  frequency_sequence NULLS FIRST""".stripMargin
+          ) { statement =>
+            bindWindows(statement)
+            statement.setInt(windows.size * 6 + 1, limit + 1)
+          } { result =>
+            val provider = valid(ProviderId.from(result.getString(1)))
+            val dataset = valid(DatasetId.from(provider, result.getString(2)))
+            val versionId =
+              valid(ScheduleVersionId.from(dataset, result.getString(3)))
+            val namespace = SourceNamespace.forDataset(dataset)
+            val tripId = valid(TripId.from(namespace, result.getString(5)))
+            val routeId = valid(RouteId.from(namespace, result.getString(6)))
+            val frequencyEnd = optionalLong(result, 12).map(value =>
+              valid(ServiceTime.fromSeconds(value))
+            )
+            PublicScheduleDeparture(
+              versionId,
+              result.getObject(4, classOf[LocalDate]),
+              tripId,
+              routeId,
+              optional(result, 7),
+              optional(result, 8),
+              result.getLong(9),
+              optionalLong(result, 10),
+              valid(ServiceTime.fromSeconds(result.getLong(11))),
+              frequencyEnd,
+              optionalLong(result, 13),
+              optional(result, 14),
+              result.getString(15),
+              optional(result, 16),
+              optional(result, 17),
+              decodeMode(result.getString(18), optional(result, 19)),
+              Option(result.getTimestamp(20)).map(_.toInstant)
+            )
+          }
+          MultiVersionDeparturePage(
+            activeVersions,
+            rows,
+            rows.size > limit
+          )
       }
 
   private def spatialStopPage(
@@ -1390,6 +2179,8 @@ private final case class ScheduleDataInvalid()
 object ScheduleRepository:
   private[persistence] val MaxRouteShapePoints = 10000
   val MaxSpatialResults = 500
+  val MaxPublicRouteVariants = 8
+  val MaxPublicRoutePoints = 5000
 
   def apply(
       transactions: JdbcTransactionRunner,

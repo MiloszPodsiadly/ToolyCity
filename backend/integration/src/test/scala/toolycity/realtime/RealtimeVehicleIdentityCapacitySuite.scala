@@ -254,6 +254,31 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
       )
     )
 
+  private def batchEvent(
+      value: FeedSnapshot[VehicleObservation],
+      offset: Long,
+      appendedAt: Instant
+  ): (FeedSnapshot[VehicleObservation], RealtimeEventIdentity) =
+    val event =
+      RealtimeEventV1
+        .fromSnapshot(value)
+        .toOption
+        .flatMap(_.headOption)
+        .getOrElse(
+          throw new IllegalArgumentException("event fixture is invalid")
+        )
+    value -> RealtimeEventIdentity(
+      event.eventId,
+      event.logicalMeasurementId,
+      event.logicalEvidenceFingerprint,
+      RealtimeBrokerPosition(
+        RealtimeEventConsumer.VehicleTopic,
+        0,
+        offset,
+        Some(appendedAt)
+      )
+    )
+
   private def deniedByIdentityCapacity[A](
       result: Either[Throwable, A]
   ): Boolean =
@@ -275,53 +300,6 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
         }
       }
     }
-
-  private def prepareCapacityRows(
-      fixture: IntegrationServices.Postgres,
-      independentProvider: ProviderId,
-      secondaryNamespace: DatasetId
-  ): IO[Unit] =
-    adminStatements(
-      fixture,
-      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
-            |  (capacity_scope, provider_id, retained_identities)
-            |VALUES ('provider', 'publisher-fixture', 0)
-            |ON CONFLICT ON CONSTRAINT
-            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
-      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
-            |  (capacity_scope, provider_id, retained_identities)
-            |VALUES ('provider', 'publisher-fixture-secondary', 0)
-            |ON CONFLICT ON CONSTRAINT
-            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
-      """INSERT INTO toolycity.realtime_vehicle_identity_capacity
-            |  (capacity_scope, provider_id, namespace_kind, namespace_value,
-            |   retained_identities)
-            |VALUES ('namespace', 'publisher-fixture', 'dataset',
-            |        'publisher-dataset', 0)
-            |ON CONFLICT ON CONSTRAINT
-            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
-      s"""INSERT INTO toolycity.realtime_vehicle_identity_capacity
-            |  (capacity_scope, provider_id, namespace_kind, namespace_value,
-            |   retained_identities)
-            |VALUES ('namespace', 'publisher-fixture', 'dataset',
-            |        '${secondaryNamespace.value}', 0)
-            |ON CONFLICT ON CONSTRAINT
-            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
-      s"""INSERT INTO toolycity.realtime_vehicle_identity_capacity
-            |  (capacity_scope, provider_id, namespace_kind, namespace_value,
-            |   retained_identities)
-            |VALUES ('namespace', '${independentProvider.value}', 'dataset',
-            |        'publisher-dataset', 0)
-            |ON CONFLICT ON CONSTRAINT
-            |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
-      """UPDATE toolycity.realtime_vehicle_identity_capacity
-            |SET capacity_limit = 10""".stripMargin,
-      """UPDATE toolycity.realtime_vehicle_identity_capacity
-            |SET capacity_limit = 1
-            |WHERE capacity_scope = 'namespace'
-            |  AND provider_id = 'publisher-fixture'
-            |  AND namespace_value = 'publisher-dataset'""".stripMargin
-    )
 
   private def scalar(connection: Connection, sql: String): Long =
     Using.resource(connection.prepareStatement(sql)) { statement =>
@@ -678,6 +656,89 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
   }
 
   test(
+    "vehicle event batch commits together and rolls back on capacity rejection"
+  ) {
+    val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    val firstBatch = Vector.tabulate(3) { index =>
+      val observedAt = now.minusSeconds(30L).plusMillis(index.toLong)
+      batchEvent(
+        snapshot(
+          RealtimePublisherFixtures.datasetId,
+          RealtimePublisherFixtures.namespace,
+          s"batch-vehicle-$index",
+          s"batch-entity-$index",
+          observedAt,
+          now
+        ),
+        index.toLong,
+        now
+      )
+    }
+    val rejectedBatch = Vector.tabulate(2) { index =>
+      val observedAt = now.minusSeconds(20L).plusMillis(index.toLong)
+      batchEvent(
+        snapshot(
+          RealtimePublisherFixtures.datasetId,
+          RealtimePublisherFixtures.namespace,
+          s"rejected-batch-vehicle-$index",
+          s"rejected-batch-entity-$index",
+          observedAt,
+          now.plusSeconds(1L)
+        ),
+        (firstBatch.size + index).toLong,
+        now.plusSeconds(1L)
+      )
+    }
+
+    IntegrationServices.postgres.use { fixture =>
+      for
+        _ <- IntegrationServices.migrate(fixture)
+        result <- Database.resource(fixture.database).use { database =>
+          for
+            _ <- database.catalog.registerProviderMetadata(
+              RealtimePublisherFixtures.metadata
+            )
+            applied <- database.realtime.processVehicleEventsBatch(firstBatch)
+            _ <- adminStatements(
+              fixture,
+              "UPDATE toolycity.realtime_vehicle_identity_capacity " +
+                "SET capacity_limit = 4 WHERE capacity_scope = 'global'"
+            )
+            rejected <- database.realtime
+              .processVehicleEventsBatch(rejectedBatch)
+              .attempt
+            counts <- identityCounts(database)
+            durable <- database.transaction { connection =>
+              (
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_vehicle_identity"
+                ),
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_event_receipt"
+                ),
+                scalar(
+                  connection,
+                  "SELECT count(*) FROM toolycity.realtime_vehicle_observations"
+                )
+              )
+            }
+          yield (applied, rejected, counts, durable)
+        }
+      yield
+        val (applied, rejected, counts, durable) = result
+        assertEquals(applied.size, firstBatch.size)
+        assert(
+          applied.forall(_.isInstanceOf[RealtimeProcessingOutcome.Applied])
+        )
+        assert(deniedByIdentityCapacity(rejected))
+        assertEquals(counts, (3L, 3L, 3L, 0L))
+        assertEquals(durable, (3L, 3L, 3L))
+    }
+  }
+
+  test(
     "identity capacity hierarchy isolates namespaces and providers while known ids continue at hard limits"
   ) {
     val otherNamespace = secondaryScope()
@@ -696,10 +757,16 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
             _ <- database.catalog.registerProviderMetadata(
               otherProvider.metadata
             )
-            _ <- prepareCapacityRows(
+            _ <- adminStatements(
               fixture,
-              otherProvider.metadata.providerId,
-              otherNamespace.datasetId
+              """UPDATE toolycity.realtime_vehicle_identity_capacity
+                |SET capacity_limit = 10""".stripMargin,
+              """UPDATE toolycity.realtime_vehicle_identity_capacity
+                |SET capacity_limit = 1
+                |WHERE capacity_scope = 'namespace'
+                |  AND provider_id = 'publisher-fixture'
+                |  AND namespace_kind = 'dataset'
+                |  AND namespace_value = 'publisher-dataset'""".stripMargin
             )
             mainFirst <- process(
               database,
@@ -919,18 +986,6 @@ final class RealtimeVehicleIdentityCapacitySuite extends CatsEffectSuite:
             )
             _ <- adminStatements(
               fixture,
-              """INSERT INTO toolycity.realtime_vehicle_identity_capacity
-                |  (capacity_scope, provider_id, retained_identities)
-                |VALUES ('provider', 'publisher-fixture', 0)
-                |ON CONFLICT ON CONSTRAINT
-                |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
-              """INSERT INTO toolycity.realtime_vehicle_identity_capacity
-                |  (capacity_scope, provider_id, namespace_kind, namespace_value,
-                |   retained_identities)
-                |VALUES ('namespace', 'publisher-fixture', 'dataset',
-                |        'publisher-dataset', 0)
-                |ON CONFLICT ON CONSTRAINT
-                |  realtime_vehicle_identity_capacity_scope_unique DO NOTHING""".stripMargin,
               """UPDATE toolycity.realtime_vehicle_identity_capacity
                 |SET capacity_limit = 4""".stripMargin
             )

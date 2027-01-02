@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.{
   DoubleAdder,
   LongAdder
 }
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.*
 import toolycity.persistence.*
 import toolycity.provider.krakow.*
 import toolycity.provider.warsaw.WarsawGpsFeed
@@ -44,6 +44,10 @@ final class RuntimeMetrics private (
   private val retentionWorkerCycles = new LongAdder
   private val retentionWorkerWorkRemains = new AtomicInteger(-1)
   private val retentionWorkerStorageBlocked = new AtomicInteger(-1)
+  private val receiptCleanupCycles = new LongAdder
+  private val receiptCleanupDeletedRows = new LongAdder
+  private val receiptCleanupWorkRemains = new AtomicInteger(-1)
+  private val receiptCleanupOldestDueAgeSeconds = new AtomicLong(-1L)
   private val tripLifecycleVehicleStateReferencesExpired = new LongAdder
   private val tripLifecycleRetentionDetailsDeleted = new LongAdder
   private val tripLifecycleRetentionSummariesDeleted = new LongAdder
@@ -82,10 +86,29 @@ final class RuntimeMetrics private (
   private val realtimeStageDurations = Map.from(
     RealtimeStageNames.map(_ -> new FixedHistogram)
   )
+  private val realtimeVehicleBatches = new LongAdder
+  private val realtimeVehicleBatchEvents = new LongAdder
+  private val realtimeVehicleBatchFallbacks = new LongAdder
+  private val realtimeVehicleBatchFallbackEvents = new LongAdder
+  private val realtimeVehicleBatchSizes = Map.from(
+    (1 to RealtimeRepository.VehicleEventBatchLimit).map(size =>
+      size -> new LongAdder
+    )
+  )
   private val realtimeKafkaConsumerLagRecords = new AtomicLong(-1L)
   private val realtimeKafkaAssignedPartitions = new AtomicInteger(0)
   private val realtimeKafkaOffsetGap = new AtomicInteger(0)
   private val realtimeKafkaOffsetGaps = new LongAdder
+  private val realtimeKafkaPartitionEvents = Map.from(
+    RuntimeMetrics.RealtimeConsumerPartitions.map(partition =>
+      partition -> new LongAdder
+    )
+  )
+  private val realtimeKafkaPartitionLagRecords = Map.from(
+    RuntimeMetrics.RealtimeConsumerPartitions.map(partition =>
+      partition -> new AtomicLong(-1L)
+    )
+  )
   private val realtimeWorkerEvents = Map.from(
     for
       worker <- RuntimeMetrics.RealtimeWorkerNames
@@ -98,6 +121,83 @@ final class RuntimeMetrics private (
   private val tripLifecycleFinalized = new LongAdder
   private val tripLifecycleWorkRemains = new AtomicInteger(0)
   private val tripLifecycleOldestDueAgeSeconds = new AtomicLong(-1L)
+  private val apiRequests = Map.from(
+    for
+      endpoint <- RuntimeMetrics.ApiEndpoints
+      status <- RuntimeMetrics.ApiStatusClasses
+    yield (endpoint -> status) -> new LongAdder
+  )
+  private val apiRequestDurations = Map.from(
+    RuntimeMetrics.ApiEndpoints.map(_ -> new FixedHistogram)
+  )
+  private val apiResponseFirstChunkDurations = Map.from(
+    RuntimeMetrics.ApiEndpoints.map(_ -> new FixedHistogram)
+  )
+  private val apiResponseBodyLifetimes = Map.from(
+    RuntimeMetrics.ApiEndpoints.map(_ -> new FixedHistogram)
+  )
+  private val apiResponseBodyBytes = Map.from(
+    RuntimeMetrics.ApiEndpoints.map(_ -> new LongAdder)
+  )
+  private val apiStreamEvents = Map.from(
+    RuntimeMetrics.ApiStreamEvents.map(_ -> new LongAdder)
+  )
+  private val apiStreamEventBytes = new LongAdder
+  private val apiStreamFirstFrameDuration = new FixedHistogram
+  private val apiStreamsAccepted = new LongAdder
+  private val apiStreamsRejected = new LongAdder
+  private val apiStreamsClosed = new LongAdder
+  private val apiStreamsActive = new AtomicInteger(0)
+  private val apiStreamsHighWater = new AtomicInteger(0)
+  private val apiViewRefreshes = Map.from(
+    List("complete", "partial", "unavailable").map(_ -> new LongAdder)
+  )
+  private val apiViewRefreshDuration = new FixedHistogram
+  private val apiViewAvailableRegions = new AtomicInteger(0)
+  private val apiViewUnavailableRegions = new AtomicInteger(0)
+  private val apiViewRows = new AtomicInteger(0)
+  private val apiViewRegionOutcomes = Map.from(
+    for
+      region <- RuntimeMetrics.ApiViewRegions
+      outcome <- RuntimeMetrics.ApiViewRegionOutcomes
+    yield (region -> outcome) -> new LongAdder
+  )
+  private val apiViewRegionRefreshDuration = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new FixedHistogram)
+  )
+  private val apiViewRegionRows = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new AtomicInteger(0))
+  )
+  private val apiViewRegionEstimatedBytes = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new AtomicLong(0L))
+  )
+  private val apiViewRegionValidationAgeNanos = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new AtomicLong(-1L))
+  )
+  private val apiViewRegionGenerationChanges = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new LongAdder)
+  )
+  private val apiViewRegionGenerationReuses = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new LongAdder)
+  )
+  private val apiViewRegionPreparedRows = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new LongAdder)
+  )
+  private val apiViewRegionReusedRows = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new LongAdder)
+  )
+  private val apiViewRegionRemovedRows = Map.from(
+    RuntimeMetrics.ApiViewRegions.map(_ -> new LongAdder)
+  )
+  private val apiViewEstimatedBytesHighWater = new AtomicLong(0L)
+  private val apiCatalogRefreshes = Map.from(
+    RuntimeMetrics.ApiCatalogRefreshOutcomes.map(_ -> new LongAdder)
+  )
+  private val apiCatalogRefreshDuration = new FixedHistogram
+  private val apiCatalogExpectedScopes = new AtomicInteger(0)
+  private val apiCatalogAvailableScopes = new AtomicInteger(0)
+  private val apiCatalogQueryCount = new AtomicInteger(0)
+  private val apiCatalogValidationAgeSeconds = new AtomicLong(-1L)
 
   private val admissionCounts = Map.from(
     for
@@ -217,6 +317,20 @@ final class RuntimeMetrics private (
     )
     realtimeStageCompleted("retention_cleanup", elapsedNanos)
 
+  def realtimeReceiptCleanupCycleCompleted(
+      deletedRows: Int,
+      workRemains: Boolean,
+      oldestDueAgeSeconds: Option[Long],
+      elapsedNanos: Long
+  ): Unit =
+    receiptCleanupCycles.increment()
+    receiptCleanupDeletedRows.add(nonNegative(deletedRows.toLong))
+    receiptCleanupWorkRemains.set(if workRemains then 1 else 0)
+    receiptCleanupOldestDueAgeSeconds.set(
+      oldestDueAgeSeconds.fold(-1L)(nonNegative)
+    )
+    realtimeStageCompleted("receipt_cleanup_sweep", elapsedNanos)
+
   def importCompleted(
       outcome: TelemetryOutcome,
       elapsedNanos: Long
@@ -282,6 +396,25 @@ final class RuntimeMetrics private (
       .get(stage)
       .foreach(_.record(elapsedNanos))
 
+  def realtimeVehicleBatchCompleted(
+      eventCount: Int,
+      elapsedNanos: Long
+  ): Unit =
+    if eventCount > 0 then
+      realtimeVehicleBatches.increment()
+      realtimeVehicleBatchEvents.add(nonNegative(eventCount.toLong))
+      realtimeVehicleBatchSizes.get(eventCount).foreach(_.increment())
+      realtimeStageCompleted("consumer_vehicle_batch", elapsedNanos)
+
+  def realtimeVehicleBatchFallback(
+      eventCount: Int,
+      elapsedNanos: Long
+  ): Unit =
+    if eventCount > 0 then
+      realtimeVehicleBatchFallbacks.increment()
+      realtimeVehicleBatchFallbackEvents.add(nonNegative(eventCount.toLong))
+      realtimeStageCompleted("consumer_vehicle_batch", elapsedNanos)
+
   override def stageCompleted(stage: String, elapsedNanos: Long): Unit =
     realtimeStageCompleted(stage, elapsedNanos)
 
@@ -298,12 +431,152 @@ final class RuntimeMetrics private (
     realtimeKafkaOffsetGap.set(1)
     realtimeKafkaOffsetGaps.increment()
 
+  def realtimeKafkaPartitionEventCommitted(
+      topic: String,
+      partition: Int
+  ): Unit =
+    realtimeKafkaPartitionEvents.get(topic -> partition).foreach(_.increment())
+
+  def realtimeKafkaConsumerPartitionSnapshot(
+      topic: String,
+      partition: Int,
+      lagRecords: Option[Long]
+  ): Unit =
+    realtimeKafkaPartitionLagRecords
+      .get(topic -> partition)
+      .foreach(_.set(lagRecords.fold(-1L)(nonNegative)))
+
   def realtimeWorkerEvent(worker: String, event: String): Unit =
     for
       safeWorker <- RuntimeMetrics.RealtimeWorkerNames.find(_ == worker)
       safeEvent <- RuntimeMetrics.RealtimeWorkerEvents.find(_ == event)
       counter <- realtimeWorkerEvents.get(safeWorker -> safeEvent)
     do counter.increment()
+
+  def apiRequest(endpoint: String, status: Int, elapsedNanos: Long): Unit =
+    val safeEndpoint = RuntimeMetrics.safeApiEndpoint(endpoint)
+    val statusClass =
+      if status >= 200 && status < 300 then "2xx"
+      else if status >= 300 && status < 400 then "3xx"
+      else if status >= 400 && status < 500 then "4xx"
+      else if status >= 500 && status < 600 then "5xx"
+      else "other"
+    apiRequests(safeEndpoint -> statusClass).increment()
+    apiRequestDurations(safeEndpoint).record(elapsedNanos)
+
+  def apiResponseFirstChunk(endpoint: String, elapsedNanos: Long): Unit =
+    apiResponseFirstChunkDurations(
+      RuntimeMetrics.safeApiEndpoint(endpoint)
+    ).record(elapsedNanos)
+
+  /** Records server-side body stream lifetime through completion or cancel. */
+  def apiResponseBodyTerminated(
+      endpoint: String,
+      elapsedNanos: Long,
+      emittedBytes: Long
+  ): Unit =
+    val safeEndpoint = RuntimeMetrics.safeApiEndpoint(endpoint)
+    apiResponseBodyLifetimes(safeEndpoint).record(elapsedNanos)
+    apiResponseBodyBytes(safeEndpoint).add(nonNegative(emittedBytes))
+
+  def apiStreamAccepted(): Unit =
+    apiStreamsAccepted.increment()
+    val active = apiStreamsActive.incrementAndGet()
+    apiStreamsHighWater.accumulateAndGet(
+      active,
+      (left, right) => math.max(left, right)
+    )
+
+  def apiStreamRejected(): Unit = apiStreamsRejected.increment()
+
+  def apiStreamClosed(): Unit =
+    apiStreamsClosed.increment()
+    apiStreamsActive.updateAndGet(value => math.max(0, value - 1))
+
+  def apiStreamEvent(event: String, bytes: Int): Unit =
+    RuntimeMetrics.ApiStreamEvents
+      .find(_ == event)
+      .foreach(apiStreamEvents(_).increment())
+    apiStreamEventBytes.add(nonNegative(bytes.toLong))
+
+  /** Server-side frame emission; this does not assert client receipt. */
+  def apiStreamFirstFrameEmitted(elapsedNanos: Long): Unit =
+    apiStreamFirstFrameDuration.record(elapsedNanos)
+
+  def apiReadViewRefresh(
+      availableRegions: Int,
+      unavailableRegions: Int,
+      rows: Int,
+      elapsedNanos: Long
+  ): Unit =
+    val available = nonNegative(availableRegions)
+    val unavailable = nonNegative(unavailableRegions)
+    val outcome =
+      if unavailable == 0 then "complete"
+      else if available == 0 then "unavailable"
+      else "partial"
+    apiViewRefreshes(outcome).increment()
+    apiViewRefreshDuration.record(elapsedNanos)
+    apiViewAvailableRegions.set(available)
+    apiViewUnavailableRegions.set(unavailable)
+    apiViewRows.set(nonNegative(rows))
+
+  def apiReadViewRegionRefresh(
+      region: String,
+      outcome: String,
+      elapsedNanos: Long,
+      rows: Int,
+      regionEstimatedBytes: Long,
+      totalEstimatedBytes: Long,
+      validationAgeNanos: Long,
+      preparedRows: Int,
+      reusedRows: Int,
+      removedRows: Int,
+      generationChanged: Boolean
+  ): Unit =
+    val safeRegion = RuntimeMetrics.ApiViewRegions.find(_ == region)
+    val safeOutcome = RuntimeMetrics.ApiViewRegionOutcomes
+      .find(_ == outcome)
+      .getOrElse("unavailable")
+    safeRegion.foreach { value =>
+      apiViewRegionOutcomes(value -> safeOutcome).increment()
+      apiViewRegionRefreshDuration(value).record(elapsedNanos)
+      apiViewRegionRows(value).set(nonNegative(rows))
+      apiViewRegionEstimatedBytes(value).set(nonNegative(regionEstimatedBytes))
+      apiViewRegionValidationAgeNanos(value).set(validationAgeNanos)
+      apiViewRegionPreparedRows(value).add(nonNegative(preparedRows).toLong)
+      apiViewRegionReusedRows(value).add(nonNegative(reusedRows).toLong)
+      apiViewRegionRemovedRows(value).add(nonNegative(removedRows).toLong)
+      if generationChanged then
+        apiViewRegionGenerationChanges(value).increment()
+      else if safeOutcome == "unchanged" then
+        apiViewRegionGenerationReuses(value).increment()
+    }
+    apiViewEstimatedBytesHighWater.accumulateAndGet(
+      nonNegative(totalEstimatedBytes),
+      (left, right) => math.max(left, right)
+    )
+
+  def apiCatalogRefresh(
+      outcome: String,
+      elapsedNanos: Long,
+      availableScopes: Int,
+      expectedScopes: Int,
+      queryCount: Int
+  ): Unit =
+    val safeOutcome = RuntimeMetrics.ApiCatalogRefreshOutcomes
+      .find(_ == outcome)
+      .getOrElse("unavailable")
+    apiCatalogRefreshes(safeOutcome).increment()
+    apiCatalogRefreshDuration.record(elapsedNanos)
+    apiCatalogExpectedScopes.set(nonNegative(expectedScopes))
+    apiCatalogAvailableScopes.set(nonNegative(availableScopes))
+    apiCatalogQueryCount.set(nonNegative(queryCount))
+
+  def apiCatalogValidationAge(ageNanos: Long): Unit =
+    apiCatalogValidationAgeSeconds.set(
+      math.max(0L, ageNanos) / 1.second.toNanos
+    )
 
   def tripLifecycleCycleCompleted(
       markedStale: Int,
@@ -573,6 +846,10 @@ final class RuntimeMetrics private (
       s"toolycity_retention_worker_cycles_total ${retentionWorkerCycles.sum()}",
       s"toolycity_retention_worker_work_remains ${retentionWorkerWorkRemains.get()}",
       s"toolycity_retention_worker_storage_blocked ${retentionWorkerStorageBlocked.get()}",
+      s"toolycity_realtime_receipt_cleanup_cycles_total ${receiptCleanupCycles.sum()}",
+      s"toolycity_realtime_receipt_cleanup_deleted_rows_total ${receiptCleanupDeletedRows.sum()}",
+      s"toolycity_realtime_receipt_cleanup_work_remains ${receiptCleanupWorkRemains.get()}",
+      s"toolycity_realtime_receipt_cleanup_oldest_due_age_seconds ${receiptCleanupOldestDueAgeSeconds.get()}",
       s"toolycity_trip_lifecycle_vehicle_state_references_expired_total ${tripLifecycleVehicleStateReferencesExpired.sum()}",
       s"toolycity_trip_lifecycle_retention_details_deleted_total ${tripLifecycleRetentionDetailsDeleted.sum()}",
       s"toolycity_trip_lifecycle_retention_summaries_deleted_total ${tripLifecycleRetentionSummariesDeleted.sum()}",
@@ -614,7 +891,26 @@ final class RuntimeMetrics private (
       s"toolycity_kafka_consumer_assigned_partitions ${realtimeKafkaAssignedPartitions.get()}",
       s"toolycity_kafka_consumer_offset_gap ${realtimeKafkaOffsetGap.get()}",
       s"toolycity_kafka_consumer_offset_gaps_total ${realtimeKafkaOffsetGaps.sum()}"
-    )
+    ) ++ realtimeKafkaPartitionEvents.toVector
+      .sortBy { case ((topic, partition), _) => topic -> partition }
+      .map { case ((topic, partition), count) =>
+        s"toolycity_kafka_consumer_partition_events_total{topic=\"$topic\",partition=\"$partition\"} ${count.sum()}"
+      }
+    val realtimeKafkaPartitionLag =
+      realtimeKafkaPartitionLagRecords.toVector
+        .sortBy { case ((topic, partition), _) => topic -> partition }
+        .map { case ((topic, partition), lag) =>
+          s"toolycity_kafka_consumer_partition_lag_records{topic=\"$topic\",partition=\"$partition\"} ${lag.get()}"
+        }
+    val realtimeConsumer = List(
+      s"toolycity_realtime_consumer_vehicle_batches_total ${realtimeVehicleBatches.sum()}",
+      s"toolycity_realtime_consumer_vehicle_batch_events_total ${realtimeVehicleBatchEvents.sum()}",
+      s"toolycity_realtime_consumer_vehicle_batch_fallbacks_total ${realtimeVehicleBatchFallbacks.sum()}",
+      s"toolycity_realtime_consumer_vehicle_batch_fallback_events_total ${realtimeVehicleBatchFallbackEvents.sum()}"
+    ) ++ realtimeVehicleBatchSizes.toVector.sortBy(_._1).map {
+      case (size, count) =>
+        s"toolycity_realtime_consumer_vehicle_batch_size_total{size=\"$size\"} ${count.sum()}"
+    }
     val realtimeWorkers = RuntimeMetrics.RealtimeWorkerNames.flatMap { worker =>
       RuntimeMetrics.RealtimeWorkerEvents.map { event =>
         s"toolycity_realtime_worker_events_total{worker=\"$worker\",event=\"$event\"} ${realtimeWorkerEvents(worker -> event).sum()}"
@@ -636,6 +932,77 @@ final class RuntimeMetrics private (
           s"stage=\"$stage\""
         )
     }
+    val api = RuntimeMetrics.ApiEndpoints.flatMap { endpoint =>
+      RuntimeMetrics.ApiStatusClasses.map { status =>
+        s"toolycity_api_requests_total{endpoint=\"$endpoint\",status_class=\"$status\"} ${apiRequests(endpoint -> status).sum()}"
+      }
+    } ++ RuntimeMetrics.ApiEndpoints.flatMap { endpoint =>
+      apiRequestDurations(endpoint).render(
+        "toolycity_api_request_duration_seconds",
+        s"endpoint=\"$endpoint\""
+      )
+    } ++ RuntimeMetrics.ApiEndpoints.flatMap { endpoint =>
+      apiResponseFirstChunkDurations(endpoint).render(
+        "toolycity_api_response_first_chunk_emission_seconds",
+        s"endpoint=\"$endpoint\""
+      ) ++ apiResponseBodyLifetimes(endpoint).render(
+        "toolycity_api_response_body_stream_lifetime_seconds",
+        s"endpoint=\"$endpoint\""
+      ) ++ List(
+        s"toolycity_api_response_body_emitted_bytes_total{endpoint=\"$endpoint\"} ${apiResponseBodyBytes(endpoint).sum()}"
+      )
+    } ++ RuntimeMetrics.ApiStreamEvents.map { event =>
+      s"toolycity_api_stream_events_total{event=\"$event\"} ${apiStreamEvents(event).sum()}"
+    } ++ List(
+      s"toolycity_api_stream_event_bytes_total ${apiStreamEventBytes.sum()}"
+    ) ++ apiStreamFirstFrameDuration.render(
+      "toolycity_api_stream_first_frame_emission_seconds",
+      "scope=\"vehicles\""
+    ) ++ List(
+      s"toolycity_api_streams_accepted_total ${apiStreamsAccepted.sum()}",
+      s"toolycity_api_streams_rejected_total ${apiStreamsRejected.sum()}",
+      s"toolycity_api_streams_closed_total ${apiStreamsClosed.sum()}",
+      s"toolycity_api_streams_active ${apiStreamsActive.get()}",
+      s"toolycity_api_streams_active_high_water ${apiStreamsHighWater.get()}",
+      s"toolycity_api_view_available_regions ${apiViewAvailableRegions.get()}",
+      s"toolycity_api_view_unavailable_regions ${apiViewUnavailableRegions.get()}",
+      s"toolycity_api_view_rows ${apiViewRows.get()}"
+    ) ++ RuntimeMetrics.ApiViewRefreshOutcomes.map { outcome =>
+      s"toolycity_api_view_refreshes_total{outcome=\"$outcome\"} ${apiViewRefreshes(outcome).sum()}"
+    } ++ apiViewRefreshDuration.render(
+      "toolycity_api_view_refresh_duration_seconds",
+      "scope=\"regions\""
+    ) ++ RuntimeMetrics.ApiViewRegions.flatMap { region =>
+      RuntimeMetrics.ApiViewRegionOutcomes.map { outcome =>
+        s"toolycity_api_view_region_refreshes_total{region=\"$region\",outcome=\"$outcome\"} ${apiViewRegionOutcomes(region -> outcome).sum()}"
+      }
+    } ++ RuntimeMetrics.ApiViewRegions.flatMap { region =>
+      apiViewRegionRefreshDuration(region).render(
+        "toolycity_api_view_region_refresh_duration_seconds",
+        s"region=\"$region\""
+      ) ++ List(
+        s"toolycity_api_view_region_rows{region=\"$region\"} ${apiViewRegionRows(region).get()}",
+        s"toolycity_api_view_region_estimated_bytes{region=\"$region\"} ${apiViewRegionEstimatedBytes(region).get()}",
+        s"toolycity_api_view_region_validation_age_seconds{region=\"$region\"} ${renderAgeSeconds(apiViewRegionValidationAgeNanos(region).get())}",
+        s"toolycity_api_view_region_generation_changes_total{region=\"$region\"} ${apiViewRegionGenerationChanges(region).sum()}",
+        s"toolycity_api_view_region_generation_reuses_total{region=\"$region\"} ${apiViewRegionGenerationReuses(region).sum()}",
+        s"toolycity_api_view_region_prepared_rows_total{region=\"$region\"} ${apiViewRegionPreparedRows(region).sum()}",
+        s"toolycity_api_view_region_reused_rows_total{region=\"$region\"} ${apiViewRegionReusedRows(region).sum()}",
+        s"toolycity_api_view_region_removed_rows_total{region=\"$region\"} ${apiViewRegionRemovedRows(region).sum()}"
+      )
+    } ++ List(
+      s"toolycity_api_view_estimated_bytes_high_water ${apiViewEstimatedBytesHighWater.get()}"
+    ) ++ RuntimeMetrics.ApiCatalogRefreshOutcomes.map { outcome =>
+      s"toolycity_api_catalog_refreshes_total{outcome=\"$outcome\"} ${apiCatalogRefreshes(outcome).sum()}"
+    } ++ apiCatalogRefreshDuration.render(
+      "toolycity_api_catalog_refresh_duration_seconds",
+      "scope=\"all\""
+    ) ++ List(
+      s"toolycity_api_catalog_expected_scopes ${apiCatalogExpectedScopes.get()}",
+      s"toolycity_api_catalog_available_scopes ${apiCatalogAvailableScopes.get()}",
+      s"toolycity_api_catalog_refresh_query_count ${apiCatalogQueryCount.get()}",
+      s"toolycity_api_catalog_validation_age_seconds ${apiCatalogValidationAgeSeconds.get()}"
+    )
     val admissions = StorageGrowthKind.values.toList.flatMap { growth =>
       val growthLabel = growthLabelName(growth)
       val outcomes = List("accepted", "denied").map { outcome =>
@@ -650,7 +1017,7 @@ final class RuntimeMetrics private (
     val storageMetrics = storage.get().render(Instant.now())
     val providerMetrics = renderKrakowProviderMetrics.linesIterator.toList
     val warsawMetrics = renderWarsawProviderMetrics(Instant.now())
-    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ realtimeProjection ++ realtimeEvents ++ realtimeKafka ++ realtimeWorkers ++ tripLifecycle ++ realtimeStages ++ admissions ++ storageMetrics ++ providerMetrics ++ warsawMetrics)
+    (dependencyMetrics ++ http ++ transaction ++ pool ++ retention ++ imports ++ realtimeProjection ++ realtimeEvents ++ realtimeKafka ++ realtimeKafkaPartitionLag ++ realtimeConsumer ++ realtimeWorkers ++ tripLifecycle ++ realtimeStages ++ api ++ admissions ++ storageMetrics ++ providerMetrics ++ warsawMetrics)
       .mkString("", "\n", "\n")
 
   private def renderWarsawProviderMetrics(now: Instant): List[String] =
@@ -796,6 +1163,9 @@ final class RuntimeMetrics private (
     if nanos < 0L then -1.0 else nanos.toDouble / 1e9
 
 object RuntimeMetrics:
+  private def safeApiEndpoint(endpoint: String): String =
+    ApiEndpoints.find(_ == endpoint).getOrElse("other")
+
   private val WarsawProviderOperationalStates = List(
     "disabled",
     "awaiting_authorization",
@@ -846,6 +1216,44 @@ object RuntimeMetrics:
     "restart",
     "recovered"
   )
+  private val ApiEndpoints = List(
+    "index",
+    "openapi",
+    "regions",
+    "region_capabilities",
+    "provider_status",
+    "vehicles",
+    "vehicle_detail",
+    "vehicle_stream",
+    "stops",
+    "nearby_stops",
+    "routes",
+    "route_geometry",
+    "departures",
+    "alerts",
+    "other"
+  )
+  private val ApiStatusClasses = List("2xx", "3xx", "4xx", "5xx", "other")
+  private val ApiStreamEvents = List(
+    "snapshot",
+    "delta",
+    "heartbeat",
+    "resync_closed"
+  )
+  private val ApiViewRefreshOutcomes =
+    List("complete", "partial", "unavailable")
+  private val ApiViewRegions =
+    List("warsaw", "krakow", "gdansk", "poznan", "gzm")
+  private val ApiViewRegionOutcomes =
+    List(
+      "available",
+      "unchanged",
+      "unsupported",
+      "unavailable",
+      "capacity_exceeded"
+    )
+  private val ApiCatalogRefreshOutcomes =
+    List("complete", "partial", "unavailable")
   private val RealtimeStageNames = List(
     "publisher_operation",
     "publisher_catalog_admission",
@@ -853,7 +1261,9 @@ object RuntimeMetrics:
     "publisher_storage_admission",
     "producer_to_broker_ack",
     "consumer_broker_queue",
+    "consumer_batch_permit_wait",
     "consumer_processing",
+    "consumer_vehicle_batch",
     "consumer_offset_commit",
     "storage_shared_pool_mutex_wait",
     "storage_kafka_admission_mutex_wait",
@@ -866,17 +1276,26 @@ object RuntimeMetrics:
     "realtime_vehicle_scope_authorization",
     "realtime_receipt_identity_lock",
     "realtime_vehicle_receipt_decision",
-    "realtime_storage_receipt_consumption",
+    "realtime_storage_reservation_charge",
+    "realtime_vehicle_identity_capacity",
     "realtime_logical_identity_insert",
     "realtime_vehicle_snapshot_write",
     "realtime_receipt_insert",
+    "realtime_receipt_capacity_batch",
+    "realtime_batch_advisory_lock_acquisition",
     "trip_lifecycle_finalization",
     "retention_cleanup",
+    "receipt_cleanup_sweep",
     "projection_read_batch",
     "projection_pending_age",
     "redis_lua_write",
     "projection_acknowledgement_batch"
   )
+  private val RealtimeConsumerPartitions = KafkaTopicLifecycle.specs
+    .filter(spec => RealtimeEventConsumer.Topics.contains(spec.name))
+    .flatMap(spec =>
+      (0 until spec.partitions).map(partition => spec.name -> partition)
+    )
 
   private val KrakowOperationOutcomes = Vector(
     "normalized",

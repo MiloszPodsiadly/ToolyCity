@@ -488,6 +488,76 @@ final class ProviderIngestionRuntimeSuite extends munit.CatsEffectSuite:
       assert(runtimeStatuses("warsaw-bus").lastSuccessfulPoll.nonEmpty)
   }
 
+  test(
+    "partial polls retain the last complete publication evidence without refreshing it"
+  ) {
+    val complete = signalSnapshot(receivedAt.minusSeconds(10))
+    val scope = right(FeedSnapshotScope.from(warsawScope.sourceScope))
+    val diagnostics = right(
+      SnapshotDiagnostics.from(
+        Some(1L),
+        None,
+        Set(SnapshotDiagnosticCategory.MalformedRecords)
+      )
+    )
+    val partialResult: FeedSnapshotResult[VehicleObservation] = right(
+      FeedSnapshotResult.records(
+        SnapshotUpdateMode.Full,
+        SnapshotCompleteness.Partial,
+        Vector.empty[FeedRecord[VehicleObservation]],
+        diagnostics = Some(diagnostics)
+      )
+    )
+    val partial = right(
+      FeedSnapshot.vehiclePositions(scope, partialResult, None, receivedAt)
+    )
+    for
+      calls <- Ref.of[IO, Int](0)
+      secondSnapshotObserved <- Deferred[IO, Unit]
+      feed = ProviderIngestionFeed(
+        "warsaw-bus",
+        Duration.Zero,
+        calls
+          .modify(value => (value + 1, value))
+          .map(index => Right(if index == 0 then complete else partial))
+      )
+      sleepCalls <- Ref.of[IO, Int](0)
+      sleep = (delay: FiniteDuration) =>
+        if delay <= Duration.Zero then IO.unit
+        else
+          sleepCalls
+            .modify(value => (value + 1, value + 1))
+            .flatMap {
+              case 1 => IO.unit
+              case _ => secondSnapshotObserved.complete(()).void *> IO.never
+            }
+      statuses <- ProviderIngestionRuntime
+        .resourceWith(
+          Vector(feed),
+          _ => IO.pure(unchangedOutcome),
+          logger,
+          settings,
+          sleep,
+          IO.pure(0.5)
+        )
+        .use(runtime => secondSnapshotObserved.get *> runtime.feedStatuses)
+      status = statuses("warsaw-bus")
+    yield
+      assert(status.lastPartial)
+      assertEquals(
+        status.lastCompletePublication.map(_.sourceObservedAt),
+        Some(Some(receivedAt.minusSeconds(10)))
+      )
+      assertEquals(
+        status.lastCompletePublication.map(_.observationCount),
+        Some(1)
+      )
+      assertEquals(
+        status.lastCompletePublication.map(_.result),
+        Some(ProviderIngestionPublicationResult.Unchanged)
+      )
+  }
+
   test("an older source signal never moves feed freshness backwards") {
     val firstSignal = receivedAt.minusSeconds(10L)
     val olderSignal = receivedAt.minusSeconds(20L)
